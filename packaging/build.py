@@ -54,12 +54,16 @@ def short(v: str) -> str:
 
 def macos_minimum(app: Path) -> str:
     """Newest macOS any part of the app was built for (Homebrew builds for its own)."""
-    best = (12, 0)
+    found: dict[tuple, list] = {}
     for f in app.rglob("*"):
         if f.is_file() and not f.is_symlink() and (f.suffix in (".dylib", ".so") or os.access(f, os.X_OK)):
             out = subprocess.run(["otool", "-l", str(f)], capture_output=True, text=True).stdout
             for m in re.finditer(r"minos (\d+)\.(\d+)", out):
-                best = max(best, (int(m.group(1)), int(m.group(2))))
+                found.setdefault((int(m.group(1)), int(m.group(2))), []).append(f.name)
+    for ver in sorted(found, reverse=True)[:3]:
+        names = sorted(set(found[ver]))
+        print(f"  built for macOS {ver[0]}.{ver[1]}: {len(names)} file(s), e.g. {', '.join(names[:8])}")
+    best = max(found, default=(12, 0))
     return f"{best[0]}.{best[1]}"
 
 
