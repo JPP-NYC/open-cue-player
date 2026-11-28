@@ -1,0 +1,5338 @@
+"""The main window: GO bar, cue list, cue inspector."""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from PySide6.QtCore import (QEvent, QModelIndex, QObject, QSettings, QSize, QStandardPaths,
+                            Qt, QTimer, Signal)
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeySequence, QPainter
+from PySide6.QtWidgets import (
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSplitter,
+    QKeySequenceEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
+    QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from opencue import APP_NAME, __version__
+from opencue import media as media_mod
+from opencue.engine import AudioEngine, get_sd
+from opencue import midi, osc, showcontrol
+from opencue.checks import check_show
+from opencue.history import History
+from opencue.model import (SHOW_EXT, Cue, Show, group_length, kind_for_path, playlist_passes,
+                           make_show_file, output_choices, output_label, parse_output)
+from opencue.timeline import GroupTimeline
+from opencue.video import STILL_EXTS, VideoOutput
+from opencue.waveform import MIN_LEN, WaveformView, fmt_time
+
+ROLE_ID = Qt.ItemDataRole.UserRole
+ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+
+COLS = ["", "#", "Name", "Then", "Type", "Out", "Length", "Fade in", "Fade out", "Level", "Status"]
+(C_PLAYHEAD, C_NUM, C_NAME, C_THEN, C_TYPE, C_OUT, C_LEN, C_FI, C_FO, C_LEVEL,
+ C_STATUS) = range(11)
+
+TEXT_INPUTS = (QLineEdit, QAbstractSpinBox, QPlainTextEdit)  # Space types, Esc leaves the field
+
+RESERVED_KEYS = {Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape,
+                 Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Backspace, Qt.Key.Key_Delete,
+                 Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right,
+                 Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Home, Qt.Key.Key_End,
+                 Qt.Key.Key_F1}
+
+
+def hotkey_text(combo) -> str:
+    """A key press (QKeyCombination) as saved: 'F5', 'Shift+A', '7'. Keypad keys
+    count as the same key."""
+    from PySide6.QtGui import QKeySequence
+    mods = combo.keyboardModifiers() & ~Qt.KeyboardModifier.KeypadModifier
+    return QKeySequence(combo.key() | mods).toString(QKeySequence.SequenceFormat.PortableText)
+
+# row colors: value saved in the show -> (menu label, swatch)
+CUE_COLORS = {
+    "": ("No color", None),
+    "red": ("Red", "#c62828"),
+    "orange": ("Orange", "#e65100"),
+    "yellow": ("Yellow", "#c49000"),
+    "green": ("Green", "#2e7d32"),
+    "blue": ("Blue", "#1565c0"),
+    "purple": ("Purple", "#7b1fa2"),
+}
+_SWATCHES: dict = {}
+
+
+def color_swatch(color: str):
+    """A small colored square for menus and the color picker."""
+    if color not in _SWATCHES:
+        from PySide6.QtGui import QIcon, QPixmap
+        pm = QPixmap(14, 14)
+        hexc = CUE_COLORS.get(color, ("", None))[1]
+        pm.fill(QColor(hexc) if hexc else Qt.GlobalColor.transparent)
+        if not hexc:
+            p = QPainter(pm)
+            p.setPen(QColor("#8a93a3"))
+            p.drawRect(0, 0, 13, 13)
+            p.drawLine(2, 11, 11, 2)
+            p.end()
+        _SWATCHES[color] = QIcon(pm)
+    return _SWATCHES[color]
+
+
+def control_auto_name(cue, show=None) -> str:
+    """The name a Stop / Fade / Network / MIDI cue gets until the user types their own."""
+    if cue.kind == "network":
+        dev = showcontrol.find_device(show, cue.params.get("device", "")) if show else None
+        return showcontrol.describe_network(dev, cue.params)
+    if cue.kind == "midi":
+        return showcontrol.describe_midi(cue.params)
+    t = cue.stop_target.strip()
+    if cue.is_fade:
+        lvl = "silence" if cue.fade_level <= -60 else f"{cue.fade_level:g} dB"
+        return f"Fade cue {t} to {lvl}" if t else "Fade cue"
+    return f"Stop cue {t}" if t else "Stop all"
+
+
+_TOOL_ICONS: dict = {}
+
+
+def tool_icon(name: str):
+    """Small line icons for the tool row under GO / STOP."""
+    if name in _TOOL_ICONS:
+        return _TOOL_ICONS[name]
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QIcon, QPen, QPixmap, QPolygonF
+    pm = QPixmap(22, 22)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    fg = QColor("#d7dce4")
+    pen = QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if name == "add":                       # plus, with a little note head
+        p.drawLine(QPointF(8, 4), QPointF(8, 16))
+        p.drawLine(QPointF(2, 10), QPointF(14, 10))
+        p.setBrush(fg)
+        p.drawEllipse(QPointF(17, 17), 2.6, 2.0)
+        p.drawLine(QPointF(19.4, 17), QPointF(19.4, 9))
+    elif name == "stop":                    # red square
+        p.setPen(QPen(QColor("#ef5350"), 2.2))
+        p.drawRoundedRect(QRectF(5, 5, 12, 12), 2, 2)
+    elif name == "fade":                    # a level line ramping down
+        p.drawPolyline(QPolygonF([QPointF(3, 6), QPointF(8, 6), QPointF(15, 15), QPointF(19, 15)]))
+        p.setPen(QPen(fg, 1.2))
+        p.drawLine(QPointF(3, 18.5), QPointF(19, 18.5))
+    elif name == "network":                 # a sender and two receivers, linked
+        p.setBrush(fg)
+        for x, y in ((5, 11), (17, 5), (17, 17)):
+            p.drawEllipse(QPointF(x, y), 2.2, 2.2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(7, 10), QPointF(15, 6))
+        p.drawLine(QPointF(7, 12), QPointF(15, 16))
+    elif name == "midi":                    # a 5-pin DIN socket
+        p.drawEllipse(QPointF(11, 11), 8, 8)
+        p.setBrush(fg)
+        for x, y in ((6.5, 11.5), (15.5, 11.5), (8, 7.8), (14, 7.8), (11, 6.5)):
+            p.drawEllipse(QPointF(x, y), 1.1, 1.1)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(9.5, 17), QPointF(12.5, 17))
+    elif name in ("up", "down"):
+        y0, y1 = (14, 7) if name == "up" else (8, 15)
+        p.drawPolyline(QPolygonF([QPointF(5, y0), QPointF(11, y1), QPointF(17, y0)]))
+    elif name == "group":                   # bracket around three rows
+        for y in (6, 11, 16):
+            p.drawLine(QPointF(9, y), QPointF(18, y))
+        p.drawPolyline(QPolygonF([QPointF(6, 4), QPointF(4, 4), QPointF(4, 18), QPointF(6, 18)]))
+    elif name == "playlist":                # the letters "Pl", as asked for
+        f = QFont("DejaVu Sans Mono")           # its "l" has a tail, so it can't read as "I"
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(0, 0, 22, 22), Qt.AlignmentFlag.AlignCenter, "Pl")
+        p.setPen(QPen(fg, 1.2))
+        p.drawLine(QPointF(4, 19.5), QPointF(18, 19.5))
+    elif name == "ungroup":                 # rows sliding out of the bracket
+        p.drawLine(QPointF(9, 6), QPointF(18, 6))
+        p.drawLine(QPointF(12, 11), QPointF(20, 11))
+        p.drawLine(QPointF(9, 16), QPointF(18, 16))
+        p.setPen(QPen(fg, 1.6, Qt.PenStyle.DashLine))
+        p.drawPolyline(QPolygonF([QPointF(6, 4), QPointF(4, 4), QPointF(4, 18), QPointF(6, 18)]))
+    elif name == "goto":                    # arrow jumping to a marker
+        p.drawLine(QPointF(3, 11), QPointF(14, 11))
+        p.drawPolyline(QPolygonF([QPointF(10, 7), QPointF(14, 11), QPointF(10, 15)]))
+        p.drawLine(QPointF(18, 4), QPointF(18, 18))
+    elif name == "play":                    # outlined play triangle
+        p.drawPolygon(QPolygonF([QPointF(7, 5), QPointF(17, 11), QPointF(7, 17)]))
+    elif name == "black":                   # a screen, filled black
+        p.setBrush(QColor("#000000"))
+        p.drawRect(QRectF(3, 4, 16, 11))
+        p.drawLine(QPointF(8, 18.5), QPointF(14, 18.5))
+    elif name in ("undo", "redo"):          # curved arrow
+        from PySide6.QtGui import QPainterPath
+        path = QPainterPath()
+        if name == "undo":
+            path.moveTo(17, 17)
+            path.cubicTo(18, 9, 12, 6, 5, 9)
+            p.drawPath(path)
+            p.drawPolyline(QPolygonF([QPointF(8, 4.5), QPointF(4.5, 9.2), QPointF(9.5, 12)]))
+        else:
+            path.moveTo(5, 17)
+            path.cubicTo(4, 9, 10, 6, 17, 9)
+            p.drawPath(path)
+            p.drawPolyline(QPolygonF([QPointF(14, 4.5), QPointF(17.5, 9.2), QPointF(12.5, 12)]))
+    elif name == "lock":                    # padlock
+        p.drawRoundedRect(QRectF(4.5, 10, 13, 9), 1.5, 1.5)
+        from PySide6.QtGui import QPainterPath
+        path = QPainterPath()
+        path.moveTo(7.5, 10)
+        path.lineTo(7.5, 7)
+        path.cubicTo(7.5, 2.5, 14.5, 2.5, 14.5, 7)
+        path.lineTo(14.5, 10)
+        p.drawPath(path)
+        p.setBrush(fg)
+        p.drawEllipse(QPointF(11, 14.5), 1.3, 1.3)
+    elif name == "check":                   # clipboard with a tick
+        p.drawRoundedRect(QRectF(4.5, 4, 13, 15.5), 1.5, 1.5)
+        p.drawLine(QPointF(8.5, 3), QPointF(13.5, 3))
+        p.setPen(QPen(QColor("#7ee08a"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPolyline(QPolygonF([QPointF(7.5, 12), QPointF(10, 14.5), QPointF(14.5, 9)]))
+    elif name == "settings":                # gear
+        import math
+        p.setBrush(fg)
+        p.setPen(Qt.PenStyle.NoPen)
+        for k in range(8):
+            a = k * math.pi / 4
+            cx, cy = 11 + 7.2 * math.cos(a), 11 + 7.2 * math.sin(a)
+            p.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
+        p.drawEllipse(QPointF(11, 11), 6.4, 6.4)
+        p.setBrush(QColor("#23262d"))
+        p.drawEllipse(QPointF(11, 11), 2.6, 2.6)
+    p.end()
+    _TOOL_ICONS[name] = QIcon(pm)
+    return _TOOL_ICONS[name]
+
+
+# GO key choices: setting value -> (label, Qt keys, mpv key names)
+GO_KEYS = {
+    "space": ("Space", (Qt.Key.Key_Space,), ("SPACE",)),
+    "enter": ("Enter", (Qt.Key.Key_Return, Qt.Key.Key_Enter), ("ENTER", "KP_ENTER")),
+    "pagedown": ("Page Down (clicker)", (Qt.Key.Key_PageDown,), ("PGDWN",)),
+}
+
+THEN_MODES = ["none", "follow", "continue"]
+THEN_LABELS = {
+    "none": "Just this cue",
+    "follow": "When it ends, start the next cue",
+    "continue": "Start the next cue at the same time",
+}
+_THEN_ICONS: dict = {}
+
+
+def then_icon(mode: str):
+    """● just this cue,  ↓ start the next when done,  ⇊ start the next together."""
+    if mode in _THEN_ICONS:
+        return _THEN_ICONS[mode]
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QIcon, QPen, QPixmap, QPolygonF
+    size = 20
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if mode == "none":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#43a047"))
+        p.drawEllipse(QPointF(10, 10), 5.5, 5.5)
+    else:
+        col = QColor("#f5c542") if mode == "follow" else QColor("#5aa9e6")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+
+        def arrow(y0, y1, shaft=True):
+            if shaft:
+                p.setPen(QPen(col, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+                p.drawLine(QPointF(10, y0), QPointF(10, y1 - 5))
+                p.setPen(Qt.PenStyle.NoPen)
+            p.drawPolygon(QPolygonF([QPointF(4.5, y1 - 6), QPointF(15.5, y1 - 6), QPointF(10, y1)]))
+        if mode == "follow":
+            arrow(2, 18)
+        else:
+            arrow(2, 11, shaft=False)
+            arrow(10, 19, shaft=False)
+    p.end()
+    _THEN_ICONS[mode] = QIcon(pm)
+    return _THEN_ICONS[mode]
+
+
+def screen_choices() -> list[tuple[str, int]]:
+    out = []
+    for i, sc in enumerate(QApplication.screens()):
+        g = sc.geometry()
+        out.append((f"Screen {i + 1}: {sc.name()} ({g.width()}×{g.height()})", i))
+    return out
+
+ROW_PLAYING = QColor("#1e5631")
+ROW_STOPPING = QColor("#5a4a12")
+ROW_AUDITION = QColor("#3b2a55")      # playing to the audition output (headphones)
+TXT_ERROR = QColor("#ff6b6b")
+TXT_DIM = QColor("#8a93a3")
+
+
+def data_dir() -> Path:
+    d = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def untitled_autosave() -> Path:
+    return data_dir() / ("untitled-autosave" + SHOW_EXT)
+
+
+def fmt_len(t):
+    if t is None:
+        return ""
+    m, s = divmod(max(0.0, t), 60)
+    return f"{int(m)}:{s:04.1f}"
+
+
+# ======================================================================
+# Settings
+# ======================================================================
+
+class Settings:
+    def __init__(self):
+        self.q = QSettings("OpenCuePlayer", "OpenCuePlayer")
+
+    def _get(self, key, default, typ):
+        v = self.q.value(key, default)
+        try:
+            if typ is bool:
+                return v in (True, "true", "1", 1)
+            return typ(v)
+        except (TypeError, ValueError):
+            return default
+
+    audio_device = property(lambda s: s._get("audio/device", "", str),
+                            lambda s, v: s.q.setValue("audio/device", v))
+    blocksize = property(lambda s: s._get("audio/blocksize", 512, int),
+                         lambda s, v: s.q.setValue("audio/blocksize", v))
+    rate = property(lambda s: s._get("audio/rate", 48000, int),
+                    lambda s, v: s.q.setValue("audio/rate", v))
+    stop_fade = property(lambda s: s._get("show/stop_fade", 1.0, float),
+                         lambda s, v: s.q.setValue("show/stop_fade", v))
+    double_go = property(lambda s: s._get("show/double_go", 0.3, float),
+                         lambda s, v: s.q.setValue("show/double_go", v))
+    midi_in = property(lambda s: s._get("control/midi_in", "", str),
+                       lambda s, v: s.q.setValue("control/midi_in", v))
+    midi_out = property(lambda s: s._get("control/midi_out", "", str),
+                        lambda s, v: s.q.setValue("control/midi_out", v))
+    midi_go = property(lambda s: s._get("control/midi_go", "", str),
+                       lambda s, v: s.q.setValue("control/midi_go", v))
+    midi_stop = property(lambda s: s._get("control/midi_stop", "", str),
+                         lambda s, v: s.q.setValue("control/midi_stop", v))
+    msc_follow = property(lambda s: s._get("control/msc_follow", False, bool),
+                          lambda s, v: s.q.setValue("control/msc_follow", v))
+    msc_device = property(lambda s: s._get("control/msc_device", 127, int),
+                          lambda s, v: s.q.setValue("control/msc_device", v))
+    osc_in = property(lambda s: s._get("control/osc_in", False, bool),
+                      lambda s, v: s.q.setValue("control/osc_in", v))
+    osc_port = property(lambda s: s._get("control/osc_port", 53000, int),
+                        lambda s, v: s.q.setValue("control/osc_port", v))
+    follow_eos = property(lambda s: s._get("control/follow_eos", False, bool),
+                          lambda s, v: s.q.setValue("control/follow_eos", v))
+    audition = property(lambda s: s._get("audio/audition", "", str),
+                        lambda s, v: s.q.setValue("audio/audition", v))
+    show_mode = property(lambda s: s._get("show/show_mode", False, bool),
+                         lambda s, v: s.q.setValue("show/show_mode", v))
+
+    @property
+    def go_key(self) -> str:
+        v = self._get("show/go_key", "space", str)
+        return v if v in GO_KEYS else "space"
+
+    @go_key.setter
+    def go_key(self, v):
+        self.q.setValue("show/go_key", v)
+
+    advance_on_end = property(lambda s: s._get("show/advance_on_end", True, bool),
+                              lambda s, v: s.q.setValue("show/advance_on_end", v))
+    last_show = property(lambda s: s._get("show/last", "", str),
+                         lambda s, v: s.q.setValue("show/last", v))
+    channels = property(lambda s: s._get("audio/channels", 2, int),
+                        lambda s, v: s.q.setValue("audio/channels", v))
+    video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
+                                lambda s, v: s.q.setValue("video/keep_black", v))
+    video_windowed = property(lambda s: s._get("video/windowed", len(QApplication.screens()) < 2, bool),
+                              lambda s, v: s.q.setValue("video/windowed", v))
+    video_screen = property(lambda s: s._get("video/screen", 1 if len(QApplication.screens()) > 1 else 0, int),
+                            lambda s, v: s.q.setValue("video/screen", v))
+
+
+def resolve_device(name: str):
+    """Saved device name -> PortAudio device index (None = system default)."""
+    sd = get_sd() if name else None
+    if not name or sd is None:
+        return None
+    try:
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_output_channels"] >= 2 and d["name"] == name:
+                return i
+    except Exception:
+        pass
+    return None
+
+
+# ======================================================================
+# Background media loading
+# ======================================================================
+
+class MediaManager(QObject):
+    changed = Signal(str)                      # a file finished loading (or failed)
+    visualReady = Signal(str)                  # a video's frames / soundtrack are ready
+    frameReady = Signal(str, float, bytes)     # an exact preview frame (path, time, JPEG)
+    _done = Signal(str, object, str, int)
+    _visual_done = Signal(str, object, str)
+
+    def __init__(self, rate: int):
+        super().__init__()
+        self.rate = rate
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.gen = 0
+        self.audio: dict[str, media_mod.AudioAsset] = {}
+        self.video: dict[str, float | None] = {}
+        self.errors: dict[str, str] = {}
+        self.pending: set[str] = set()
+        self.visuals: dict[str, media_mod.VideoVisual] = {}
+        self.visual_errors: dict[str, str] = {}
+        self.visual_pending: set[str] = set()
+        self.visual_pool = ThreadPoolExecutor(max_workers=1)   # one video at a time
+        self.frame_pool = ThreadPoolExecutor(max_workers=1)
+        self._frame_want: dict[str, float] = {}
+        self._done.connect(self._on_done)
+        self._visual_done.connect(self._on_visual_done)
+
+    # ---------------------------------------------------------------- video editor
+
+    def request_visual(self, cue: Cue) -> None:
+        """Frames + soundtrack for the video editor (asked for when a video cue is selected)."""
+        path = cue.path
+        if path in self.visuals or path in self.visual_pending or path in self.visual_errors:
+            return
+        self.visual_pending.add(path)
+        self.visual_pool.submit(self._visual_work, path)
+
+    def _visual_work(self, path):
+        try:
+            self._visual_done.emit(path, media_mod.video_visual(path), "")
+        except media_mod.MediaError as exc:
+            self._visual_done.emit(path, None, str(exc))
+        except Exception as exc:                         # noqa: BLE001
+            self._visual_done.emit(path, None, f"Couldn't read the video ({exc})")
+
+    def _on_visual_done(self, path, res, err):
+        self.visual_pending.discard(path)
+        if err:
+            self.visual_errors[path] = err
+        else:
+            self.visuals[path] = res
+            if self.video.get(path) is None:
+                self.video[path] = res.duration
+        self.visualReady.emit(path)
+
+    def request_frame(self, path: str, t: float) -> None:
+        """Ask for the exact frame at t; only the newest request per file is delivered."""
+        self._frame_want[path] = t
+        self.frame_pool.submit(self._frame_work, path, t)
+
+    def _frame_work(self, path, t):
+        if self._frame_want.get(path) != t:
+            return                                      # a newer request came in
+        data = media_mod.frame_at(path, t, 240)
+        if data and self._frame_want.get(path) == t:
+            self.frameReady.emit(path, t, data)
+
+    def request(self, cue: Cue, force: bool = False) -> None:
+        path = cue.path
+        if not force and (path in self.audio or path in self.video or path in self.pending):
+            return
+        if force:
+            self.audio.pop(path, None)
+            self.video.pop(path, None)
+            self.visuals.pop(path, None)
+            self.visual_errors.pop(path, None)
+        self.errors.pop(path, None)
+        self.pending.add(path)
+        self.pool.submit(self._work, path, cue.kind, self.gen)
+
+    def _work(self, path, kind, gen):
+        try:
+            if kind == "audio":
+                res = media_mod.load_audio(path, self.rate)
+            else:
+                res = media_mod.probe_duration(path)
+            self._done.emit(path, res, "", gen)
+        except media_mod.MediaError as exc:
+            self._done.emit(path, None, str(exc), gen)
+        except Exception as exc:                         # noqa: BLE001
+            self._done.emit(path, None, f"Could not read the file ({exc})", gen)
+
+    def _on_done(self, path, res, err, gen):
+        if gen != self.gen:
+            return
+        self.pending.discard(path)
+        if err:
+            self.errors[path] = err
+        elif isinstance(res, media_mod.AudioAsset):
+            self.audio[path] = res
+        else:
+            self.video[path] = res
+        self.changed.emit(path)
+
+    def state(self, cue: Cue) -> str:
+        if cue.path in self.pending:
+            return "loading"
+        if cue.path in self.errors:
+            return "error"
+        if cue.path in self.audio or cue.path in self.video:
+            return "ready"
+        return "unknown"
+
+    def duration(self, cue: Cue) -> float | None:
+        if cue.kind == "audio":
+            a = self.audio.get(cue.path)
+            return a.duration if a else None
+        return self.video.get(cue.path)
+
+    def set_rate(self, rate: int) -> None:
+        self.rate = rate
+        self.gen += 1
+        self.audio.clear()
+        self.pending.clear()
+        self.errors.clear()
+
+    def shutdown(self):
+        for pool in (self.pool, self.visual_pool, self.frame_pool):
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+# ======================================================================
+# Widgets
+# ======================================================================
+
+class CueTree(QTreeWidget):
+    filesDropped = Signal(list, object, int)    # paths, group id (or None), insert index
+    orderChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setColumnCount(len(COLS))
+        self.setHeaderLabels(COLS)
+        self.setRootIsDecorated(True)
+        self.setIndentation(16)
+        self.setIconSize(QSize(18, 18))
+        self.setUniformRowHeights(True)
+        self.setAlternatingRowColors(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setDropIndicatorShown(True)
+        self.setAcceptDrops(True)
+        self.locked = False                   # Show Mode: no dragging, no dropping files
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        h = self.header()
+        h.setStretchLastSection(True)
+        h.setSectionResizeMode(C_NAME, QHeaderView.ResizeMode.Stretch)
+        for col, w in ((C_PLAYHEAD, 28), (C_NUM, 50), (C_THEN, 100), (C_TYPE, 60), (C_OUT, 70), (C_LEN, 70),
+                       (C_FI, 70), (C_FO, 70), (C_LEVEL, 70), (C_STATUS, 170)):
+            self.setColumnWidth(col, w)
+        f = self.font()
+        f.setPointSizeF(f.pointSizeF() + 1.5)
+        self.setFont(f)
+
+    @staticmethod
+    def is_group_item(item) -> bool:
+        return item is not None and item.data(0, ROLE_KIND) == "group"
+
+    def file_target(self, e) -> tuple:
+        """Where dropped files go: (group id or None, index in that list)."""
+        pos = e.position().toPoint()
+        item = self.itemAt(pos)
+        if item is None:
+            return None, self.topLevelItemCount()
+        rect = self.visualItemRect(item)
+        frac = (pos.y() - rect.top()) / max(1, rect.height())
+        parent = item.parent()
+        if parent is not None:                              # on a cue inside a group
+            i = parent.indexOfChild(item)
+            return parent.data(0, ROLE_ID), i + (1 if frac > 0.5 else 0)
+        row = self.indexOfTopLevelItem(item)
+        if self.is_group_item(item):
+            if 0.25 <= frac <= 0.75:                       # onto the group: add inside it
+                return item.data(0, ROLE_ID), item.childCount()
+            if frac > 0.75 and item.isExpanded() and item.childCount():
+                return item.data(0, ROLE_ID), 0
+        return None, row + (1 if frac > 0.5 else 0)
+
+    def _group_into_group(self, e) -> bool:
+        """Groups and Stop cues can't go inside groups."""
+        if not any(self.is_group_item(i) or i.data(0, ROLE_KIND) in ("stop", "fade")
+                   for i in self.selectedItems()):
+            return False
+        target = self.itemAt(e.position().toPoint())
+        if target is None:
+            return False
+        pos = self.dropIndicatorPosition()
+        if pos == QAbstractItemView.DropIndicatorPosition.OnItem:
+            return self.is_group_item(target)
+        return target.parent() is not None
+
+    def set_locked(self, on: bool):
+        self.locked = on
+        self.setDragDropMode(QAbstractItemView.DragDropMode.NoDragDrop if on
+                             else QAbstractItemView.DragDropMode.InternalMove)
+        self.setAcceptDrops(not on)
+
+    def dragEnterEvent(self, e):
+        if self.locked:
+            e.ignore()
+            return
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+        else:
+            super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+            return
+        super().dragMoveEvent(e)
+        if self._group_into_group(e):
+            e.ignore()
+
+    def dropEvent(self, e):
+        if self.locked:
+            e.ignore()
+            return
+        if e.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+            e.acceptProposedAction()
+            group_id, index = self.file_target(e)
+            self.filesDropped.emit(paths, group_id, index)
+            return
+        if self._group_into_group(e):
+            e.ignore()
+            return
+        super().dropEvent(e)
+        self.orderChanged.emit()
+
+
+class JumpField(QLineEdit):
+    """'Go to cue' box: Enter = stand by on that cue, Shift/Ctrl+Enter = play it now."""
+    submitted = Signal(bool)          # True = play now
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            mods = e.modifiers()
+            self.submitted.emit(bool(mods & (Qt.KeyboardModifier.ShiftModifier |
+                                             Qt.KeyboardModifier.ControlModifier)))
+            return
+        super().keyPressEvent(e)
+
+
+class JumpDialog(QDialog):
+    """Ctrl+J: jump the GO marker to any cue (Enter), or play it now (Shift+Enter)."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Go to cue")
+        self.setModal(False)
+        self.field = JumpField()
+        self.field.setPlaceholderText("cue number or part of a name")
+        self.field.setMinimumWidth(240)
+        self.info = QLabel("")
+        self.info.setStyleSheet("color:#8a93a3;")
+        self.standby_btn = QPushButton("Stand by  (Enter)")
+        self.play_btn = QPushButton("▶ Play now  (Shift+Enter)")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Go to cue:"))
+        lay.addWidget(self.field)
+        lay.addWidget(self.info)
+        row = QHBoxLayout()
+        row.addWidget(self.standby_btn)
+        row.addWidget(self.play_btn)
+        lay.addLayout(row)
+        self.field.textChanged.connect(self._preview)
+        self.field.submitted.connect(self._go)
+        self.standby_btn.clicked.connect(lambda: self._go(False))
+        self.play_btn.clicked.connect(lambda: self._go(True))
+
+    def _preview(self, text):
+        self.info.setText(self.main.jump_preview_text(text))
+
+    def _go(self, play: bool):
+        if self.main.jump(self.field.text(), play):
+            self.field.clear()
+            self.hide()
+
+    def open_box(self):
+        self.field.clear()
+        self.info.setText("")
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.field.setFocus()
+
+
+class Meter(QWidget):
+    """One bar per output channel, -60..0 dBFS, numbered underneath."""
+
+    BAR, GAP = 10, 2
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.set_channels(2)
+        self.setToolTip("Output level per output")
+
+    def set_channels(self, n: int):
+        self.levels = [0.0] * n
+        self.setFixedSize(4 + n * (self.BAR + self.GAP), 96)
+        self.update()
+
+    def set_levels(self, peaks):
+        import math
+        for i in range(len(self.levels)):
+            v = float(peaks[i]) if i < len(peaks) else 0.0
+            db = 20 * math.log10(v) if v > 1e-6 else -120
+            x = min(1.0, max(0.0, (db + 60) / 60))
+            self.levels[i] = max(x, self.levels[i] - 0.04)   # gentle fall-back
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#101216"))
+        f = p.font()
+        f.setPointSizeF(6.5)
+        p.setFont(f)
+        top, bottom = 2, self.height() - 12
+        for i, lv in enumerate(self.levels):
+            x = 2 + i * (self.BAR + self.GAP)
+            h = int((bottom - top) * lv)
+            col = QColor("#43a047") if lv < 0.85 else (QColor("#fdd835") if lv < 0.98 else QColor("#e53935"))
+            p.fillRect(x, bottom - h, self.BAR, h, col)
+            p.setPen(QColor("#8a93a3"))
+            p.drawText(x - 2, bottom + 1, self.BAR + 4, 11, Qt.AlignmentFlag.AlignCenter, str(i + 1))
+
+
+def big_button(text, color, tip):
+    b = QPushButton(text)
+    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)          # Space must never "click" a button
+    b.setMinimumSize(130, 84)
+    b.setToolTip(tip)
+    f = b.font()
+    f.setPointSize(22)
+    f.setBold(True)
+    b.setFont(f)
+    b.setStyleSheet(
+        f"QPushButton {{ background:{color}; color:white; border-radius:8px; }}"
+        f"QPushButton:pressed {{ background:#222; }}")
+    return b
+
+
+class Inspector(QFrame):
+    """Edit the selected cue: name, level, trims, fades, waveform."""
+
+    edited = Signal(object, bool)     # cue, level_only
+
+    def __init__(self, main, parent=None):
+        super().__init__(parent)
+        self.main = main
+        self.cue: Cue | None = None
+        self.duration: float | None = None
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self._loading = False
+
+        self.number = QLineEdit()
+        self.number.setMaximumWidth(70)
+        self.name = QLineEdit()
+        self.color = QComboBox()
+        for value, (label, _hex) in CUE_COLORS.items():
+            self.color.addItem(color_swatch(value), label, value)
+        self.color.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.color.setToolTip("Row color, to spot this cue in the list")
+        self.flag_btn = QToolButton()
+        self.flag_btn.setText("⚑")
+        self.flag_btn.setCheckable(True)
+        self.flag_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.flag_btn.setToolTip("Flag this cue to come back to it later\n"
+                                 "(Show ▸ Check Show lists the flagged cues)")
+        self.flag_btn.setStyleSheet("QToolButton { font-size: 15px; padding: 0 6px; }"
+                                    "QToolButton:checked { color: #ffb74d; background: #4a3a1a; }")
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("Notes for this cue: what to watch for, who calls it… "
+                                      "(shown under NEXT when this cue is on stand-by)")
+        self.notes.setMaximumHeight(52)
+        self.notes.setTabChangesFocus(True)
+        self.file_label = QLabel()
+        self.file_label.setStyleSheet("color:#8a93a3")
+        self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.replace_btn = QPushButton("Replace file…")
+
+        self.level_slider = QSlider(Qt.Orientation.Horizontal)
+        self.level_slider.setRange(-120, 12)                    # half-dB steps
+        self.level_slider.setMinimumWidth(160)
+        self.level = QDoubleSpinBox()
+        self.level.setRange(-60, 6)
+        self.level.setSingleStep(0.5)
+        self.level.setDecimals(1)
+        self.level.setSuffix(" dB")
+        self.level.setSpecialValueText("silent")
+
+        def secs(maxv=86400.0):
+            s = QDoubleSpinBox()
+            s.setRange(0, maxv)
+            s.setDecimals(2)
+            s.setSingleStep(0.1)
+            s.setSuffix(" s")
+            s.setKeyboardTracking(False)
+            return s
+        self.start = secs()
+        self.end = secs()
+        self.end.setSpecialValueText("end of file")
+        self.fade_in = secs(600)
+        self.fade_out = secs(600)
+        self.delay = secs(3600)
+        self.delay.setToolTip("Blank time between GO and this cue starting.\n"
+                              "In a group: when this cue starts after the group's GO.")
+        self.reset_btn = QPushButton("Reset trims")
+
+        self.lbl_then = QLabel("Then")
+        self.then_combo = QComboBox()
+        for mode in THEN_MODES:
+            self.then_combo.addItem(then_icon(mode), THEN_LABELS[mode], mode)
+        self.then_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.then_combo.setToolTip("What happens after this cue:\n"
+                                   "● nothing  ·  ↓ when it ends, start the next cue  ·  "
+                                   "⇊ start the next cue at the same time")
+        self.lbl_wait = QLabel("after")
+        self.then_wait = secs(3600)
+        self.then_wait.setFixedWidth(110)
+        self.then_wait.setToolTip("Blank time after this cue ends, before the next cue starts")
+        self.lbl_goto = QLabel("Go to cue #")
+        self.goto = QLineEdit()
+        self.goto.setPlaceholderText("next")
+        self.goto.setFixedWidth(70)
+        self.goto.setToolTip(
+            "Where the show goes after this cue.\n"
+            "Empty: the next cue in the list.\n"
+            "A cue number: go there instead —\n"
+            "  ●  the GO marker jumps there and waits for GO\n"
+            "  ↓  when this cue ends: Go and play (type this cue's own number to loop it),\n"
+            "      or Go and wait (the GO marker goes there and waits for GO)\n"
+            "  ⇊  it plays at the same time as this cue")
+        self.goto_action = QComboBox()
+        self.goto_action.addItem("Go and play", "play")
+        self.goto_action.addItem("Go and wait", "wait")
+        self.goto_action.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.goto_action.setToolTip(
+            "What happens at the \"Go to cue\" cue:\n"
+            "  Go and play — it plays (when this cue ends with ↓, or at the same time with ⇊)\n"
+            "  Go and wait — the GO marker goes there and waits for GO\n"
+            "                (with ↓: when this cue ends by itself; until then GO\n"
+            "                 still fires the next cue in the list)")
+        self.goto_info = QLabel("")
+        self.goto_info.setStyleSheet("color:#8a93a3;")
+        self.stop_target = QLineEdit()
+        self.stop_target.setPlaceholderText("everything")
+        self.stop_target.setFixedWidth(90)
+        self.stop_target.setToolTip("Leave empty to stop everything that is playing,\n"
+                                    "or type a cue number to stop just that cue (or group).")
+        self.stop_info = QLabel("")
+        self.stop_info.setStyleSheet("color:#8a93a3;")
+        self.stop_row = QWidget()
+        sr = QHBoxLayout(self.stop_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        self.lbl_target = QLabel("Stops cue #")
+        sr.addWidget(self.lbl_target)
+        sr.addWidget(self.stop_target)
+        sr.addWidget(self.stop_info, 1)
+        self.stop_row.hide()
+
+        # Network / MIDI cue panel: what it sends
+        def combo():
+            c = QComboBox()
+            c.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            return c
+
+        def spin(lo, hi, tip=""):
+            b = QSpinBox()
+            b.setRange(lo, hi)
+            b.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            b.setToolTip(tip)
+            return b
+        self.net_dev = combo()
+        self.net_dev.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.net_dev.setToolTip("Where it goes: the devices are listed in Show ▸ Network Devices")
+        self.net_cmd = combo()
+        self.net_cmd.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.lbl_na, self.net_a = QLabel("Cue #"), QLineEdit()
+        self.lbl_nb, self.net_b = QLabel("List #"), QLineEdit()
+        for e in (self.net_a, self.net_b):
+            e.setMaximumWidth(80)
+        self.net_b.setPlaceholderText("current")
+        self.net_text = QLineEdit()
+        self.net_text.setPlaceholderText("/address argument argument…   e.g.  /eos/chan/1/at 50")
+        self.net_devs_btn = QPushButton("Devices…")
+        self.net_devs_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.net_devs_btn.clicked.connect(lambda: self.main.edit_network_devices())
+        self.net_box = QWidget()
+        nb = QHBoxLayout(self.net_box)
+        nb.setContentsMargins(0, 0, 0, 0)
+        for w in (QLabel("Send to"), self.net_dev, self.net_cmd, self.lbl_na, self.net_a,
+                  self.lbl_nb, self.net_b):
+            nb.addWidget(w)
+        nb.addWidget(self.net_text, 4)
+        nb.addStretch(1)
+        nb.addWidget(self.net_devs_btn)
+
+        self.midi_msg = combo()
+        for key, label in showcontrol.MIDI_MESSAGES.items():
+            self.midi_msg.addItem(label, key)
+        self.lbl_mch, self.midi_ch = QLabel("Channel"), spin(1, 16)
+        self.lbl_mnum, self.midi_num = QLabel("Program"), spin(0, 127, "0–127. Some devices count "
+                                                                     "programs from 1: then type one less.")
+        self.lbl_mval, self.midi_val = QLabel("Value"), spin(0, 127)
+        self.lbl_mdev, self.midi_dev = QLabel("Device ID"), spin(0, 127, "The desk's MSC device ID "
+                                                                         "(127 = all devices)")
+        self.lbl_mcue, self.midi_cue = QLabel("Cue #"), QLineEdit()
+        self.lbl_mlist, self.midi_list = QLabel("List #"), QLineEdit()
+        for e in (self.midi_cue, self.midi_list):
+            e.setMaximumWidth(80)
+        self.midi_cue.setPlaceholderText("next")
+        self.midi_list.setPlaceholderText("current")
+        self.midi_hex = QLineEdit()
+        self.midi_hex.setPlaceholderText("bytes in hex, e.g.  B0 14 7F")
+        self.midi_box = QWidget()
+        mb = QHBoxLayout(self.midi_box)
+        mb.setContentsMargins(0, 0, 0, 0)
+        for w in (QLabel("Send"), self.midi_msg, self.lbl_mch, self.midi_ch, self.lbl_mnum,
+                  self.midi_num, self.lbl_mval, self.midi_val, self.lbl_mdev, self.midi_dev,
+                  self.lbl_mcue, self.midi_cue, self.lbl_mlist, self.midi_list):
+            mb.addWidget(w)
+        mb.addWidget(self.midi_hex, 1)
+        mb.addStretch()
+
+        self.send_btn = QPushButton("▶  Send now")
+        self.send_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.send_btn.setToolTip("Send it right now, to test (doesn't move the GO marker)")
+        self.send_btn.clicked.connect(lambda: self.cue and self.main._send_now(self.cue))
+        self.send_info = QLabel("")
+        self.send_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.send_row = QWidget()
+        sv = QVBoxLayout(self.send_row)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.addWidget(self.net_box)
+        sv.addWidget(self.midi_box)
+        sl = QHBoxLayout()
+        sl.addWidget(self.send_btn)
+        sl.addWidget(self.send_info, 1)
+        sv.addLayout(sl)
+        self.send_row.hide()
+        self._send_widgets = [self.net_dev, self.net_cmd, self.net_a, self.net_b, self.net_text,
+                              self.midi_msg, self.midi_ch, self.midi_num, self.midi_val,
+                              self.midi_dev, self.midi_cue, self.midi_list, self.midi_hex,
+                              self.net_devs_btn]
+
+        # triggers: a hotkey and / or a MIDI message fire this cue
+        self.hotkey = QKeySequenceEdit()
+        self.hotkey.setMaximumSequenceLength(1)
+        self.hotkey.setClearButtonEnabled(True)
+        self.hotkey.setMaximumWidth(140)
+        self.hotkey.setToolTip("Click here and press a key (F2–F12, a letter, a number, with Shift or "
+                               "Alt if you like).\nThat key then fires this cue, wherever the GO "
+                               "marker is.")
+        self.midi_trig = QLabel("—")
+        self.midi_trig.setStyleSheet("color:#8a93a3;")
+        self.learn_btn = QPushButton("Learn")
+        self.learn_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.learn_btn.setToolTip("Click, then play the note / press the pad or button on your MIDI "
+                                  "device:\nthat message will fire this cue.")
+        self.unlearn_btn = QToolButton()
+        self.unlearn_btn.setText("✕")
+        self.unlearn_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.unlearn_btn.setToolTip("No MIDI trigger")
+        self.trig_row = QWidget()
+        tr = QHBoxLayout(self.trig_row)
+        tr.setContentsMargins(0, 0, 0, 0)
+        tr.addWidget(QLabel("Hotkey"))
+        tr.addWidget(self.hotkey)
+        tr.addSpacing(14)
+        tr.addWidget(QLabel("MIDI"))
+        tr.addWidget(self.learn_btn)
+        tr.addWidget(self.unlearn_btn)
+        tr.addWidget(self.midi_trig, 1)
+
+        # group panel: how its cues play
+        self.group_mode = QComboBox()
+        self.group_mode.addItem("All together", "all")
+        self.group_mode.addItem("One after another (playlist)", "playlist")
+        self.group_mode.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.group_mode.setToolTip(
+            "All together: GO starts every cue in the group (each after its own delay).\n"
+            "One after another: GO plays the first cue, and each next one starts\n"
+            "when the one before it ends. Drag a cue right in the timeline for a gap.")
+        self.loop_count = QSpinBox()
+        self.loop_count.setRange(1, 99)
+        self.loop_count.setPrefix("×")
+        self.loop_count.setSpecialValueText("off")       # 1 = the list plays once
+        self.loop_count.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.loop_count.setMinimumWidth(70)
+        self.loop_count.setToolTip("How many times the whole list plays, then the playlist ends.\n"
+                                   "off = once, ×2 = twice, ×3 = three times… (arrows or type a number)")
+        self.loop_box = QCheckBox("Forever")
+        self.loop_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.loop_box.setToolTip("Start again from the top after the last cue, until it's stopped")
+        self.shuffle_box = QCheckBox("Shuffle")
+        self.shuffle_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.shuffle_box.setToolTip("Play the cues in a random order (a new order each time round)")
+        self.group_info = QLabel("")
+        self.group_info.setStyleSheet("color:#8a93a3;")
+        self.group_row = QWidget()
+        gr = QHBoxLayout(self.group_row)
+        gr.setContentsMargins(0, 0, 0, 0)
+        gr.addWidget(QLabel("Plays"))
+        gr.addWidget(self.group_mode)
+        gr.addSpacing(8)
+        gr.addWidget(QLabel("Loop"))
+        gr.addWidget(self.loop_count)
+        gr.addWidget(self.loop_box)
+        gr.addSpacing(8)
+        gr.addWidget(self.shuffle_box)
+        gr.addWidget(self.group_info, 1)
+        self.group_row.hide()
+
+        self.route_label = QLabel("Output")
+        self.route = QComboBox()
+        self.route.setMinimumWidth(150)
+        self.route.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.route_all = QPushButton("Use for all audio cues")
+
+        self.wave = WaveformView()
+        self.timeline = GroupTimeline()
+        tl_scroll = QScrollArea()
+        tl_scroll.setWidgetResizable(True)
+        tl_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        tl_scroll.setWidget(self.timeline)
+        self.preview = QLabel()
+        self.preview.setFixedSize(256, 144)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setStyleSheet("background:#0b0c0f; color:#8a93a3; border-radius:3px;")
+        self.preview.setToolTip("The frame at the green point (or at the start marker)")
+        self.preview_caption = QLabel("")
+        self.preview_caption.setStyleSheet("color:#8a93a3;")
+        self.preview_caption.setWordWrap(True)
+        self.preview_caption.setFixedWidth(256)
+        self.preview_box = QWidget()
+        pv = QVBoxLayout(self.preview_box)
+        pv.setContentsMargins(6, 0, 0, 0)
+        pv.addWidget(self.preview)
+        pv.addWidget(self.preview_caption)
+        pv.addStretch()
+        self.preview_box.hide()
+        self._preview_t: float | None = None
+        self._thumb_cache: dict = {}            # path -> [QImage]
+        page = QWidget()
+        pl = QHBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.addWidget(self.wave, 1)
+        pl.addWidget(self.preview_box)
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(page)
+        self.view_stack.addWidget(tl_scroll)
+        self.play_btn = QPushButton("▶  Play")
+        self.play_btn.setToolTip("Plays this cue without moving the GO position.\n"
+                                 "Starts from the green listening point if you clicked the waveform.")
+        self.stop_btn = QPushButton("■  Stop it")
+        for b in (self.play_btn, self.stop_btn, self.replace_btn, self.reset_btn, self.route_all):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        for s in (self.start, self.end, self.fade_in, self.fade_out, self.delay):
+            s.setFixedWidth(130)
+        self.level.setFixedWidth(100)
+        self.level_slider.setMaximumWidth(420)
+
+        g = QGridLayout(self)
+        g.setContentsMargins(10, 8, 10, 8)
+        g.addWidget(QLabel("Cue #"), 0, 0)
+        g.addWidget(self.number, 0, 1)
+        g.addWidget(QLabel("Name"), 0, 2)
+        g.addWidget(self.name, 0, 3, 1, 3)
+        cf = QHBoxLayout()
+        cf.setSpacing(4)
+        cf.addWidget(self.color)
+        cf.addWidget(self.flag_btn)
+        g.addLayout(cf, 0, 6)
+        g.addWidget(self.file_label, 1, 0, 1, 6)
+        g.addWidget(self.replace_btn, 1, 6)
+        g.addWidget(self.stop_row, 1, 0, 1, 7)
+        g.addWidget(self.send_row, 1, 0, 1, 7)
+        g.addWidget(self.group_row, 1, 0, 1, 7)
+
+        self.level_label = QLabel("Level")
+        g.addWidget(self.level_label, 2, 0)
+        lv = QHBoxLayout()
+        lv.addWidget(self.level_slider, 1)
+        lv.addWidget(self.level)
+        g.addLayout(lv, 2, 1, 1, 4)
+        rt = QHBoxLayout()
+        rt.addStretch()
+        rt.addWidget(self.route_label)
+        rt.addWidget(self.route)
+        rt.addWidget(self.route_all)
+        g.addLayout(rt, 2, 5, 1, 2)
+        self.lbl_start, self.lbl_end = QLabel("Start"), QLabel("End")
+        self.lbl_fi, self.lbl_fo = QLabel("Fade in"), QLabel("Fade out")
+        self.lbl_delay = QLabel("Delay")
+        g.addWidget(self.lbl_start, 3, 0)
+        g.addWidget(self.start, 3, 1)
+        g.addWidget(self.lbl_end, 3, 2)
+        g.addWidget(self.end, 3, 3)
+        g.addWidget(self.reset_btn, 3, 4)
+        g.addWidget(self.lbl_fi, 4, 0)
+        g.addWidget(self.fade_in, 4, 1)
+        g.addWidget(self.lbl_fo, 4, 2)
+        g.addWidget(self.fade_out, 4, 3)
+        dl = QHBoxLayout()
+        dl.addWidget(self.lbl_delay)
+        dl.addWidget(self.delay)
+        g.addLayout(dl, 4, 4)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btns.addWidget(self.play_btn)
+        btns.addWidget(self.stop_btn)
+        g.addLayout(btns, 3, 5, 1, 2)
+        th = QHBoxLayout()
+        th.addWidget(self.lbl_then)
+        th.addWidget(self.then_combo)
+        th.addWidget(self.lbl_wait)
+        th.addWidget(self.then_wait)
+        th.addSpacing(18)
+        th.addWidget(self.lbl_goto)
+        th.addWidget(self.goto)
+        th.addWidget(self.goto_action)
+        th.addWidget(self.goto_info, 1)
+        g.addLayout(th, 5, 0, 1, 7)
+        g.addWidget(self.view_stack, 6, 0, 1, 7)
+        self.lbl_notes = QLabel("Notes")
+        g.addWidget(self.lbl_notes, 7, 0, Qt.AlignmentFlag.AlignTop)
+        g.addWidget(self.notes, 7, 1, 1, 6)
+        self.lbl_trig = QLabel("Triggers")
+        g.addWidget(self.lbl_trig, 8, 0)
+        g.addWidget(self.trig_row, 8, 1, 1, 6)
+        g.setRowStretch(6, 1)
+        g.setColumnStretch(5, 1)
+        # what a group's panel hides (it only has name, level, timeline)
+        self.media_only = [self.file_label, self.replace_btn, self.route_label, self.route,
+                           self.route_all, self.lbl_start, self.start, self.lbl_end, self.end,
+                           self.reset_btn, self.lbl_fi, self.fade_in, self.lbl_fo,
+                           self.fade_out, self.lbl_delay, self.delay]
+
+        self.group_mode.activated.connect(self._group_opts_changed)
+        self.net_dev.activated.connect(self._net_dev_changed)
+        self.net_cmd.activated.connect(self._send_edited)
+        self.midi_msg.activated.connect(self._send_edited)
+        for e in (self.net_a, self.net_b, self.net_text, self.midi_cue, self.midi_list, self.midi_hex):
+            e.editingFinished.connect(self._send_edited)
+        for b in (self.midi_ch, self.midi_num, self.midi_val, self.midi_dev):
+            b.valueChanged.connect(self._send_edited)
+        self.hotkey.editingFinished.connect(self._hotkey_edited)
+        self.hotkey.keySequenceChanged.connect(lambda _s: self._hotkey_edited())
+        self.learn_btn.clicked.connect(self._learn_midi)
+        self.unlearn_btn.clicked.connect(lambda: self.cue and self.main.set_midi_trigger(self.cue, ""))
+        self.loop_box.clicked.connect(self._group_opts_changed)
+        self.loop_count.valueChanged.connect(self._group_opts_changed)
+        self.shuffle_box.clicked.connect(self._group_opts_changed)
+        self.color.activated.connect(self._color_changed)
+        self.flag_btn.clicked.connect(self._flag_changed)
+        self.notes.textChanged.connect(self._notes_changed)
+        self.number.editingFinished.connect(self._text_edited)
+        self.name.editingFinished.connect(self._text_edited)
+        self.level_slider.valueChanged.connect(lambda v: self.level.setValue(v / 2))
+        self.level.valueChanged.connect(self._level_changed)
+        for s in (self.start, self.end, self.fade_in, self.fade_out):
+            s.valueChanged.connect(self._times_edited)
+        self.delay.valueChanged.connect(self._delay_edited)
+        self.then_combo.activated.connect(self._then_changed)
+        self.then_wait.valueChanged.connect(self._then_wait_changed)
+        self.goto.editingFinished.connect(self._goto_edited)
+        self.stop_target.editingFinished.connect(self._stop_target_edited)
+        self.stop_target.textChanged.connect(self._stop_preview)
+        self.goto.textChanged.connect(self._goto_preview)
+        self.goto_action.activated.connect(self._goto_action_changed)
+        self.timeline.delayChanged.connect(self._timeline_delay)
+        self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        self.timeline.seekRequested.connect(
+            lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
+        self.timeline.playFrom.connect(
+            lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
+        self.wave.trimsChanged.connect(self._wave_edited)
+        self.wave.cursorMoved.connect(self._cursor_moved)
+        self.wave.playFrom.connect(
+            lambda t: self.cue and self.main.fire(self.cue, from_pos=t, audition=True))
+        self.reset_btn.clicked.connect(self._reset)
+        self.replace_btn.clicked.connect(lambda: self.main.replace_file(self.cue))
+        self.play_btn.clicked.connect(self._play)
+        self.stop_btn.clicked.connect(lambda: self.cue and self.main.stop_cue(self.cue))
+        self.route.activated.connect(self._route_changed)
+        self.route_all.clicked.connect(lambda: self.cue and self.main.route_to_all(self.cue))
+        self.set_cue(None)
+
+    # ------------------------------------------------------------ Network / MIDI cues
+
+    def _fill_send(self):
+        c = self.cue
+        p = c.params
+        if c.kind == "network":
+            self.net_box.show()
+            self.midi_box.hide()
+            self.net_dev.clear()
+            for d in self.main.show_.network:
+                label = showcontrol.DEVICE_TYPES.get(d.get("type"), ("",))[0]
+                self.net_dev.addItem(f"{d['name']}  ({label})", d["name"])
+            i = self.net_dev.findData(p.get("device", ""))
+            if i < 0 and p.get("device"):
+                self.net_dev.addItem(f"{p['device']} (not in the device list)", p["device"])
+                i = self.net_dev.count() - 1
+            if self.net_dev.count() == 0:
+                self.net_dev.addItem("No devices yet: click Devices…", "")
+                i = 0
+            self.net_dev.setCurrentIndex(max(0, i))
+            self._fill_net_commands()
+            key = "cue" if p.get("cmd") == "fire" else "num"
+            self.net_a.setText(str(p.get(key, "")))
+            self.net_b.setText(str(p.get("list", "")))
+            self.net_text.setText(p.get("text", ""))
+        else:
+            self.net_box.hide()
+            self.midi_box.show()
+            self.midi_msg.setCurrentIndex(max(0, self.midi_msg.findData(p.get("msg", "pc"))))
+            self.midi_ch.setValue(int(p.get("ch", 1)))
+            self.midi_num.setValue(int(p.get("num", 0)))
+            self.midi_val.setValue(int(p.get("val", 127)))
+            self.midi_dev.setValue(int(p.get("dev", 1)))
+            self.midi_cue.setText(str(p.get("cue", "")))
+            self.midi_list.setText(str(p.get("list", "")))
+            self.midi_hex.setText(p.get("hex", ""))
+        self._send_fields()
+
+    def _device(self):
+        return showcontrol.find_device(self.main.show_, self.net_dev.currentData() or "")
+
+    def _fill_net_commands(self):
+        dev = self._device()
+        kind = dev.get("type", "osc") if dev else "osc"
+        self.net_cmd.clear()
+        for key, label in showcontrol.NET_COMMANDS.get(kind, {}).items():
+            self.net_cmd.addItem(label, key)
+        i = self.net_cmd.findData(self.cue.params.get("cmd", "")) if self.cue else -1
+        self.net_cmd.setCurrentIndex(max(0, i))
+
+    def _send_fields(self):
+        """Show only the boxes the chosen command / message needs, and what it will send."""
+        c = self.cue
+        if c is None or not c.is_send:
+            return
+        if c.kind == "network":
+            dev = self._device()
+            kind = dev.get("type", "osc") if dev else "osc"
+            cmd = self.net_cmd.currentData() or "custom"
+            a = {("eos", "fire"): "Cue #", ("eos", "macro"): "Macro #", ("x32", "scene"): "Scene #",
+                 ("wing", "item"): "Show item #"}.get((kind, cmd))
+            self.lbl_na.setText(a or "")
+            for w in (self.lbl_na, self.net_a):
+                w.setVisible(bool(a))
+            self.net_a.setToolTip({"Scene #": "00 to 99, as numbered on the X32 / M32",
+                                   "Show item #": "Its number in the show list open on the Wing\n"
+                                                  "(a show must be open on the console)"}.get(a, ""))
+            for w in (self.lbl_nb, self.net_b):
+                w.setVisible(kind == "eos" and cmd == "fire")
+            self.net_text.setVisible(cmd == "custom")
+        else:
+            m = self.midi_msg.currentData()
+            plain = m in ("pc", "note", "noteoff", "cc")
+            for w in (self.lbl_mch, self.midi_ch, self.lbl_mnum, self.midi_num):
+                w.setVisible(plain)
+            self.lbl_mnum.setText({"pc": "Program", "cc": "Controller"}.get(m, "Note"))
+            for w in (self.lbl_mval, self.midi_val):
+                w.setVisible(m in ("note", "cc"))
+            self.lbl_mval.setText("Velocity" if m == "note" else "Value")
+            msc_ = m.startswith("msc_")
+            for w in (self.lbl_mdev, self.midi_dev, self.lbl_mcue, self.midi_cue,
+                      self.lbl_mlist, self.midi_list):
+                w.setVisible(msc_)
+            self.midi_hex.setVisible(m == "hex")
+        what, err = self.main._send_preview(c)
+        if err:
+            self.send_info.setText(f"<span style='color:#ff8a80'>{err}</span>")
+        else:
+            where = ""
+            if c.kind == "midi":
+                where = "" if self.main.settings.midi_out else \
+                    "  <span style='color:#ffb74d'>(no MIDI output chosen yet: File ▸ Settings)</span>"
+            elif (dev := self._device()) is not None:
+                where = f"  ({dev.get('host')}:{dev.get('port')})"
+            self.send_info.setText(f"Sends <b>{what}</b>{where}")
+
+    def _net_dev_changed(self, _i):
+        if self._loading or self.cue is None:
+            return
+        self._fill_net_commands()
+        self._send_edited()
+
+    def _send_edited(self, *_):
+        c = self.cue
+        if self._loading or c is None or not c.is_send:
+            return
+        p = dict(c.params)
+        if c.kind == "network":
+            p["device"] = self.net_dev.currentData() or ""
+            p["cmd"] = self.net_cmd.currentData() or "custom"
+            if p["cmd"] == "fire":
+                p["cue"] = self.net_a.text().strip()
+            else:
+                p["num"] = self.net_a.text().strip()
+            p["list"] = self.net_b.text().strip()
+            p["text"] = self.net_text.text().strip()
+        else:
+            p.update(msg=self.midi_msg.currentData(), ch=self.midi_ch.value(),
+                     num=self.midi_num.value(), val=self.midi_val.value(),
+                     dev=self.midi_dev.value(), cue=self.midi_cue.text().strip(),
+                     list=self.midi_list.text().strip(), hex=self.midi_hex.text().strip())
+        if p != c.params:
+            old_auto = control_auto_name(c, self.main.show_)
+            c.params = p
+            if c.name in ("", old_auto):
+                c.name = control_auto_name(c, self.main.show_)
+                self.name.setText(c.name)
+            self.edited.emit(c, False)
+        self._send_fields()
+
+    # ------------------------------------------------------------ triggers
+
+    def fill_triggers(self):
+        from PySide6.QtGui import QKeySequence
+        c = self.cue
+        was = self._loading
+        self._loading = True
+        self.hotkey.setKeySequence(QKeySequence(c.hotkey if c else ""))
+        self.midi_trig.setText(midi.describe_trigger(c.midi_trigger) if c and c.midi_trigger
+                               else "none")
+        self.unlearn_btn.setVisible(bool(c and c.midi_trigger))
+        self._loading = was
+
+    def _hotkey_edited(self):
+        from PySide6.QtGui import QKeySequence
+        c = self.cue
+        if self._loading or c is None:
+            return
+        text = self.hotkey.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        if text != c.hotkey and not self.main.set_hotkey(c, text):
+            self.fill_triggers()                        # refused: show the old one again
+        elif text:
+            self.main.tree.setFocus()                   # done: the key works straight away
+
+    def _learn_midi(self):
+        c = self.cue
+        if c is None:
+            return
+        if self.main.midi_learn(lambda trig, cue=c: self.main.set_midi_trigger(cue, trig),
+                                f"cue {c.number}"):
+            self.midi_trig.setText("listening… play a note or press a button")
+
+    def _play(self):
+        if self.cue is not None and self.cue.is_group and self.timeline.cursor is not None:
+            self.main.play_group_from(self.cue, self.timeline.cursor, audition=True)
+        elif self.cue is not None:
+            from_pos = self.wave.cursor if self.cue.has_media else None
+            self.main.fire(self.cue, from_pos=from_pos, audition=True)
+
+    def _then_changed(self, _index):
+        if self._loading or self.cue is None:
+            return
+        self.main.set_then(self.cue, self.then_combo.currentData())
+
+    def _then_wait_changed(self, *_):
+        if self._loading or self.cue is None:
+            return
+        self.cue.then_wait = round(self.then_wait.value(), 3)
+        self.edited.emit(self.cue, False)
+
+    def _control_changed(self, change):
+        """Apply a change to a Stop / Fade cue, keeping its automatic name up to date."""
+        c = self.cue
+        old_auto = control_auto_name(c)
+        change(c)
+        if c.name in ("", old_auto):
+            c.name = control_auto_name(c)
+            self.name.setText(c.name)
+        self.edited.emit(c, False)
+        self._stop_preview(self.stop_target.text())
+
+    def _stop_target_edited(self):
+        if self._loading or self.cue is None or not self.cue.is_control:
+            return
+        value = self.stop_target.text().strip()
+        if value != self.cue.stop_target:
+            self._control_changed(lambda c: setattr(c, "stop_target", value))
+        self._stop_preview(value)
+
+    def _stop_preview(self, text: str):
+        t = text.strip()
+        c = self.cue
+        if c is None:
+            return
+        fade = f"{c.fade_out:g} s fade" if c.fade_out else "no fade"
+        if c.is_fade:
+            lvl = "silence" if c.fade_level <= -60 else f"{c.fade_level:g} dB"
+            if not t:
+                self.stop_info.setText("<span style='color:#ff8a80'>Type the number of the cue to fade</span>")
+                return
+            target = self.main.find_cue(t, numbers_only=True)
+            if target is None or not (target.has_media or target.is_group):
+                self.stop_info.setText(f"<span style='color:#ff8a80'>No cue {t} to fade</span>")
+            else:
+                self.stop_info.setText(f"→ {target.number}  {target.name}: to {lvl} over {c.fade_out:g} s")
+            return
+        if not t:
+            self.stop_info.setText(f"(everything playing when this cue is fired, {fade})")
+            return
+        target = self.main.find_cue(t, numbers_only=True)
+        if target is None:
+            self.stop_info.setText(f"<span style='color:#ff8a80'>No cue {t}</span>")
+        else:
+            self.stop_info.setText(f"→ {target.number}  {target.name}  ({fade})")
+
+    def _goto_edited(self):
+        if self._loading or self.cue is None:
+            return
+        value = self.goto.text().strip()
+        if value != self.cue.goto:
+            self.cue.goto = value
+            self.edited.emit(self.cue, False)
+
+    def _goto_action_changed(self, _index):
+        if self._loading or self.cue is None:
+            return
+        self.main.set_goto_action(self.cue, self.goto_action.currentData())
+
+    def _fill_goto_action(self):
+        c = self.cue
+        if c is None:
+            return
+        wait = c.then == "none" or (c.then == "follow" and c.goto_wait)
+        self.goto_action.setCurrentIndex(1 if wait else 0)
+        self.goto_action.setEnabled(bool(self.goto.text().strip()) and not self.main.show_mode)
+
+    def _goto_preview(self, text: str):
+        t = text.strip()
+        self.goto_action.setEnabled(bool(t) and not self.main.show_mode)
+        if not t:
+            self.goto_info.setText("(the next cue in the list)")
+            return
+        target = self.main.find_cue(t, numbers_only=True)
+        if target is None:
+            self.goto_info.setText(f"<span style='color:#ff8a80'>No cue {t}: "
+                                   "the show would continue with the next cue</span>")
+        elif self.cue is not None and target is self.cue:
+            self.goto_info.setText("→ this cue again (with ↓ it loops until stopped)")
+        else:
+            g = self.main.show_.parent_of(target.id)
+            where = f" (group {g.number})" if g is not None else ""
+            self.goto_info.setText(f"→ {target.number}  {target.name}{where}")
+
+    def _fill_then(self):
+        c = self.cue
+        top = c is not None and self.main.show_.parent_of(c.id) is None
+        for w in (self.lbl_then, self.then_combo, self.lbl_wait, self.then_wait,
+                  self.lbl_goto, self.goto, self.goto_action, self.goto_info):
+            w.setVisible(top)
+        if not top:
+            return
+        self.then_combo.setCurrentIndex(max(0, self.then_combo.findData(c.then)))
+        self.then_wait.setValue(c.then_wait)
+        self.goto.setText(c.goto)
+        self._goto_preview(c.goto)
+        self._fill_goto_action()
+        follow = c.then == "follow"
+        self.lbl_wait.setEnabled(follow)
+        self.then_wait.setEnabled(follow)
+
+    def _delay_edited(self, *_):
+        if self._loading or self.cue is None:
+            return
+        self.cue.delay = round(self.delay.value(), 3)
+        self.edited.emit(self.cue, False)
+
+    def _timeline_delay(self, cue_id, value):
+        child = self.main.show_.find(cue_id)
+        if child is None:
+            return
+        g = self.main.show_.parent_of(cue_id)
+        if g is not None and g.is_playlist:          # the bar's start -> the gap before it
+            base = next((ln.base for ln in self.timeline.lanes if ln.cue_id == cue_id), 0.0)
+            value = round(max(0.0, value - base), 3)
+        child.delay = value
+        self.edited.emit(child, False)
+
+    def _group_opts_enable(self):
+        c = self.cue
+        pl = c is not None and c.is_playlist
+        locked = self.main.show_mode
+        self.loop_box.setEnabled(pl and not locked)
+        self.loop_count.setEnabled(pl and not locked and not (c is not None and c.loop))
+        self.shuffle_box.setEnabled(pl and not locked)
+        if c is None or not c.is_group:
+            return
+        if pl:
+            info = "each cue starts when the one before it ends"
+            passes = playlist_passes(c)
+            if passes is None:
+                info += ", then from the top again, until stopped"
+            elif passes > 1:
+                info += f"; the whole list plays {passes} times"
+            self.timeline.empty_text = ("This playlist is empty.\n"
+                                        "Drop audio or video files on it in the list (or drag cues onto it).")
+            self.timeline.setToolTip("The cues play from top to bottom. Drag a cue right for a gap before it.\n"
+                                     "Click a cue to edit it. Hold Shift for fine steps.")
+        else:
+            info = "GO starts every cue, each after its own delay"
+            self.timeline.empty_text = ("This group is empty.\n"
+                                        "Drag cues onto it in the list, or drop audio/video files on it.")
+            self.timeline.setToolTip("Drag a cue left or right to change when it starts.\n"
+                                     "Click a cue to edit it. Hold Shift for fine steps.")
+        self.group_info.setText(info)
+
+    def _group_opts_changed(self, *_):
+        c = self.cue
+        if self._loading or c is None or not c.is_group:
+            return
+        c.group_mode = self.group_mode.currentData()
+        c.loop = self.loop_box.isChecked()
+        c.loop_count = self.loop_count.value()
+        c.shuffle = self.shuffle_box.isChecked()
+        self.set_cue(c)                                  # labels, timeline layout
+        self.edited.emit(c, False)
+
+    def refresh_timeline(self):
+        """Redraw the group's lanes from its cues. A playlist's cues sit end to end."""
+        from opencue.timeline import Lane
+        g = self.cue
+        if g is None or not g.is_group:
+            return
+        lanes = []
+        t = 0.0
+        for k, ch in enumerate(g.children, 1):
+            dur = self.main.media.duration(ch)
+            length = ch.play_length(dur)
+            label = f"{ch.number}  {ch.name}".strip()
+            if g.is_playlist:
+                lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
+                                  ch.fade_in, ch.fade_out, base=t))
+                t += ch.delay + (length if length is not None else 3.0)
+            else:
+                lanes.append(Lane(ch.id, label, ch.kind, ch.delay, length,
+                                  ch.fade_in, ch.fade_out))
+        self.timeline.set_lanes(lanes)
+
+    def _cursor_moved(self, t):
+        """Clicked the waveform / filmstrip: if this cue is playing, jump there now."""
+        c = self.cue
+        if c is None:
+            return
+        if c.kind == "video":
+            self.show_preview(t)
+            if self.main.video.is_playing(c.id):
+                end = c.effective_end(self.duration)
+                t = max(c.start, min(t, (end - 0.05) if end else t))
+                self.main.video.seek(c.id, t)
+        elif self.main.audio_playing(c.id):
+            self.main.fire(c, from_pos=t, audition=c.id in self.main._auditioning)
+
+    # ---------------------------------------------------------------- video editor
+
+    def _thumbs_for(self, path: str):
+        from PySide6.QtGui import QImage
+        if path not in self._thumb_cache:
+            vis = self.main.media.visuals.get(path)
+            if vis is None:
+                return []
+            self._thumb_cache[path] = [QImage.fromData(b) for b in vis.thumbs]
+        return self._thumb_cache[path]
+
+    def _set_preview_image(self, img):
+        from PySide6.QtGui import QPixmap
+        if img is None or img.isNull():
+            return
+        pm = QPixmap.fromImage(img).scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+        self.preview.setPixmap(pm)
+
+    def show_preview(self, t: float):
+        """Show the frame at time t: the nearest thumbnail now, the exact frame when it's ready."""
+        c = self.cue
+        if c is None or c.kind != "video":
+            return
+        self._preview_t = round(max(0.0, t), 3)
+        vis = self.main.media.visuals.get(c.path)
+        thumbs = self._thumbs_for(c.path)
+        if vis and thumbs:
+            i = min(range(len(vis.times)), key=lambda j: abs(vis.times[j] - t))
+            self._set_preview_image(thumbs[i])
+        if vis is not None:
+            self.main.media.request_frame(c.path, self._preview_t)
+
+    def _frame_ready(self, path: str, t: float, data: bytes):
+        from PySide6.QtGui import QImage
+        c = self.cue
+        if c is not None and c.path == path and self._preview_t == t:
+            self._set_preview_image(QImage.fromData(data))
+
+    def _show_video(self):
+        """The video editor: filmstrip + soundtrack with trims and fades, and a preview."""
+        from PySide6.QtGui import QImage
+        c = self.cue
+        mm = self.main.media
+        is_still = c.path.lower().endswith(tuple(STILL_EXTS))
+        where = "in a window" if self.main.video.is_windowed(c.screen) else f"full screen on screen {c.screen + 1}"
+        self.preview_caption.setText(f"{'Still image' if is_still else 'Video'}: plays {where}")
+        self.preview_box.show()
+        self.preview.clear()
+        self.preview.setText("")
+        if not self.main.video.available:
+            self.wave.clear("Video is not available: install libmpv (see README)")
+            return
+        if mm.state(c) == "error":
+            self.wave.clear(f"Can't use this file: {mm.errors.get(c.path, '')}")
+            return
+        if is_still:
+            self.wave.clear("Still image: it shows until it's stopped (Esc, STOP or a Stop cue).\n"
+                            "Fade in sets how it appears; Stop fades set how it goes.")
+            self._set_preview_image(QImage(c.path))
+            return
+        vis = mm.visuals.get(c.path)
+        if vis is None:
+            mm.request_visual(c)
+        dur = self.duration or (vis.duration if vis else None)
+        if not dur:
+            err = mm.visual_errors.get(c.path)
+            self.wave.clear(err or "Reading the video…")
+            self.preview.setText("…")
+            return
+        self.duration = dur
+        thumbs = self._thumbs_for(c.path) if vis else []
+        self.wave.set_video(thumbs, vis.times if vis else [], vis.peaks if vis else None, dur)
+        err = mm.visual_errors.get(c.path)
+        if err:
+            self.preview.setText(err)
+        self._push_wave()
+        self.show_preview(self.wave.cursor if self.wave.cursor is not None else c.start)
+
+    def fill_route(self):
+        """Fill the output (audio) or screen (video) picker for this cue."""
+        c = self.cue
+        self.route.blockSignals(True)
+        self.route.clear()
+        if c is None or not c.has_media:
+            self.route.blockSignals(False)
+            return
+        if c.kind == "audio":
+            self.route_label.setText("Output")
+            self.route_all.setText("Use for all audio cues")
+            choices = output_choices(self.main.engine.channels)
+            for label, value in choices:
+                self.route.addItem(label, value)
+            i = self.route.findData(c.output)
+            if i < 0:   # saved on a bigger interface
+                self.route.addItem(f"Out {output_label(c.output)} (not available)", c.output)
+                i = self.route.count() - 1
+        else:
+            self.route_label.setText("Screen")
+            self.route_all.setText("Use for all video cues")
+            for label, value in screen_choices():
+                self.route.addItem(label, value)
+            i = self.route.findData(c.screen)
+            if i < 0:
+                self.route.addItem(f"Screen {c.screen + 1} (not connected: plays in a window)", c.screen)
+                i = self.route.count() - 1
+        self.route.setCurrentIndex(i)
+        self.route.blockSignals(False)
+
+    def _route_changed(self, _index):
+        c = self.cue
+        if c is None or self._loading:
+            return
+        value = self.route.currentData()
+        if c.kind == "audio":
+            c.output = value
+        else:
+            c.screen = int(value)
+            where = "in a window" if self.main.video.is_windowed(c.screen) else f"full screen on screen {c.screen + 1}"
+            self.preview_caption.setText(f"Plays {where}")
+        self.edited.emit(c, False)
+
+    # ---------------------------------------------------------------- load
+
+    def set_cue(self, cue: Cue | None):
+        self._set_cue(cue)
+        self._loading = True
+        self.color.setCurrentIndex(max(0, self.color.findData(cue.color if cue else "")))
+        self.flag_btn.setChecked(bool(cue and cue.flagged))
+        if cue is None or self.notes.toPlainText() != cue.notes:
+            self.notes.setPlainText(cue.notes if cue else "")
+        self._loading = False
+        self.apply_lock()
+
+    # widgets that change the show (Show Mode turns them off)
+    def _edit_widgets(self):
+        return [self.number, self.name, self.color, self.level_slider, self.level,
+                self.start, self.end, self.fade_in, self.fade_out, self.delay, self.reset_btn,
+                self.then_combo, self.then_wait, self.goto, self.goto_action, self.stop_target,
+                self.group_mode, self.loop_box, self.loop_count, self.shuffle_box,
+                self.hotkey, self.learn_btn, self.unlearn_btn, *self._send_widgets,
+                self.route,
+                self.route_all, self.replace_btn]
+
+    def apply_lock(self):
+        """Show Mode: look but don't touch. ▶ Play / Stop, the flag and the
+        green listening point still work."""
+        locked = self.main.show_mode
+        if locked:
+            for w in self._edit_widgets():
+                w.setEnabled(False)
+        self.notes.setReadOnly(locked)
+        self.wave.locked = locked
+        self.timeline.locked = locked
+
+    def _color_changed(self, _index):
+        if self._loading or self.cue is None:
+            return
+        self.main.set_color([self.cue], self.color.currentData() or "")
+
+    def _flag_changed(self, on):
+        if self._loading or self.cue is None:
+            return
+        self.main.set_flag([self.cue], bool(on))
+
+    def _notes_changed(self):
+        if self._loading or self.cue is None or self.notes.isReadOnly():
+            return
+        self.cue.notes = self.notes.toPlainText()
+        self.main.notes_edited(self.cue)       # light: no panel reload while typing
+
+    def _set_cue(self, cue: Cue | None):
+        if cue is not self.cue:
+            self.wave.set_cursor(None)          # listening point belongs to one cue
+            self.timeline.set_cursor(None)
+        self.cue = cue
+        self._loading = True
+        self.fill_route()
+        enabled = cue is not None
+        for w in self.findChildren(QWidget):
+            if w is not self.wave and w is not self.timeline:
+                w.setEnabled(enabled)
+        is_group = cue is not None and cue.is_group
+        is_stop = cue is not None and cue.is_stop
+        is_fade = cue is not None and cue.is_fade
+        is_control = is_stop or is_fade
+        is_send = cue is not None and cue.is_send
+        for w in self.media_only:
+            w.setVisible(not is_group and not is_control and not is_send)
+        if is_send:
+            for w in (self.lbl_delay, self.delay):
+                w.setVisible(True)
+        self.send_row.setVisible(is_send)
+        if is_control:
+            for w in (self.lbl_fo, self.fade_out, self.lbl_delay, self.delay):
+                w.setVisible(True)
+        for w in (self.level_label, self.level_slider, self.level):
+            w.setVisible(not is_stop and not is_send)
+        self.play_btn.setVisible(not is_control and not is_send)
+        self.stop_row.setVisible(is_control)
+        self.group_row.setVisible(is_group)
+        self.lbl_target.setText("Fades cue #" if is_fade else "Stops cue #")
+        self.stop_target.setPlaceholderText("cue #" if is_fade else "everything")
+        self.lbl_fo.setText("Fade time" if is_fade else "Fade out")
+        self.preview_box.setVisible(cue is not None and cue.kind == "video")
+        self.view_stack.setCurrentIndex(1 if is_group else 0)
+        is_pl = cue is not None and cue.is_playlist
+        self.level_label.setText("Playlist level" if is_pl else "Group level" if is_group
+                                 else "Fade to" if is_fade else "Level")
+        self.level_slider.setToolTip(
+            f"Raises or lowers every cue in the {'playlist' if is_pl else 'group'} together"
+            if is_group else "")
+        self.fill_triggers()
+        if cue is None:
+            self.number.clear()
+            self.name.clear()
+            self.file_label.setText("No cue selected")
+            self.wave.clear("Drag audio or video files into the cue list to begin")
+            self._loading = False
+            return
+        mm = self.main.media
+        self.number.setText(cue.number)
+        self.name.setText(cue.name)
+        shown_level = cue.fade_level if cue.is_fade else cue.level_db
+        self.level.setValue(shown_level)
+        self.level_slider.setValue(int(round(shown_level * 2)))
+        self._fill_then()
+        if is_group:
+            self.group_mode.setCurrentIndex(1 if cue.is_playlist else 0)
+            self.loop_box.setChecked(cue.loop)
+            self.loop_count.setValue(max(1, cue.loop_count))
+            self.shuffle_box.setChecked(cue.shuffle)
+            self._group_opts_enable()
+            self.timeline.selected = None
+            self.refresh_timeline()
+            self._loading = False
+            return
+        if is_send:
+            self.duration = None
+            self.delay.setValue(cue.delay)
+            self._fill_send()
+            if cue.kind == "network":
+                self.wave.clear("Network cue: when it's fired, it sends an OSC message over the network:\n"
+                                "fire a cue on the lighting desk, recall a scene on the mixer…\n"
+                                "The devices (IP address, port) are in Show ▸ Network Devices.")
+            else:
+                self.wave.clear("MIDI cue: when it's fired, it sends a MIDI message to the MIDI output\n"
+                                "chosen in File ▸ Settings ▸ Show control: a program change for a mixer\n"
+                                "scene, MSC GO for a lighting desk, a note…")
+            self._loading = False
+            return
+        if is_control:
+            self.duration = None
+            self.fade_out.setValue(cue.fade_out)
+            self.delay.setValue(cue.delay)
+            self.stop_target.setText(cue.stop_target)
+            self._stop_preview(cue.stop_target)
+            if is_fade:
+                self.wave.clear("Fade cue: when it's fired, the cue it targets changes level while it plays\n"
+                                "(walk-in music down under a voice, then another Fade cue to bring it back).\n"
+                                "Fade to -60 dB = silent but still playing; use a Stop cue to stop it.")
+            else:
+                self.wave.clear("Stop cue: when it's fired, it fades out and stops what's playing.\n"
+                                "Set the fade time, and a cue number to stop just one cue.")
+            self._loading = False
+            return
+        self.duration = mm.duration(cue)
+        self.file_label.setText(cue.path)
+        self.delay.setValue(cue.delay)
+        maxv = self.duration if self.duration else 86400.0
+        self.start.setMaximum(maxv)
+        self.end.setMaximum(maxv)
+        self.start.setValue(cue.start)
+        self.end.setValue(cue.end if cue.end is not None else 0.0)
+        self.fade_in.setValue(cue.fade_in)
+        self.fade_out.setValue(cue.fade_out)
+        is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
+        for w in (self.start, self.end, self.reset_btn):
+            w.setEnabled(not is_still)
+        self.fade_out.setEnabled(not is_still)
+
+        state = mm.state(cue)
+        if cue.kind == "audio":
+            if state == "ready":
+                a = mm.audio[cue.path]
+                self.wave.set_audio(a.peaks, a.duration)
+                self._push_wave()
+            elif state == "error":
+                self.wave.clear(f"Can't use this file: {mm.errors.get(cue.path, '')}")
+            else:
+                self.wave.clear("Loading…")
+        else:
+            self._show_video()
+        self._loading = False
+
+    def _push_wave(self):
+        c = self.cue
+        if c is None or not self.duration:
+            return
+        end = c.effective_end(self.duration)
+        self.wave.set_trims(c.start, end, c.fade_in, c.fade_out)
+
+    # --------------------------------------------------------------- edits
+
+    def _text_edited(self):
+        if self._loading or self.cue is None:
+            return
+        self.cue.number = self.number.text().strip()
+        self.cue.name = self.name.text().strip()
+        self.edited.emit(self.cue, False)
+
+    def _level_changed(self, v):
+        if self._loading or self.cue is None:
+            return
+        self.level_slider.blockSignals(True)
+        self.level_slider.setValue(int(round(v * 2)))
+        self.level_slider.blockSignals(False)
+        if self.cue.is_fade:
+            self._control_changed(lambda c: setattr(c, "fade_level", float(v)))
+            return
+        self.cue.level_db = float(v)
+        self.edited.emit(self.cue, True)
+
+    def _times_edited(self, *_):
+        if self._loading or self.cue is None:
+            return
+        c = self.cue
+        if c.is_control:                    # Stop / Fade cues only have their fade time
+            c.fade_out = round(self.fade_out.value(), 2)
+            self._stop_preview(self.stop_target.text())
+            self.edited.emit(c, False)
+            return
+        dur = self.duration
+        start = self.start.value()
+        end = self.end.value() or None
+        if end is not None and dur is not None and end >= dur - 0.001:
+            end = None
+        eff_end = end if end is not None else dur
+        if eff_end is not None and start > eff_end - MIN_LEN:
+            start = max(0.0, eff_end - MIN_LEN)
+        length = (eff_end - start) if eff_end is not None else None
+        fi, fo = self.fade_in.value(), self.fade_out.value()
+        if length is not None and fi + fo > length:
+            if self.sender() is self.fade_in:
+                fi = max(0.0, length - fo)
+            else:
+                fo = max(0.0, length - fi)
+        c.start, c.end, c.fade_in, c.fade_out = start, end, fi, fo
+        self._reflect_values()
+        self._push_wave()
+        self.edited.emit(c, False)
+
+    def _wave_edited(self, start, end, fi, fo):
+        c = self.cue
+        if c is None:
+            return
+        if c.kind == "video":
+            old_end = c.effective_end(self.duration)
+            if abs(start - c.start) > 1e-6:
+                self.show_preview(start)
+            elif old_end is not None and abs(end - old_end) > 1e-6:
+                self.show_preview(max(start, end - 0.04))
+        c.start = start
+        c.end = None if (self.duration and end >= self.duration - 0.001) else end
+        c.fade_in, c.fade_out = fi, fo
+        self._reflect_values()
+        self.edited.emit(c, False)
+
+    def _reflect_values(self):
+        c = self.cue
+        self._loading = True
+        self.start.setValue(c.start)
+        self.end.setValue(c.end if c.end is not None else 0.0)
+        self.fade_in.setValue(c.fade_in)
+        self.fade_out.setValue(c.fade_out)
+        self._loading = False
+
+    def _reset(self):
+        if self.cue is None:
+            return
+        self.cue.start, self.cue.end = 0.0, None
+        self.set_cue(self.cue)
+        self.edited.emit(self.cue, False)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.s = settings
+        form = QFormLayout(self)
+
+        self.device = QComboBox()
+        self.device.addItem("System default", "")
+        sd = get_sd()
+        if sd is not None:
+            try:
+                apis = sd.query_hostapis()
+                for d in sd.query_devices():
+                    if d["max_output_channels"] >= 2:
+                        api = apis[d["hostapi"]]["name"]
+                        self.device.addItem(f"{d['name']}  ({api})", d["name"])
+            except Exception:
+                pass
+        i = self.device.findData(settings.audio_device)
+        self.device.setCurrentIndex(max(0, i))
+        form.addRow("Audio output", self.device)
+
+        self.channels = QComboBox()
+        for n in (2, 4, 6, 8, 10, 12, 16, 24, 32):
+            self.channels.addItem(f"{n} outputs", n)
+        self.channels.setCurrentIndex(max(0, self.channels.findData(settings.channels)))
+        self.channels.setToolTip("How many outputs of your interface to use. Each cue picks its output\n"
+                                 "in the cue panel. Keep 2 for \"System default\".")
+        form.addRow("Outputs to use", self.channels)
+
+        self.audition = QComboBox()
+        self.audition.addItem("The show output (no separate audition)", "")
+        for label, value in output_choices(max(2, settings.channels)):
+            if value == "1+2":
+                continue
+            self.audition.addItem(f"Show interface, {label.lower()}", f"outs:{value}")
+        if sd is not None:
+            try:
+                for d in sd.query_devices():
+                    if d["max_output_channels"] >= 2 and d["name"] != settings.audio_device:
+                        self.audition.addItem(f"Another device: {d['name']}", f"device:{d['name']}")
+            except Exception:
+                pass
+        i = self.audition.findData(settings.audition)
+        if i < 0 and settings.audition:
+            self.audition.addItem(f"{settings.audition} (not available now)", settings.audition)
+            i = self.audition.count() - 1
+        self.audition.setCurrentIndex(max(0, i))
+        self.audition.setToolTip("Where ▶ Play (auditioning a cue while you edit) is heard.\n"
+                                 "GO always plays to the show output. Pick your headphone outputs here,\n"
+                                 "so previewing a cue during the show never reaches the house.")
+        form.addRow("Audition (▶ Play)", self.audition)
+
+        self.rate = QComboBox()
+        for r in (44100, 48000, 96000):
+            self.rate.addItem(f"{r} Hz", r)
+        self.rate.setCurrentIndex(max(0, self.rate.findData(settings.rate)))
+        form.addRow("Sample rate", self.rate)
+
+        self.block = QComboBox()
+        for b in (128, 256, 512, 1024, 2048):
+            self.block.addItem(f"{b} samples ({b / 48:.1f} ms)", b)
+        self.block.setCurrentIndex(max(0, self.block.findData(settings.blocksize)))
+        self.block.setToolTip("Smaller = GO responds faster. Larger = safer on slow computers.")
+        form.addRow("Buffer size", self.block)
+
+        self.stop_fade = QDoubleSpinBox()
+        self.stop_fade.setRange(0, 10)
+        self.stop_fade.setSingleStep(0.5)
+        self.stop_fade.setSuffix(" s")
+        self.stop_fade.setValue(settings.stop_fade)
+        form.addRow("Stop All (Esc) fade", self.stop_fade)
+
+        self.double_go = QDoubleSpinBox()
+        self.double_go.setRange(0, 2)
+        self.double_go.setSingleStep(0.1)
+        self.double_go.setSuffix(" s")
+        self.double_go.setValue(settings.double_go)
+        self.double_go.setToolTip("A second GO within this time is ignored (protects against double-taps)")
+        form.addRow("Double-GO protection", self.double_go)
+
+        self.go_key = QComboBox()
+        for value, (label, _q, _m) in GO_KEYS.items():
+            self.go_key.addItem(label, value)
+        self.go_key.setCurrentIndex(max(0, self.go_key.findData(settings.go_key)))
+        self.go_key.setToolTip("The key that fires the next cue. Esc always stops everything.\n"
+                               "Page Down is what most presentation clickers send.")
+        form.addRow("GO key", self.go_key)
+
+        self.advance = QCheckBox("When the cue at the GO marker finishes, move the marker to the next cue")
+        self.advance.setChecked(settings.advance_on_end)
+        form.addRow("Stand by", self.advance)
+
+        self.keep_black = QCheckBox("Keep a black screen up between video cues\n"
+                                    "(with a projector, so the audience never sees the desktop)")
+        self.keep_black.setChecked(settings.video_keep_black)
+        form.addRow("Video", self.keep_black)
+        self.windowed = QCheckBox("Show video in a window instead of full screen (for testing)")
+        self.windowed.setChecked(settings.video_windowed)
+        form.addRow("", self.windowed)
+
+        self.cache_btn = QPushButton("Clear decoded-audio cache")
+        self.cache_btn.clicked.connect(self._clear_cache)
+        form.addRow("Disk cache", self.cache_btn)
+
+        # ---- show control: MIDI and OSC
+        head = QLabel("Show control (MIDI and OSC)")
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        form.addRow(head)
+        self.midi_in = QComboBox()
+        self.midi_out = QComboBox()
+        for box, ports, saved in ((self.midi_in, midi.list_ports(False), settings.midi_in),
+                                  (self.midi_out, midi.list_ports(True), settings.midi_out)):
+            box.addItem("None", "")
+            for pid, name in ports:
+                box.addItem(name, pid)
+            i = box.findData(saved)
+            if i < 0 and saved:
+                box.addItem(f"{saved} (not connected now)", saved)
+                i = box.count() - 1
+            box.setCurrentIndex(max(0, i))
+        self.midi_in.setToolTip("MIDI coming in: a pedal, a keyboard, a console… fires GO, STOP "
+                                "or the cues you teach it")
+        self.midi_out.setToolTip("Where MIDI cues send their messages (a USB MIDI interface "
+                                 "to the desk or the mixer)")
+        form.addRow("MIDI input", self.midi_in)
+        form.addRow("MIDI output", self.midi_out)
+        self._trig = {"go": settings.midi_go, "stop": settings.midi_stop}
+        self.trig_labels = {}
+        for key, label in (("go", "GO from MIDI"), ("stop", "STOP from MIDI")):
+            row = QHBoxLayout()
+            lab = QLabel()
+            self.trig_labels[key] = lab
+            learn = QPushButton("Learn")
+            learn.clicked.connect(lambda _=False, k=key: self._learn(k))
+            clear = QToolButton()
+            clear.setText("✕")
+            clear.clicked.connect(lambda _=False, k=key: self._set_trig(k, ""))
+            row.addWidget(learn)
+            row.addWidget(clear)
+            row.addWidget(lab, 1)
+            form.addRow(label, row)
+            self._set_trig(key, self._trig[key])
+        msc_row = QHBoxLayout()
+        self.msc_follow = QCheckBox("Follow MSC from the lighting desk: its GO cue N fires cue N here")
+        self.msc_follow.setChecked(settings.msc_follow)
+        self.msc_dev = QSpinBox()
+        self.msc_dev.setRange(0, 127)
+        self.msc_dev.setValue(settings.msc_device)
+        self.msc_dev.setPrefix("device ")
+        self.msc_dev.setToolTip("Only MSC for this device ID (127 = any)")
+        msc_row.addWidget(self.msc_follow, 1)
+        msc_row.addWidget(self.msc_dev)
+        form.addRow("", msc_row)
+        osc_row = QHBoxLayout()
+        self.osc_in = QCheckBox("Listen for OSC remote control on UDP port")
+        self.osc_in.setChecked(settings.osc_in)
+        self.osc_port = QSpinBox()
+        self.osc_port.setRange(1024, 65535)
+        self.osc_port.setValue(settings.osc_port)
+        osc_row.addWidget(self.osc_in, 1)
+        osc_row.addWidget(self.osc_port)
+        form.addRow("OSC in", osc_row)
+        self.follow_eos = QCheckBox("Follow Eos: when Eos fires cue N, fire cue N here")
+        self.follow_eos.setChecked(settings.follow_eos)
+        form.addRow("", self.follow_eos)
+        ip = local_ip()
+        hint = QLabel(f"Same commands as QLab: /go, /stop, /panic, /cue/N/start, /cue/N/stop, "
+                      f"/playhead/N.<br>This computer's address: <b>{ip}</b>. In Eos (Setup ▸ System ▸ "
+                      f"Show Control ▸ OSC): OSC TX on, TX IP {ip}, TX port = the port above.")
+        hint.setTextFormat(Qt.TextFormat.RichText)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a93a3;")
+        form.addRow("", hint)
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def _set_trig(self, key: str, trig: str):
+        self._trig[key] = trig
+        self.trig_labels[key].setText(midi.describe_trigger(trig) if trig else "none")
+
+    def _learn(self, key: str):
+        main = self.parent()
+        port = self.midi_in.currentData() or ""
+        if port != self.s.midi_in:                     # learn from the input picked here
+            self.s.midi_in = port
+            main._setup_control()
+        if main.midi_learn(lambda trig, k=key: self._set_trig(k, trig),
+                           "GO" if key == "go" else "STOP"):
+            self.trig_labels[key].setText("listening… play a note or press a button")
+
+    def _clear_cache(self):
+        freed = media_mod.clear_cache()
+        QMessageBox.information(self, "Cache", f"Freed {freed / 1e6:.0f} MB. Files will be decoded again when needed.")
+
+    def apply(self) -> tuple[bool, bool]:
+        """Save; return (audio_changed, rate_changed)."""
+        s = self.s
+        old = (s.audio_device, s.rate, s.blocksize, s.channels)
+        self.audition_changed = s.audition != (self.audition.currentData() or "")
+        s.audio_device = self.device.currentData()
+        s.rate = self.rate.currentData()
+        s.blocksize = self.block.currentData()
+        s.channels = self.channels.currentData()
+        s.audition = self.audition.currentData() or ""
+        s.stop_fade = self.stop_fade.value()
+        s.double_go = self.double_go.value()
+        s.advance_on_end = self.advance.isChecked()
+        s.go_key = self.go_key.currentData()
+        s.video_keep_black = self.keep_black.isChecked()
+        s.video_windowed = self.windowed.isChecked()
+        before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
+        s.midi_in = self.midi_in.currentData() or ""
+        s.midi_out = self.midi_out.currentData() or ""
+        s.midi_go, s.midi_stop = self._trig["go"], self._trig["stop"]
+        s.msc_follow = self.msc_follow.isChecked()
+        s.msc_device = self.msc_dev.value()
+        s.osc_in = self.osc_in.isChecked()
+        s.osc_port = self.osc_port.value()
+        s.follow_eos = self.follow_eos.isChecked()
+        self.control_changed = before != (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
+        new = (s.audio_device, s.rate, s.blocksize, s.channels)
+        return old != new, old[1] != new[1]
+
+
+# ======================================================================
+# Main window
+# ======================================================================
+
+def local_ip() -> str:
+    """This computer's address on the network (no traffic is sent)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("10.255.255.255", 1))
+            return sk.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+class NetworkDialog(QDialog):
+    """Show ▸ Network Devices: the desks and mixers Network cues send to."""
+
+    COLS = ["Name", "Type", "IP address", "Port"]
+
+    def __init__(self, devices: list, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Network Devices")
+        self.resize(760, 380)
+        v = QVBoxLayout(self)
+        tip = QLabel(
+            "The lighting desks, mixers and other OSC devices your Network cues send to. "
+            "They're saved with the show.<br>"
+            "<b>Eos</b>: Setup ▸ System ▸ Show Control ▸ OSC: OSC RX on, and the RX port here (often 8000). "
+            "<b>X32 / M32</b>: port 10023. <b>Wing</b>: port 2223, with a show open on the console.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#8a93a3;")
+        v.addWidget(tip)
+        self.table = QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 220)
+        self.table.setColumnWidth(2, 150)
+        self.table.setColumnWidth(3, 80)
+        self.table.verticalHeader().hide()
+        v.addWidget(self.table, 1)
+        for d in devices:
+            self._add_row(d)
+        row = QHBoxLayout()
+        add = QPushButton("Add device")
+        add.clicked.connect(lambda: self._add_row({"name": "", "type": "eos", "host": "", "port": 8000},
+                                                  edit=True))
+        rem = QPushButton("Remove")
+        rem.clicked.connect(self._remove)
+        test = QPushButton("Send test")
+        test.setToolTip("Sends a harmless message to the selected device. "
+                        "The X32 and the Wing answer it.")
+        test.clicked.connect(self._test)
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        for w in (add, rem, test):
+            row.addWidget(w)
+        row.addWidget(self.result, 1)
+        v.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+
+    def _add_row(self, d: dict, edit: bool = False):
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        name = QTableWidgetItem(d.get("name", ""))
+        name.setData(Qt.ItemDataRole.UserRole, d.get("name", ""))      # the name it had
+        self.table.setItem(r, 0, name)
+        kind = QComboBox()
+        for key, (label, _port) in showcontrol.DEVICE_TYPES.items():
+            kind.addItem(label, key)
+        kind.setCurrentIndex(max(0, kind.findData(d.get("type", "osc"))))
+        kind.setProperty("was", d.get("type", "osc"))
+        kind.currentIndexChanged.connect(lambda _i, k=kind: self._type_changed(k))
+        self.table.setCellWidget(r, 1, kind)
+        self.table.setItem(r, 2, QTableWidgetItem(d.get("host", "")))
+        self.table.setItem(r, 3, QTableWidgetItem(str(d.get("port", ""))))
+        if edit:
+            self.table.setCurrentCell(r, 0)
+            self.table.editItem(name)
+
+    def _type_changed(self, combo):
+        for r in range(self.table.rowCount()):
+            if self.table.cellWidget(r, 1) is combo:
+                old = showcontrol.DEVICE_TYPES[combo.property("was")][1]
+                port = self.table.item(r, 3)
+                if port.text().strip() in ("", str(old)):          # keep a port the user typed
+                    port.setText(str(showcontrol.DEVICE_TYPES[combo.currentData()][1]))
+                combo.setProperty("was", combo.currentData())
+
+    def _remove(self):
+        r = self.table.currentRow()
+        if r >= 0:
+            self.table.removeRow(r)
+
+    def _row(self, r: int) -> dict:
+        kind = self.table.cellWidget(r, 1).currentData()
+        try:
+            port = int(self.table.item(r, 3).text().strip())
+        except ValueError:
+            port = showcontrol.DEVICE_TYPES[kind][1]
+        name = self.table.item(r, 0).text().strip()
+        if not name:
+            name = showcontrol.DEVICE_TYPES[kind][0].split()[-1] if kind != "osc" else "OSC device"
+        return {"name": name, "type": kind, "host": self.table.item(r, 2).text().strip(), "port": port}
+
+    def devices(self) -> list:
+        out, seen = [], set()
+        for r in range(self.table.rowCount()):
+            d = self._row(r)
+            base, k = d["name"], 2
+            while d["name"].lower() in seen:                       # names must be unique
+                d["name"] = f"{base} {k}"
+                k += 1
+            seen.add(d["name"].lower())
+            out.append(d)
+        return out
+
+    def renamed(self) -> dict:
+        devs = self.devices()
+        out = {}
+        for r, d in enumerate(devs):
+            was = self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)
+            if was and was != d["name"]:
+                out[was] = d["name"]
+        return out
+
+    def _test(self):
+        r = self.table.currentRow()
+        if r < 0:
+            self.result.setText("Select a device first.")
+            return
+        d = self._row(r)
+        if not d["host"]:
+            self.result.setText("<span style='color:#ff8a80'>Type its IP address first.</span>")
+            return
+        msgs = showcontrol.test_message(d)
+        if not msgs:
+            self.result.setText("Nothing to test for this type: try a Network cue's ▶ Send now.")
+            return
+        try:
+            reply = osc.send(d["host"], d["port"], msgs,
+                             wait_reply=1.0 if d["type"] in ("x32", "wing") else 0.0)
+        except OSError as e:
+            self.result.setText(f"<span style='color:#ff8a80'>Can't send: {e.strerror or e}</span>")
+            return
+        if d["type"] == "eos":
+            self.result.setText("Sent /eos/ping. Eos only answers to its own OSC TX address; "
+                                "check its diagnostics tab to see it arrive.")
+        elif reply:
+            self.result.setText(f"<span style='color:#7ee08a'>✓ {d['name']} answered.</span>")
+        else:
+            self.result.setText("<span style='color:#ff8a80'>No answer: check the IP address, the "
+                                "port, and that this computer is on the same network.</span>")
+
+    def _ok(self):
+        for r in range(self.table.rowCount()):
+            host = self.table.item(r, 2).text().strip()
+            if host and not re.fullmatch(r"[A-Za-z0-9.\-:]+", host):
+                self.result.setText(f"<span style='color:#ff8a80'>“{host}” isn't an IP address.</span>")
+                return
+        self.accept()
+
+
+class ControlBridge(QObject):
+    """Hands MIDI and OSC from their listening threads to the main thread."""
+    midi = Signal(object)
+    osc = Signal(str, list, str)
+
+
+class CheckDialog(QDialog):
+    """Show ▸ Check Show: what will go wrong in the show. Double-click a line to go to the cue."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("Check Show")
+        self.resize(820, 420)
+        v = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        f = self.summary.font()
+        f.setBold(True)
+        self.summary.setFont(f)
+        v.addWidget(self.summary)
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(["", "Cue", "What to fix"])
+        self.list.setRootIsDecorated(False)
+        self.list.setUniformRowHeights(True)
+        self.list.setColumnWidth(0, 34)
+        self.list.setColumnWidth(1, 200)
+        self.list.header().setStretchLastSection(True)
+        self.list.itemDoubleClicked.connect(self._go)
+        self.list.itemActivated.connect(self._go)
+        v.addWidget(self.list, 1)
+        hint = QLabel("Double-click a line to select that cue.  ✖ will go wrong in the show  ·  "
+                      "⚠ worth checking  ·  ⚑ flagged by you")
+        hint.setStyleSheet("color:#8a93a3;")
+        v.addWidget(hint)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        again = bb.addButton("Check Again", QDialogButtonBox.ButtonRole.ActionRole)
+        again.clicked.connect(self.main._run_checks)
+        bb.rejected.connect(self.close)
+        v.addWidget(bb)
+
+    def fill(self):
+        self.list.clear()
+        probs = self.main.problems
+        flagged = [c for c in self.main.show_.all_cues() if c.flagged]
+        for p in probs:
+            err = p.severity == "error"
+            it = QTreeWidgetItem(["✖" if err else "⚠", p.where, p.text])
+            it.setForeground(0, QBrush(QColor("#ff6b6b" if err else "#ffb74d")))
+            it.setToolTip(2, p.text)
+            it.setData(0, ROLE_ID, p.cue_id)
+            self.list.addTopLevelItem(it)
+        for c in flagged:
+            note = c.notes.strip().splitlines()[0] if c.notes.strip() else ""
+            it = QTreeWidgetItem(["⚑", f"{c.number}  {c.name}".strip(),
+                                  "Flagged" + (f": {note}" if note else "")])
+            it.setForeground(0, QBrush(QColor("#ffb74d")))
+            it.setData(0, ROLE_ID, c.id)
+            self.list.addTopLevelItem(it)
+        errs = sum(p.severity == "error" for p in probs)
+        warns = len(probs) - errs
+        if not probs:
+            text, color = "✓ No problems found.", "#7ee08a"
+        else:
+            parts = []
+            if errs:
+                parts.append(f"{errs} problem{'s' if errs > 1 else ''} that will go wrong in the show")
+            if warns:
+                parts.append(f"{warns} thing{'s' if warns > 1 else ''} worth checking")
+            text, color = ", ".join(parts) + ".", "#ff6b6b" if errs else "#ffb74d"
+        if flagged:
+            text += f"   {len(flagged)} flagged cue{'s' if len(flagged) > 1 else ''}."
+        self.summary.setText(text)
+        self.summary.setStyleSheet(f"color:{color};")
+
+    def _go(self, item, _col=0):
+        cid = item.data(0, ROLE_ID)
+        if cid:
+            self.main.select_cue(cid)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+        self.show_ = Show()
+        self.items: dict[str, QTreeWidgetItem] = {}
+        self._running: set[str] = set()
+        self._top_running: dict[str, bool] = {}      # top-level cue id -> was stopping
+        self._pending: dict[str, QTimer] = {}         # video cues waiting out a delay
+        self._group_started: dict[str, float] = {}
+        self._playlists: dict[str, dict] = {}         # playlist id -> its run (order, position…)
+        self._stop_requested: set[str] = set()       # stopped by hand: don't treat as "finished"
+        self._fired_at: dict[str, float] = {}        # main-list cue id -> when it was last fired
+        self._stop_runs: dict[str, tuple] = {}       # stop cue id -> (start, fade length)
+        self._armed: set[str] = set()                # started by GO/auto: ↓ and ⇊ apply
+        self._followed: dict[str, float] = {}        # ↓ scheduled: no new ↓ for this cue before…
+        self._auto_fired: set[str] = set()           # started by ↓ or ⇊, not by GO itself
+        self._auditioning: set[str] = set()          # cue ids playing to the audition output
+        self.aud_engine: AudioEngine | None = None   # audition on another sound device
+        self.show_mode = settings.show_mode           # editing locked during the show
+        self.midi_in = None                           # midi.Input / midi.Output, when chosen
+        self.midi_out = None
+        self.osc_server = None
+        self._learn = None                            # MIDI learn: callback for the next message
+        self._sent: dict[str, tuple] = {}             # send cue id -> (time, ok, what)
+        self._hotkeys: dict[str, str] = {}            # "F5" -> cue id
+        self._midi_map: dict[str, str] = {}           # "note:1:60" -> cue id
+        self.bridge = ControlBridge(self)
+        self.bridge.midi.connect(self._on_midi)
+        self.bridge.osc.connect(self._on_osc)
+        self.problems: list = []                      # from Check Show
+        self.check_dlg = None
+        self.check_timer = QTimer(self)
+        self.check_timer.setSingleShot(True)
+        self.check_timer.setInterval(700)
+        self.check_timer.timeout.connect(self._run_checks)
+        self.last_go = 0.0
+        self.last_esc = 0.0
+        self._screen_warned = False
+        self.history = History()
+        self.undo_timer = QTimer(self)           # quick bursts of edits = one undo step
+        self.undo_timer.setSingleShot(True)
+        self.undo_timer.setInterval(400)
+        self.undo_timer.timeout.connect(self._commit_undo)
+
+        self.media = MediaManager(settings.rate)
+        self.media.changed.connect(self._media_changed)
+        self.media.visualReady.connect(self._visual_ready)
+        self.engine = self._make_engine(start=False)    # opened once the window is up
+        self.video = VideoOutput(self)
+        self._configure_video()
+        self.video.keyPressed.connect(lambda k: self.go() if k == "go" else self.stop_all())
+        self.video.wantFocus.connect(self.take_focus)
+        self.video.error.connect(lambda m: self.flash(m, error=True))
+        self.video.cueEnded.connect(self._video_closed)
+        self.video.blackChanged.connect(lambda on: self.black_act.setChecked(on))
+
+        self._build_ui()
+        self._build_menus()
+        self._build_tools()
+        self._apply_go_key()
+        self._update_banner()
+        self._apply_show_mode()
+
+        self.ui_timer = QTimer(self)
+        self.ui_timer.setInterval(50)
+        self.ui_timer.timeout.connect(self._tick)
+        self.ui_timer.start()
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setSingleShot(True)
+        self.autosave_timer.setInterval(1200)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self.resize(1200, 820)
+        self._update_title()
+        self._init_show_defaults()
+        self.audio_seconds = 0.0
+        self._reset_history()
+        QTimer.singleShot(0, self._start_audio)
+
+    def _make_engine(self, start: bool = True) -> AudioEngine:
+        s = self.settings
+        e = AudioEngine(rate=s.rate, blocksize=s.blocksize,
+                        device=resolve_device(s.audio_device) if start else None,
+                        channels=s.channels)
+        if start:
+            e.start()
+            if hasattr(self, "meter"):
+                self.meter.set_channels(e.channels)
+        return e
+
+    def _start_audio(self):
+        """Open the sound card after the window is on screen (can take a moment)."""
+        if self.engine.started:
+            return
+        self.statusBar().showMessage("Starting audio…")
+        QApplication.processEvents()
+        t0 = time.perf_counter()
+        self.engine.device = resolve_device(self.settings.audio_device)
+        self.engine.start()
+        self.audio_seconds = time.perf_counter() - t0
+        self.meter.set_channels(self.engine.channels)
+        self._setup_audition()
+        self._setup_control()
+        self._update_banner()
+        self.inspector.fill_route()
+        self.statusBar().showMessage(f"Audio: {self.engine.device_name}", 4000)
+
+    # ------------------------------------------------------------ audition
+
+    def _setup_audition(self):
+        """Open the audition device, if audition goes to another sound device."""
+        if self.aud_engine is not None:
+            self.aud_engine.stop()
+            self.aud_engine = None
+        a = self.settings.audition
+        if a.startswith("device:"):
+            dev = resolve_device(a[len("device:"):])
+            e = AudioEngine(rate=self.settings.rate, blocksize=self.settings.blocksize,
+                            device=dev, channels=2)
+            e.start()
+            if e.silent or dev is None:
+                self.flash(f"The audition device isn't available ({a[len('device:'):]}); "
+                           "▶ Play goes to the show output.", error=True, ms=10000)
+                e.stop()
+            else:
+                self.aud_engine = e
+        self._update_play_labels()
+        self.check_timer.start()
+
+    def audition_on(self) -> bool:
+        a = self.settings.audition
+        return a.startswith("outs:") or (a.startswith("device:") and self.aud_engine is not None)
+
+    def _engines(self) -> list:
+        return [self.engine] + ([self.aud_engine] if self.aud_engine is not None else [])
+
+    def audio_playing(self, cue_id: str) -> bool:
+        return any(e.is_playing(cue_id) for e in self._engines())
+
+    def _update_play_labels(self):
+        on = self.audition_on()
+        if hasattr(self, "inspector"):
+            self.inspector.play_btn.setText("🎧  Audition" if on else "▶  Play")
+            self.inspector.play_btn.setToolTip(
+                ("Plays this cue to the audition output (headphones), not the house.\n" if on else
+                 "Plays this cue without moving the GO position.\n") +
+                "Starts from the green point if you clicked the waveform.")
+        if hasattr(self, "a_play"):
+            self.a_play.setText("Audition Selected Cue" if on else "Play Selected Cue")
+            self.a_play.setToolTip("Audition the selected cue (headphones)  (Ctrl+P)" if on
+                                   else "Play the selected cue (doesn't move GO)  (Ctrl+P)")
+
+    def _configure_video(self):
+        s = self.settings
+        self.video.configure(s.video_windowed, s.video_keep_black, len(QApplication.screens()),
+                             GO_KEYS[s.go_key][2])
+
+    def _apply_go_key(self):
+        label = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+        self.go_btn.setToolTip(f"Fire the next cue ({label})")
+        self.next_caption.setText(f"NEXT  ({label})")
+        self.go_act.setText(f"GO\t{label}")
+        self._configure_video()
+
+    def _init_show_defaults(self):
+        if self.show_.default_screen is None:
+            self.show_.default_screen = self.settings.video_screen
+
+    # ------------------------------------------------------------- layout
+
+    def _build_ui(self):
+        central = QWidget()
+        v = QVBoxLayout(central)
+        v.setContentsMargins(8, 8, 8, 4)
+
+        self.banner = QLabel()
+        self.banner.setWordWrap(True)
+        self.banner.setStyleSheet("background:#7f1d1d; color:white; padding:6px; border-radius:4px;")
+        self.banner.hide()
+        v.addWidget(self.banner)
+
+        top = QHBoxLayout()
+        self.go_btn = big_button("GO", "#2e7d32", "Fire the next cue")
+        self.stop_btn = big_button("STOP", "#b71c1c", "Stop everything with a fade (Esc). Press Esc twice to stop instantly.")
+        self.go_btn.clicked.connect(self.go)
+        self.stop_btn.clicked.connect(self.stop_all)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        gs = QHBoxLayout()
+        gs.addWidget(self.go_btn)
+        gs.addWidget(self.stop_btn)
+        left.addLayout(gs)
+        self.tools_row = QHBoxLayout()          # filled in by _build_tools()
+        self.tools_row.setSpacing(2)
+        left.addLayout(self.tools_row)
+        top.addLayout(left)
+
+        info = QVBoxLayout()
+        nl = QLabel("NEXT")
+        self.next_caption = nl
+        nl.setStyleSheet("color:#8a93a3; font-weight:bold;")
+        self.next_label = QLabel("—")
+        f = self.next_label.font()
+        f.setPointSize(20)
+        f.setBold(True)
+        self.next_label.setFont(f)
+        self.running_label = QLabel("")
+        self.running_label.setStyleSheet("color:#7ee08a;")
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        mono.setPointSize(self.font().pointSize() + 1)
+        self.running_label.setFont(mono)
+        self.next_notes = QLabel("")
+        self.next_notes.setWordWrap(True)
+        self.next_notes.setStyleSheet("color:#e8c97a; font-style:italic;")
+        self.next_notes.setToolTip("The notes of the cue on stand-by")
+        self.next_notes.hide()
+        info.addWidget(nl)
+        info.addWidget(self.next_label)
+        info.addWidget(self.next_notes)
+        info.addWidget(self.running_label)
+        info.addStretch()
+        top.addLayout(info, 1)
+
+        self.meter = Meter()
+        self.meter.set_channels(self.engine.channels)
+        top.addWidget(self.meter)
+        v.addLayout(top)
+
+        self.tree = CueTree()
+        self.tree.currentItemChanged.connect(self._current_changed)
+        self.tree.filesDropped.connect(self.add_files)
+        self.tree.orderChanged.connect(self._order_from_tree)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
+        self.tree.itemClicked.connect(self._item_clicked)
+        self.tree.itemDoubleClicked.connect(
+            lambda *_: None if self.show_mode else self.inspector.name.setFocus())
+
+        self.inspector = Inspector(self)
+        self.media.frameReady.connect(self.inspector._frame_ready)
+        self.inspector.edited.connect(self._cue_edited)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.tree)
+        split.addWidget(self.inspector)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        v.addWidget(split, 1)
+        self.setCentralWidget(central)
+        self.statusBar().showMessage("Ready. Drag audio or video files into the cue list.")
+
+    def _build_menus(self):
+        mb = self.menuBar()
+
+        def act(menu, text, slot, shortcut=None):
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            a.triggered.connect(slot)
+            menu.addAction(a)
+            return a
+
+        m = mb.addMenu("&File")
+        act(m, "New Show", self.new_show, "Ctrl+N")
+        act(m, "Open Show…", lambda: self.open_show(), "Ctrl+O")
+        act(m, "Save", self.save, "Ctrl+S")
+        act(m, "Save As…", self.save_as, "Ctrl+Shift+S")
+        m.addSeparator()
+        act(m, "Import QLab Workspace…", lambda: self.import_qlab())
+        self.a_findmedia = act(m, "Find Missing Media…", lambda: self.find_missing_media())
+        m.addSeparator()
+        self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
+        m.addSeparator()
+        act(m, "Quit", self.close, "Ctrl+Q")
+
+        m = mb.addMenu("&Edit")
+        self.a_undo = act(m, "Undo", self.undo, "Ctrl+Z")
+        self.a_redo = act(m, "Redo", self.redo, "Ctrl+Shift+Z")
+        self.a_redo.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
+
+        m = mb.addMenu("&Cue")
+        self.a_add = act(m, "Add Audio / Video Files…", self.add_files_dialog, "Ctrl+I")
+        self.a_stopcue = act(m, "Add Stop Cue", self.add_stop_cue, "Ctrl+T")
+        self.a_fadecue = act(m, "Add Fade Cue", self.add_fade_cue, "Ctrl+Shift+F")
+        self.a_netcue = act(m, "Add Network Cue (OSC: Eos, X32, Wing…)", self.add_network_cue,
+                            "Ctrl+Shift+N")
+        self.a_midicue = act(m, "Add MIDI Cue", self.add_midi_cue, "Ctrl+Shift+M")
+        self.a_delete = act(m, "Delete Cue", self.delete_cue, "Delete")
+        m.addSeparator()
+        self.a_up = act(m, "Move Up", lambda: self.move_cue(-1), "Ctrl+Up")
+        self.a_down = act(m, "Move Down", lambda: self.move_cue(1), "Ctrl+Down")
+        m.addSeparator()
+        self.a_group = act(m, "Group Selected Cues", lambda: self.group_selected(), "Ctrl+G")
+        self.a_ungroup = act(m, "Ungroup", self.ungroup, "Ctrl+Shift+G")
+        self.a_playlist = act(m, "New Playlist", lambda: self.new_playlist(), "Ctrl+Shift+P")
+        m.addSeparator()
+        self.a_renumber = act(m, "Renumber All Cues", self.renumber)
+
+        m = mb.addMenu("&Show")
+        self.go_act = act(m, "GO", self.go)
+        act(m, "Stop All (fade)\tEsc", self.stop_all)
+        act(m, "Stop All Instantly\tEsc Esc", self.panic)
+        self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
+        m.addSeparator()
+        self.a_play = act(m, "Play Selected Cue",
+                          lambda: self._selected() and self.fire(self._selected(), audition=True), "Ctrl+P")
+        m.addSeparator()
+        self.black_act = act(m, "Black Screen on Video Screens", self.toggle_black, "Ctrl+B")
+        self.black_act.setCheckable(True)
+        m.addSeparator()
+        self.a_netdev = act(m, "Network Devices…", self.edit_network_devices)
+        self.a_check = act(m, "Check Show…", self.open_check, "Ctrl+K")
+        self.a_lock = act(m, "Show Mode (Lock Editing)", self.toggle_show_mode, "Ctrl+L")
+        self.a_lock.setCheckable(True)
+
+        m = mb.addMenu("&Help")
+        act(m, "Keyboard Shortcuts", self.show_shortcuts, "F1")
+        act(m, "About", self.about)
+
+    def _build_tools(self):
+        """The row of small buttons under GO / STOP: everyday cue work (no Delete, on purpose)."""
+        from PySide6.QtWidgets import QToolButton
+        tools = [
+            (self.a_undo, "undo", "Undo"),
+            (self.a_redo, "redo", "Redo"),
+            None,
+            (self.a_add, "add", "Add audio / video files"),
+            (self.a_stopcue, "stop", "Add a Stop cue"),
+            (self.a_fadecue, "fade", "Add a Fade cue (change a playing cue's level)"),
+            (self.a_netcue, "network", "Add a Network cue: fire an Eos cue, recall an X32 / Wing scene…"),
+            (self.a_midicue, "midi", "Add a MIDI cue: program change, note, MSC GO…"),
+            None,
+            (self.a_up, "up", "Move the cue up"),
+            (self.a_down, "down", "Move the cue down"),
+            None,
+            (self.a_group, "group", "Group the selected cues"),
+            (self.a_ungroup, "ungroup", "Ungroup"),
+            (self.a_playlist, "playlist", "New playlist: its cues play one after another"),
+            None,
+            (self.a_goto, "goto", "Go to cue…"),
+            (self.a_play, "play", "Play the selected cue (doesn't move GO)"),
+            (self.black_act, "black", "Black screen on the video screens"),
+            None,
+            (self.a_check, "check", "Check Show: missing files, bad cue numbers…"),
+            (self.a_lock, "lock", "Show Mode: lock editing for the show"),
+            (self.a_settings, "settings", "Settings"),
+        ]
+        self.tool_buttons = {}
+        for t in tools:
+            if t is None:
+                self.tools_row.addSpacing(8)
+                continue
+            action, icon, tip = t
+            action.setIcon(tool_icon(icon))
+            b = QToolButton()
+            b.setDefaultAction(action)
+            b.setAutoRaise(True)
+            b.setIconSize(QSize(20, 20))
+            b.setFixedSize(30, 28)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)        # Space must never "click" a tool
+            keys = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            action.setToolTip(f"{tip}  ({keys})" if keys else tip)
+            self.tools_row.addWidget(b)
+            self.tool_buttons[icon] = b
+        self.tools_row.addSpacing(8)
+        self.problem_badge = QPushButton("")
+        self.problem_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.problem_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.problem_badge.clicked.connect(self.open_check)
+        self.problem_badge.hide()
+        self.tools_row.addWidget(self.problem_badge)
+        self.mode_chip = QLabel("🔒 SHOW MODE")
+        self.mode_chip.setStyleSheet("background:#e65100; color:white; font-weight:bold;"
+                                     "padding:2px 8px; border-radius:4px;")
+        self.mode_chip.setToolTip("Editing is locked. GO, STOP and ▶ Play work as usual.\n"
+                                  "Ctrl+L (or the padlock) unlocks it.")
+        self.mode_chip.hide()
+        self.tools_row.addWidget(self.mode_chip)
+        self.tools_row.addStretch()
+        self._update_undo_actions()
+
+    # ------------------------------------------------------------- helpers
+
+    def flash(self, msg: str, error: bool = False, ms: int = 6000):
+        self.statusBar().setStyleSheet("color:#ff8a80;" if error else "")
+        self.statusBar().showMessage(msg, ms)
+
+    def take_focus(self):
+        self.raise_()
+        self.activateWindow()
+        if not isinstance(QApplication.focusWidget(), TEXT_INPUTS):
+            self.tree.setFocus()
+
+    def _selected(self) -> Cue | None:
+        """The cue being edited (can be a cue inside a group)."""
+        item = self.tree.currentItem()
+        return self.show_.find(item.data(0, ROLE_ID)) if item else None
+
+    def _standby_item(self):
+        """The list row GO fires: the selected row, or its group."""
+        item = self.tree.currentItem()
+        if item is not None and item.parent() is not None:
+            return item.parent()
+        return item
+
+    def _standby(self) -> Cue | None:
+        item = self._standby_item()
+        return self.show_.find(item.data(0, ROLE_ID)) if item else None
+
+    def select_cue(self, cue_id: str):
+        item = self.items.get(cue_id)
+        if item is not None:
+            self.tree.setCurrentItem(item)
+            self.tree.scrollToItem(item)
+
+    def _typing(self) -> bool:
+        return isinstance(QApplication.focusWidget(), TEXT_INPUTS)
+
+    def _update_title(self):
+        mode = "  [SHOW MODE]" if self.show_mode else ""
+        self.setWindowTitle(f"{self.show_.name}{mode} — {APP_NAME}")
+
+    def _update_banner(self):
+        msgs = []
+        if self.engine.error:
+            msgs.append(f"⚠ No sound: {self.engine.error}. Open File ▸ Settings to choose an audio output.")
+        elif self.engine.warning:
+            msgs.append(f"⚠ {self.engine.warning} Check \"Outputs to use\" in File ▸ Settings.")
+        if self.engine.silent is False and self.engine.underruns > 20:
+            msgs.append("⚠ Audio dropouts detected. Try a larger buffer size in Settings.")
+        self.banner.setText("\n".join(msgs))
+        self.banner.setVisible(bool(msgs))
+
+    def _changed(self):
+        self.autosave_timer.start()
+        self.undo_timer.start()
+        self.a_undo.setEnabled(not self.show_mode)
+        self.check_timer.start()
+
+    # ------------------------------------------------------------ undo / redo
+
+    def _commit_undo(self):
+        self.undo_timer.stop()
+        self.history.commit(self.show_.snapshot())
+        self._update_undo_actions()
+
+    def _reset_history(self):
+        self.undo_timer.stop()
+        self.history.reset(self.show_.snapshot())
+        self._update_undo_actions()
+
+    def _update_undo_actions(self):
+        u, r = self.history.undo_label(), self.history.redo_label()
+        self.a_undo.setEnabled(bool(u) or self.undo_timer.isActive())
+        self.a_redo.setEnabled(bool(r))
+        self.a_undo.setText(f"Undo {u}" if u else "Undo")
+        self.a_redo.setText(f"Redo {r}" if r else "Redo")
+        self.a_undo.setToolTip(f"Undo: {u}  (Ctrl+Z)" if u else "Undo  (Ctrl+Z)")
+        self.a_redo.setToolTip(f"Redo: {r}  (Ctrl+Shift+Z)" if r else "Redo  (Ctrl+Shift+Z)")
+        if self.show_mode:
+            self.a_undo.setEnabled(False)
+            self.a_redo.setEnabled(False)
+
+    def _finish_typing(self):
+        """Leave a half-typed field so its text counts before undoing."""
+        if isinstance(QApplication.focusWidget(), TEXT_INPUTS):
+            self.tree.setFocus()
+
+    def undo(self):
+        if self._edit_blocked():
+            return
+        self._finish_typing()
+        self._commit_undo()
+        if not self.history.can_undo():
+            self.flash("Nothing to undo.")
+            return
+        state, label = self.history.undo()
+        self._restore(state)
+        self.flash(f"Undid: {label}")
+
+    def redo(self):
+        if self._edit_blocked():
+            return
+        self._finish_typing()
+        self._commit_undo()
+        if not self.history.can_redo():
+            self.flash("Nothing to redo.")
+            return
+        state, label = self.history.redo()
+        self._restore(state)
+        self.flash(f"Redid: {label}")
+
+    def _restore(self, state: str):
+        """Put the show back to a saved state (playing cues keep playing)."""
+        sel = self.tree.currentItem()
+        sel_id = sel.data(0, ROLE_ID) if sel is not None else None
+        self.show_ = Show.from_snapshot(state, self.show_.file)
+        self._populate(select_id=sel_id)
+        self._update_undo_actions()
+        self.autosave_timer.start()
+
+    # ------------------------------------------------------------ cue list
+
+    def _make_item(self, cue: Cue) -> QTreeWidgetItem:
+        item = QTreeWidgetItem()
+        item.setData(0, ROLE_ID, cue.id)
+        item.setData(0, ROLE_KIND, cue.kind)
+        flags = (Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled |
+                 Qt.ItemFlag.ItemIsDragEnabled)
+        if cue.is_group:
+            flags |= Qt.ItemFlag.ItemIsDropEnabled        # cues can be dropped into a group
+            f = item.font(C_NAME)
+            f.setBold(True)
+            for c in (C_NUM, C_NAME):
+                item.setFont(c, f)
+        item.setFlags(flags)
+        item.setTextAlignment(C_NUM, Qt.AlignmentFlag.AlignCenter)
+        item.setTextAlignment(C_OUT, Qt.AlignmentFlag.AlignCenter)
+        for c in (C_LEN, C_FI, C_FO, C_LEVEL):
+            item.setTextAlignment(c, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.items[cue.id] = item
+        for ch in cue.children:
+            item.addChild(self._make_item(ch))
+        self._refresh_row(cue)
+        return item
+
+    def _duration(self, cue: Cue):
+        return self.media.duration(cue)
+
+    def _refresh_row(self, cue: Cue):
+        self._refresh_row_body(cue)
+        self._decorate_row(cue)
+
+    def _decorate_row(self, cue: Cue):
+        """Color strip (first column), ⚑ flag and ✎ notes mark on the name."""
+        item = self.items.get(cue.id)
+        if item is None:
+            return
+        hexc = CUE_COLORS.get(cue.color, ("", None))[1]
+        if cue.id not in self._running:
+            item.setBackground(C_PLAYHEAD, QBrush(QColor(hexc)) if hexc else QBrush())
+        name = ("⚑ " if cue.flagged else "") + cue.name + ("   ✎" if cue.notes.strip() else "")
+        item.setText(C_NAME, name)
+        tip = cue.name
+        if cue.flagged:
+            tip += "\n⚑ Flagged"
+        if cue.notes.strip():
+            notes = cue.notes.strip()
+            tip += "\n\n" + (notes[:600] + "…" if len(notes) > 600 else notes)
+        item.setToolTip(C_NAME, tip)
+
+    def _refresh_row_body(self, cue: Cue):
+        item = self.items.get(cue.id)
+        if item is None:
+            return
+        item.setText(C_NUM, cue.number)
+        item.setText(C_NAME, cue.name)
+        self._refresh_then(cue, item)
+        level = "silent" if cue.level_db <= -60 else f"{cue.level_db:+.1f} dB" if cue.level_db else "0 dB"
+        item.setText(C_LEVEL, level)
+        if cue.is_fade:
+            target = cue.stop_target.strip()
+            lvl = "silent" if cue.fade_level <= -60 else f"{cue.fade_level:+.1f} dB"
+            item.setText(C_TYPE, "Fade")
+            item.setText(C_OUT, f"→{target}" if target else "?")
+            item.setToolTip(C_OUT, f"Fades cue {target}" if target else "Set the cue to fade")
+            item.setText(C_LEN, fmt_len(cue.fade_out))
+            item.setText(C_FI, "")
+            item.setText(C_FO, f"{cue.fade_out:.1f} s" if cue.fade_out else "")
+            item.setText(C_LEVEL, f"→ {lvl}")
+            if cue.id not in self._running:
+                tc = self.find_cue(target, numbers_only=True) if target else None
+                text, color = f"Fades cue {target} to {lvl} over {cue.fade_out:g} s", TXT_DIM
+                if not target:
+                    text, color = "Set which cue it fades", TXT_ERROR
+                elif tc is None or not (tc.has_media or tc.is_group):
+                    text, color = f"No cue {target} to fade", TXT_ERROR
+                item.setText(C_STATUS, text)
+                item.setForeground(C_STATUS, QBrush(color))
+                item.setToolTip(C_STATUS, text)
+            return
+        if cue.is_send:
+            item.setText(C_TYPE, "Network" if cue.kind == "network" else "MIDI")
+            if cue.kind == "network":
+                dev = showcontrol.find_device(self.show_, cue.params.get("device", ""))
+                item.setText(C_OUT, dev["name"] if dev else "?")
+                item.setToolTip(C_OUT, f"{dev.get('host', '?')}:{dev.get('port', '')}" if dev
+                                else "Choose a device in the cue panel")
+            else:
+                item.setText(C_OUT, "MIDI")
+                item.setToolTip(C_OUT, "The MIDI output chosen in File ▸ Settings")
+            for col in (C_LEN, C_FI, C_FO, C_LEVEL):
+                item.setText(col, "")
+            if cue.id not in self._running:
+                what, err = self._send_preview(cue)
+                text, color = (err, TXT_ERROR) if err else (f"Sends {what}", TXT_DIM)
+                sent = self._sent.get(cue.id)
+                if sent and not err:
+                    when = time.strftime("%H:%M:%S", time.localtime(sent[0]))
+                    text = (f"Sent {when} ✓  {what}" if sent[1] else f"Not sent {when}: {sent[2]}")
+                    color = TXT_DIM if sent[1] else TXT_ERROR
+                item.setText(C_STATUS, text)
+                item.setForeground(C_STATUS, QBrush(color))
+                item.setToolTip(C_STATUS, text)
+            return
+        if cue.is_stop:
+            target = cue.stop_target.strip()
+            item.setText(C_TYPE, "Stop")
+            item.setText(C_OUT, f"→{target}" if target else "All")
+            item.setToolTip(C_OUT, f"Stops cue {target}" if target else "Stops everything that is playing")
+            item.setText(C_LEN, fmt_len(cue.fade_out))
+            item.setText(C_FI, "")
+            item.setText(C_FO, f"{cue.fade_out:.1f} s" if cue.fade_out else "")
+            item.setText(C_LEVEL, "")
+            if cue.id not in self._running:
+                what = f"cue {target}" if target else "everything"
+                how = f"with a {cue.fade_out:g} s fade" if cue.fade_out else "instantly"
+                text = f"Stops {what} {how}"
+                color = TXT_DIM
+                if target and self.find_cue(target, numbers_only=True) is None:
+                    text, color = f"No cue {target} to stop", TXT_ERROR
+                item.setText(C_STATUS, text)
+                item.setForeground(C_STATUS, QBrush(color))
+                item.setToolTip(C_STATUS, text)
+            return
+        if cue.is_group:
+            pl = cue.is_playlist
+            item.setText(C_TYPE, "Playlist" if pl else "Group")
+            item.setText(C_OUT, "")
+            passes = playlist_passes(cue) if pl else 1
+            one = group_length(cue, self._duration)
+            if passes is None:
+                item.setText(C_LEN, fmt_len(one) + " ⟳")
+                item.setToolTip(C_LEN, "One time through; it loops until stopped")
+            elif passes > 1:
+                item.setText(C_LEN, fmt_len(one * passes if one is not None else None) + f" ×{passes}")
+                item.setToolTip(C_LEN, f"All {passes} times through ({fmt_len(one)} each)")
+            else:
+                item.setText(C_LEN, fmt_len(one))
+                item.setToolTip(C_LEN, "")
+            item.setText(C_FI, "")
+            item.setText(C_FO, "")
+            if cue.id not in self._running:
+                states = [self.media.state(ch) for ch in cue.children]
+                n = len(cue.children)
+                if not n:
+                    text, color = ("Empty playlist" if pl else "Empty group"), TXT_DIM
+                elif "error" in states:
+                    text, color = f"{states.count('error')} cue(s) have a problem", TXT_ERROR
+                elif "loading" in states:
+                    text, color = "Loading…", TXT_DIM
+                elif pl:
+                    how = ", shuffled" if cue.shuffle else ""
+                    passes = playlist_passes(cue)
+                    how += (", loops forever" if passes is None
+                            else f", plays {passes} times" if passes > 1 else "")
+                    text, color = f"{n} cue{'s' if n > 1 else ''}, one after another{how}", TXT_DIM
+                else:
+                    text, color = f"{n} cue{'s' if n > 1 else ''}, all start on GO", TXT_DIM
+                item.setText(C_STATUS, text)
+                item.setForeground(C_STATUS, QBrush(color))
+                item.setToolTip(C_STATUS, text)
+            return
+        dur = self.media.duration(cue)
+        is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
+        item.setText(C_TYPE, "Still" if is_still else cue.kind.capitalize())
+        if cue.kind == "audio":
+            item.setText(C_OUT, output_label(cue.output))
+            item.setToolTip(C_OUT, f"Plays on output {output_label(cue.output)}")
+        else:
+            item.setText(C_OUT, f"Scr {cue.screen + 1}")
+            item.setToolTip(C_OUT, f"Plays on screen {cue.screen + 1}")
+        item.setText(C_LEN, "∞" if is_still else fmt_len(cue.play_length(dur)))
+        item.setText(C_FI, f"{cue.fade_in:.1f} s" if cue.fade_in else "")
+        item.setText(C_FO, f"{cue.fade_out:.1f} s" if cue.fade_out else "")
+        if cue.id not in self._running:
+            state = self.media.state(cue)
+            if cue.kind == "video" and not self.video.available:
+                text, color = "Video not available", TXT_ERROR
+            elif state == "error":
+                text, color = self.media.errors.get(cue.path, "Error"), TXT_ERROR
+            elif state == "loading":
+                text, color = "Loading…", TXT_DIM
+            elif state == "ready":
+                text, color = (f"Ready · starts +{cue.delay:g} s" if cue.delay else "Ready"), TXT_DIM
+            else:
+                text, color = "", TXT_DIM
+            item.setText(C_STATUS, text)
+            item.setForeground(C_STATUS, QBrush(color))
+            item.setToolTip(C_STATUS, text)
+
+    def _refresh_then(self, cue: Cue, item):
+        """The ● / ↓ / ⇊ icon after the name (main-list cues only)."""
+        from PySide6.QtGui import QIcon
+        if self.show_.parent_of(cue.id) is not None:
+            item.setIcon(C_THEN, QIcon())
+            item.setText(C_THEN, "")
+            item.setToolTip(C_THEN, "")
+            return
+        item.setIcon(C_THEN, then_icon(cue.then))
+        wait = cue.then == "follow" and cue.then_wait > 0
+        goto = cue.goto.strip()
+        waits = goto and cue.then == "follow" and cue.goto_wait
+        parts = ([f"→{goto}" + (" wait" if waits else "")] if goto else []) + \
+                ([f"+{cue.then_wait:g}s"] if wait else [])
+        item.setText(C_THEN, " ".join(parts))
+        if goto:
+            tip = {"none": f"After GO, the GO marker jumps to cue {goto} and waits for GO",
+                   "follow": (f"When it ends, the GO marker goes to cue {goto} and waits for GO"
+                              if waits else f"When it ends, cue {goto} plays"),
+                   "continue": f"Cue {goto} plays at the same time"}[cue.then]
+        else:
+            tip = THEN_LABELS[cue.then]
+        if wait:
+            tip += f", {cue.then_wait:g} s after it ends"
+        item.setToolTip(C_THEN, tip + "\nClick the icon to change; set \"Go to cue #\" in the cue panel")
+
+    def _item_clicked(self, item, column):
+        if column == C_THEN and item.parent() is None and not self._edit_blocked():
+            cue = self.show_.find(item.data(0, ROLE_ID))
+            if cue is None:
+                return
+            rect = self.tree.visualItemRect(item)
+            x = self.tree.header().sectionPosition(C_THEN) - self.tree.header().offset()
+            pos = self.tree.viewport().mapToGlobal(rect.bottomLeft())
+            pos.setX(self.tree.viewport().mapToGlobal(rect.topLeft()).x() + x)
+            self._then_menu(cue).exec(pos)
+
+    def _then_menu(self, cue: Cue) -> QMenu:
+        m = QMenu(self)
+        for mode in THEN_MODES:
+            a = m.addAction(then_icon(mode), THEN_LABELS[mode])
+            a.setCheckable(True)
+            a.setChecked(cue.then == mode)
+            a.triggered.connect(lambda _=False, md=mode: self.set_then(cue, md))
+        return m
+
+    def set_then(self, cue: Cue, mode: str):
+        if self._edit_blocked():
+            return
+        cue.then = mode
+        self._refresh_row(cue)
+        if self.inspector.cue is cue:
+            self.inspector.set_cue(cue)
+        nxt = self._next_top(cue)
+        if mode != "none" and nxt is None and not cue.goto.strip():
+            self.flash("This is the last cue, so there's no next cue to start yet.")
+        self._changed()
+
+    def set_goto_action(self, cue: Cue, action: str):
+        """Go to cue #: "play" it or "wait" on it. Then is changed when it has to be:
+        ● always waits, ⇊ always plays together, ↓ does either when this cue ends."""
+        if self._edit_blocked():
+            return
+        goto = cue.goto.strip()
+        if action == "play" and cue.then == "none":
+            cue.then, cue.goto_wait = "follow", False
+            self.flash(f"Then set to ↓: cue {goto} plays when this cue ends.")
+        elif action == "wait" and cue.then == "continue":
+            cue.then = "none"
+            self.flash(f"Then set to ●: after GO, the GO marker goes to cue {goto} and waits.")
+        elif cue.then == "follow":
+            cue.goto_wait = action == "wait"
+            self.flash(f"When this cue ends, the GO marker goes to cue {goto} and waits for GO."
+                       if cue.goto_wait else f"When this cue ends, cue {goto} plays.")
+        self._refresh_row(cue)
+        if self.inspector.cue is cue:
+            self.inspector.set_cue(cue)
+        self._changed()
+
+    def _waits_at_end(self, cue: Cue) -> bool:
+        """↓ + Go to cue # + "Go and wait": the jump happens when the cue ends."""
+        return cue.then == "follow" and cue.goto_wait and bool(cue.goto.strip())
+
+    def _next_top(self, cue: Cue) -> Cue | None:
+        try:
+            i = self.show_.cues.index(cue)
+        except ValueError:
+            return None
+        return self.show_.cues[i + 1] if i + 1 < len(self.show_.cues) else None
+
+    def _refresh_with_group(self, cue: Cue):
+        """Refresh a cue's row and, if it's inside a group, the group's row and timeline."""
+        self._refresh_row(cue)
+        g = self.show_.parent_of(cue.id)
+        if g is not None:
+            self._refresh_row(g)
+            if self.inspector.cue is g:
+                self.inspector.refresh_timeline()
+
+    def _populate(self, select_id: str | None = None):
+        self._init_show_defaults()
+        self.tree.clear()
+        self.items.clear()
+        self._running.clear()                 # rows are new: the next tick repaints what's playing
+        for cue in self.show_.cues:
+            item = self._make_item(cue)
+            self.tree.addTopLevelItem(item)
+            if cue.is_group:
+                item.setExpanded(True)
+        for cue in self.show_.media_cues():
+            self.media.request(cue)
+        if select_id and select_id in self.items:
+            self.tree.setCurrentItem(self.items[select_id])
+        elif self.tree.topLevelItemCount():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+        else:
+            self._current_changed(None, None)
+        self.rebuild_triggers()
+        self.check_timer.start()
+
+    def _order_from_tree(self):
+        """After a drag in the list: rebuild the show (and groups) from the rows."""
+        by_id = {c.id: c for c in self.show_.all_cues()}
+        new = []
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            cue = by_id.get(item.data(0, ROLE_ID))
+            if cue is None:
+                continue
+            if cue.is_group:
+                cue.children = [by_id[item.child(k).data(0, ROLE_ID)] for k in range(item.childCount())
+                                if item.child(k).data(0, ROLE_ID) in by_id]
+            new.append(cue)
+        self.show_.cues = new
+        for cue in self.show_.all_cues():
+            self._refresh_row(cue)
+        self._current_changed(self.tree.currentItem(), None)
+        self._changed()
+
+    def _current_changed(self, cur, _prev):
+        standby = self._standby_item()
+        for cue in self.show_.all_cues():
+            it = self.items.get(cue.id)
+            if it is not None:
+                it.setText(C_PLAYHEAD, "▶" if it is standby else "")
+        cue = self._selected()
+        self.inspector.set_cue(cue)
+        sb = self._standby()
+        if sb is None:
+            self.next_label.setText("— end of cue list —")
+            self.next_label.setStyleSheet("color:#8a93a3;")
+        else:
+            label = f"{sb.number}  {sb.name}".strip()
+            if sb.is_group:
+                kind = "playlist" if sb.is_playlist else "group"
+                label += f"   ({kind} of {len(sb.children)})"
+            self.next_label.setText(label)
+            self.next_label.setStyleSheet("")
+        self._update_next_notes()
+
+    def _update_next_notes(self):
+        sb = self._standby()
+        text = sb.notes.strip() if sb is not None else ""
+        if len(text) > 280:
+            text = text[:280].rstrip() + "…"
+        self.next_notes.setText(text)
+        self.next_notes.setVisible(bool(text))
+
+    def _media_changed(self, path: str):
+        self.check_timer.start()
+        for cue in self.show_.media_cues():
+            if cue.path == path:
+                self._refresh_with_group(cue)
+        sel = self._selected()
+        if sel is not None and not sel.is_group and sel.path == path:
+            self.inspector.set_cue(sel)
+
+    def _visual_ready(self, path: str):
+        sel = self._selected()
+        if sel is not None and sel.kind == "video" and sel.path == path:
+            self.inspector.set_cue(sel)
+
+    def _cue_edited(self, cue: Cue, level_only: bool):
+        self._refresh_with_group(cue)
+        g = self.show_.parent_of(cue.id)
+        extra = g.level_db if g is not None else 0.0
+        if level_only:
+            if cue.id in self._playlists:
+                self._playlists[cue.id]["db"] = cue.level_db
+            if cue.is_group:
+                for ch in cue.children:
+                    for eng in self._engines():
+                        eng.set_level(ch.id, ch.level_db + cue.level_db)
+                    self.video.set_level(ch.id, ch.level_db + cue.level_db)
+            else:
+                for eng in self._engines():
+                    eng.set_level(cue.id, cue.level_db + extra)
+                self.video.set_level(cue.id, cue.level_db + extra)
+        if self._standby() is cue:
+            self._current_changed(self.tree.currentItem(), None)
+        self._changed()
+
+    def _context_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        if item not in self.tree.selectedItems():
+            self.tree.setCurrentItem(item)
+        cue = self.show_.find(item.data(0, ROLE_ID))
+        in_group = self.show_.parent_of(cue.id) is not None
+        m = QMenu(self)
+        m.addAction("Play playlist" if cue.is_playlist else "Play group" if cue.is_group
+                    else "Run this Stop cue" if cue.is_stop
+                    else "Run this Fade cue" if cue.is_fade else "Play this cue",
+                    lambda: self.fire(cue, audition=True))
+        m.addAction("Stop", lambda: self.stop_cue(cue))
+        m.addSeparator()
+        picked = self._selected_cues()
+        flag_on = not all(c.flagged for c in picked)
+        m.addAction("⚑  Flag" if flag_on else "⚑  Remove flag",
+                    lambda: self.set_flag(picked, flag_on))
+        if self.show_mode:
+            m.addSeparator()
+            m.addAction("Show Mode is on: Ctrl+L to edit", self.toggle_show_mode)
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+        colors = m.addMenu("Color")
+        for value, (label, _hex) in CUE_COLORS.items():
+            a = colors.addAction(color_swatch(value), label)
+            a.setCheckable(True)
+            a.setChecked(all(c.color == value for c in picked))
+            a.triggered.connect(lambda _=False, v=value: self.set_color(picked, v))
+        m.addSeparator()
+        if cue.has_media:
+            m.addAction("Replace file…", lambda: self.replace_file(cue))
+        m.addAction("Move up", lambda: self.move_cue(-1))
+        m.addAction("Move down", lambda: self.move_cue(1))
+        if not in_group:
+            sub = self._then_menu(cue)
+            sub.setTitle("Then…")
+            m.addMenu(sub)
+        m.addSeparator()
+        if cue.is_group:
+            m.addAction("Ungroup", self.ungroup)
+        elif in_group:
+            g = self.show_.parent_of(cue.id)
+            m.addAction(f"Take out of {'playlist' if g.is_playlist else 'group'}",
+                        lambda: self.take_out_of_group(cue))
+        elif cue.has_media:
+            m.addAction("Group selected cues", lambda: self.group_selected())
+            m.addAction("Make a playlist of the selected cues",
+                        lambda: self.group_selected(playlist=True))
+        m.addSeparator()
+        m.addAction("Delete playlist" if cue.is_playlist else "Delete group" if cue.is_group
+                    else "Delete cue", self.delete_cue)
+        m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # ------------------------------------------------------- color, flag, notes
+
+    def _selected_cues(self) -> list:
+        cues = [self.show_.find(i.data(0, ROLE_ID)) for i in self.tree.selectedItems()]
+        cues = [c for c in cues if c is not None]
+        sel = self._selected()
+        if sel is not None and sel not in cues:
+            cues.append(sel)
+        return cues
+
+    def set_color(self, cues: list, color: str):
+        if self._edit_blocked():
+            return
+        for c in cues:
+            c.color = color
+            self._decorate_row(c)
+        if self.inspector.cue in cues:
+            self.inspector.set_cue(self.inspector.cue)
+        self._changed()
+
+    def set_flag(self, cues: list, on: bool):
+        """Flag = "come back to this". Allowed in Show Mode (mark it during a run)."""
+        for c in cues:
+            c.flagged = on
+            self._decorate_row(c)
+        if self.inspector.cue in cues:
+            self.inspector.flag_btn.setChecked(on)
+        self._changed()
+        if self.check_dlg is not None and self.check_dlg.isVisible():
+            self.check_dlg.fill()
+
+    def notes_edited(self, cue: Cue):
+        self._decorate_row(cue)
+        if self._standby() is cue:
+            self._update_next_notes()
+        self._changed()
+
+    # ------------------------------------------------------------ show mode
+
+    def _edit_blocked(self) -> bool:
+        if self.show_mode:
+            self.flash("Show Mode is on: editing is locked. Ctrl+L (or the padlock) unlocks it.",
+                       error=True)
+            return True
+        return False
+
+    def toggle_show_mode(self):
+        self.set_show_mode(not self.show_mode)
+
+    def set_show_mode(self, on: bool, ask: bool = True):
+        if on == self.show_mode:
+            self.a_lock.setChecked(on)
+            return
+        if not on and ask:
+            r = QMessageBox.question(
+                self, "Leave Show Mode?",
+                "Unlock editing?\n\nCues can then be changed, moved and deleted again.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if r != QMessageBox.StandardButton.Yes:
+                self.a_lock.setChecked(True)
+                return
+        if on:
+            self._finish_typing()
+            self._commit_undo()
+        self.show_mode = on
+        self.settings.show_mode = on
+        self._apply_show_mode()
+        if on:
+            self._run_checks()
+            errs = [p for p in self.problems if p.severity == "error"]
+            msg = "Show Mode on: editing is locked. GO, STOP and ▶ Play work as usual."
+            if errs:
+                msg += f"  Check Show found {len(errs)} problem{'s' if len(errs) > 1 else ''}: click ⚠."
+            self.flash(msg, error=bool(errs), ms=8000)
+        else:
+            self.flash("Show Mode off: editing unlocked.")
+
+    def _apply_show_mode(self):
+        on = self.show_mode
+        for a in (self.a_add, self.a_stopcue, self.a_fadecue, self.a_netcue, self.a_midicue,
+                  self.a_delete, self.a_up, self.a_down, self.a_group, self.a_ungroup,
+                  self.a_playlist, self.a_renumber, self.a_settings, self.a_findmedia,
+                  self.a_netdev):
+            a.setEnabled(not on)
+        self.a_lock.setChecked(on)
+        self.a_lock.setText("Leave Show Mode (Unlock Editing)" if on else "Show Mode (Lock Editing)")
+        self.a_lock.setToolTip("Show Mode is on: click to unlock editing  (Ctrl+L)" if on
+                               else "Show Mode: lock editing for the show  (Ctrl+L)")
+        self.tree.set_locked(on)
+        self.mode_chip.setVisible(on)
+        self._update_undo_actions()
+        self._update_title()
+        self.inspector.set_cue(self._selected())
+
+    # ------------------------------------------------------------ check show
+
+    def _run_checks(self):
+        self.check_timer.stop()
+        eng = self.engine
+        channels = eng.channels if eng.started and not eng.silent else None
+        self.problems = check_show(
+            self.show_, self.media.duration, errors=self.media.errors, channels=channels,
+            screen_count=len(QApplication.screens()), windowed=self.settings.video_windowed,
+            video_ok=self.video.available, midi_out=self.midi_out is not None)
+        self._update_problem_badge()
+        if self.check_dlg is not None and self.check_dlg.isVisible():
+            self.check_dlg.fill()
+
+    def _update_problem_badge(self):
+        b = self.problem_badge
+        if not self.problems:
+            b.hide()
+            return
+        errs = sum(p.severity == "error" for p in self.problems)
+        b.setText(f"⚠ {len(self.problems)}")
+        b.setStyleSheet(f"QPushButton {{ background:{'#b71c1c' if errs else '#8a6d00'}; color:white;"
+                        "font-weight:bold; border-radius:4px; padding:2px 8px; }")
+        lines = [f"{p.where}: {p.text}" for p in self.problems[:8]]
+        if len(self.problems) > 8:
+            lines.append(f"… and {len(self.problems) - 8} more")
+        b.setToolTip("Check Show (Ctrl+K), click for the list:\n" + "\n".join(lines))
+        b.show()
+
+    def open_check(self):
+        self._run_checks()
+        if self.check_dlg is None:
+            self.check_dlg = CheckDialog(self)
+        self.check_dlg.fill()
+        self.check_dlg.show()
+        self.check_dlg.raise_()
+        self.check_dlg.activateWindow()
+
+    # ------------------------------------------------------------ editing
+
+    def _target_after_current(self) -> tuple:
+        """(group id or None, index) for new cues: after the selection."""
+        item = self.tree.currentItem()
+        if item is None:
+            return None, self.tree.topLevelItemCount()
+        if self.tree.is_group_item(item):
+            return item.data(0, ROLE_ID), item.childCount()
+        parent = item.parent()
+        if parent is not None:
+            return parent.data(0, ROLE_ID), parent.indexOfChild(item) + 1
+        return None, self.tree.indexOfTopLevelItem(item) + 1
+
+    def add_files_dialog(self):
+        if self._edit_blocked():
+            return
+        exts = " ".join(f"*{e}" for e in sorted(media_mod_exts()))
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add audio or video files", str(Path.home()),
+            f"Media files ({exts});;All files (*)")
+        if paths:
+            group_id, row = self._target_after_current()
+            self.add_files(paths, group_id, row)
+
+    def add_fade_cue(self):
+        """A Fade cue after the selected cue, aimed at the nearest cue above it that plays."""
+        if self._edit_blocked():
+            return
+        sb = self._standby_item()
+        row = self.tree.indexOfTopLevelItem(sb) + 1 if sb is not None else self.tree.topLevelItemCount()
+        target = ""
+        for c in reversed(self.show_.cues[:row]):
+            if c.has_media or c.is_group:
+                target = c.number
+                break
+        cue = Cue(kind="fade", number=self.show_.next_number(), fade_out=3.0, fade_level=-20.0,
+                  stop_target=target)
+        cue.name = control_auto_name(cue)
+        self.show_.cues.insert(row, cue)
+        self.tree.insertTopLevelItem(row, self._make_item(cue))
+        self.tree.setCurrentItem(self.items[cue.id])
+        self.flash(f"Added a Fade cue for cue {target or '?'}: set its level and time below. "
+                   "It changes the level of that cue while it plays.")
+        self._changed()
+
+    def add_stop_cue(self):
+        """A Stop cue after the selected cue (in the main list, never inside a group)."""
+        if self._edit_blocked():
+            return
+        sb = self._standby_item()
+        row = self.tree.indexOfTopLevelItem(sb) + 1 if sb is not None else self.tree.topLevelItemCount()
+        cue = Cue(kind="stop", number=self.show_.next_number(),
+                  fade_out=self.settings.stop_fade)
+        cue.name = control_auto_name(cue)
+        self.show_.cues.insert(row, cue)
+        self.tree.insertTopLevelItem(row, self._make_item(cue))
+        self.tree.setCurrentItem(self.items[cue.id])
+        self.flash("Added a Stop cue: it fades out everything playing. Set its fade, "
+                   "or a cue number to stop just that cue, in the panel below.")
+        self._changed()
+
+    def _child_number(self, group: Cue) -> str:
+        used = {c.number for c in group.children}
+        k = len(group.children) + 1
+        while f"{group.number}.{k}" in used:
+            k += 1
+        return f"{group.number}.{k}" if group.number else ""
+
+    def add_files(self, paths: list, group_id, row: int):
+        if self._edit_blocked():
+            return
+        files = []
+        for p in paths:
+            if os.path.isdir(p):
+                files += sorted(str(f) for f in Path(p).iterdir() if f.is_file())
+            else:
+                files.append(p)
+        group = self.show_.find(group_id) if group_id else None
+        container = group.children if group is not None else self.show_.cues
+        parent_item = self.items.get(group_id) if group is not None else None
+        added, skipped = [], []
+        was_empty = not self.show_.cues
+        for p in files:
+            kind = kind_for_path(p)
+            if kind is None:
+                skipped.append(Path(p).name)
+                continue
+            try:
+                path = self.show_.import_media(p)
+            except OSError as exc:
+                self.flash(f"Could not copy {Path(p).name}: {exc}", error=True)
+                continue
+            number = self._child_number(group) if group is not None else self.show_.next_number()
+            cue = Cue(kind=kind, path=path, number=number, name=Path(p).stem,
+                      output=self.show_.default_output, screen=self.show_.default_screen or 0)
+            container.insert(row, cue)
+            item = self._make_item(cue)
+            if parent_item is not None:
+                parent_item.insertChild(row, item)
+                parent_item.setExpanded(True)
+            else:
+                self.tree.insertTopLevelItem(row, item)
+            self.media.request(cue)
+            added.append(cue)
+            row += 1
+        if group is not None:
+            self._refresh_row(group)
+        if was_empty and added:
+            self.tree.setCurrentItem(self.items[added[0].id])
+        self._current_changed(self.tree.currentItem(), None)
+        if added and any(c.kind == "video" for c in added) and not self.video.available:
+            self.flash("Video cues need libmpv. See the README to install it.", error=True, ms=10000)
+        elif skipped:
+            self.flash(f"Skipped (not audio or video): {', '.join(skipped[:5])}", error=True)
+        elif added:
+            where = f" to group {group.number} {group.name}" if group is not None else ""
+            self.flash(f"Added {len(added)} cue{'s' if len(added) > 1 else ''}{where}.")
+        if added:
+            self._changed()
+
+    def delete_cue(self):
+        if self._edit_blocked():
+            return
+        cue = self._selected()
+        if cue is None:
+            return
+        if cue.is_group and cue.children:
+            text = (f"Delete group {cue.number} “{cue.name}” and the {len(cue.children)} cue(s) in it?\n"
+                    "(Use Ungroup to keep the cues. Media files are not deleted.)")
+        else:
+            text = f"Delete cue {cue.number} “{cue.name}”?\n(The media file is not deleted.)"
+        if QMessageBox.question(self, "Delete", text) != QMessageBox.StandardButton.Yes:
+            return
+        self.stop_cue(cue, fade=0.0)
+        item = self.items[cue.id]
+        parent = item.parent()
+        below = self.tree.itemBelow(item) if parent is not None else None
+        container = self.show_.container_of(cue.id)
+        index = container.index(cue)
+        container.remove(cue)
+        for c in [cue] + list(cue.children):
+            self.items.pop(c.id, None)
+        if parent is not None:
+            parent.removeChild(item)
+            g = self.show_.find(parent.data(0, ROLE_ID))
+            if g is not None:
+                self._refresh_row(g)
+            nxt = below if below is not None and below.parent() is parent else parent
+        else:
+            self.tree.takeTopLevelItem(index)
+            n = self.tree.topLevelItemCount()
+            nxt = self.tree.topLevelItem(min(index, n - 1)) if n else None
+        if nxt is not None:
+            self.tree.setCurrentItem(nxt)
+        self._current_changed(self.tree.currentItem(), None)
+        self._changed()
+
+    def move_cue(self, delta: int):
+        if self._edit_blocked():
+            return
+        item = self.tree.currentItem()
+        if item is None:
+            return
+        parent = item.parent()
+        if parent is not None:
+            row = parent.indexOfChild(item)
+            if not 0 <= row + delta < parent.childCount():
+                return
+            parent.takeChild(row)
+            parent.insertChild(row + delta, item)
+        else:
+            row = self.tree.indexOfTopLevelItem(item)
+            if not 0 <= row + delta < self.tree.topLevelItemCount():
+                return
+            expanded = item.isExpanded()
+            self.tree.takeTopLevelItem(row)
+            self.tree.insertTopLevelItem(row + delta, item)
+            item.setExpanded(expanded)
+        self.tree.setCurrentItem(item)
+        self._order_from_tree()
+
+    def new_playlist(self):
+        """The "Pl" button: a playlist from the selected cues, or an empty one
+        (then pick the files that go in it)."""
+        if self._edit_blocked():
+            return
+        group = self.group_selected(playlist=True)
+        if group is None or group.children:
+            return
+        exts = " ".join(f"*{e}" for e in sorted(media_mod_exts()))
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add audio or video files to the playlist", str(Path.home()),
+            f"Media files ({exts});;All files (*)")
+        if paths:
+            self.add_files(sorted(paths), group.id, 0)
+            self.tree.setCurrentItem(self.items[group.id])
+            self.flash(f"Playlist {group.number}: {len(group.children)} cue(s), they play one after "
+                       "another. Type a name for it, then press Enter.")
+        else:
+            self.flash(f"Empty playlist {group.number}: drop audio or video files on it in the list.")
+
+    def group_selected(self, playlist: bool = False):
+        """Put the selected cues (in the main list) into a new group (or playlist)."""
+        if self._edit_blocked():
+            return None
+        picked = [self.show_.find(i.data(0, ROLE_ID)) for i in self.tree.selectedItems()
+                  if i.parent() is None]
+        picked = [c for c in picked if c is not None and c.has_media]
+        cur = self._standby()
+        if not picked and cur is not None and cur.has_media:
+            picked = [cur]
+        if picked:
+            order = {c.id: k for k, c in enumerate(self.show_.cues)}
+            picked.sort(key=lambda c: order[c.id])
+            index = order[picked[0].id]
+            number = picked[0].number
+        else:                                   # nothing to group: make an empty one
+            index = (self.show_.cues.index(cur) + 1) if cur is not None else len(self.show_.cues)
+            number = self.show_.next_number()
+        group = Cue(kind="group", number=number, name="Playlist" if playlist else "Group",
+                    group_mode="playlist" if playlist else "all")
+        for k, c in enumerate(picked, 1):
+            self.show_.cues.remove(c)
+            c.number = f"{number}.{k}" if number else c.number
+            group.children.append(c)
+        self.show_.cues.insert(index, group)
+        self._populate(select_id=group.id)
+        self.inspector.name.setFocus()
+        self.inspector.name.selectAll()
+        what = "playlist" if playlist else "group"
+        self.flash(f"Made {what} {number} with {len(picked)} cue(s). Type a name for it, then press Enter.")
+        self._changed()
+        return group
+
+    def ungroup(self):
+        if self._edit_blocked():
+            return
+        g = self._standby()
+        if g is None or not g.is_group:
+            self.flash("Select a group (or a cue in it) to ungroup.")
+            return
+        self.stop_cue(g, fade=0.0)
+        index = self.show_.cues.index(g)
+        self.show_.cues[index:index + 1] = g.children
+        first = g.children[0].id if g.children else None
+        self._populate(select_id=first)
+        self.flash(f"Ungrouped {g.number} {g.name}.")
+        self._changed()
+
+    def take_out_of_group(self, cue: Cue):
+        if self._edit_blocked():
+            return
+        g = self.show_.parent_of(cue.id)
+        if g is None:
+            return
+        self.stop_cue(cue, fade=0.0)
+        g.children.remove(cue)
+        self.show_.cues.insert(self.show_.cues.index(g) + 1, cue)
+        self._populate(select_id=cue.id)
+        self._changed()
+
+    def renumber(self):
+        if self._edit_blocked():
+            return
+        if QMessageBox.question(self, "Renumber", "Number all cues 1, 2, 3… in list order?\n"
+                                "(Cues in a group get 3.1, 3.2…)") != QMessageBox.StandardButton.Yes:
+            return
+        for i, cue in enumerate(self.show_.cues, 1):
+            cue.number = str(i)
+            self._refresh_row(cue)
+            for k, ch in enumerate(cue.children, 1):
+                ch.number = f"{i}.{k}"
+                self._refresh_row(ch)
+        self._current_changed(self.tree.currentItem(), None)
+        self._changed()
+
+    def replace_file(self, cue: Cue | None):
+        if self._edit_blocked():
+            return
+        if cue is None or not cue.has_media:
+            return
+        p, _ = QFileDialog.getOpenFileName(self, "Replace file", str(Path(cue.path).parent))
+        if not p:
+            return
+        kind = kind_for_path(p)
+        if kind is None:
+            self.flash("That file is not audio or video.", error=True)
+            return
+        self.stop_cue(cue, fade=0.0)
+        cue.path = self.show_.import_media(p)
+        cue.kind = kind
+        cue.start, cue.end = 0.0, None
+        self.items[cue.id].setData(0, ROLE_KIND, kind)
+        self.media.request(cue, force=True)
+        self._refresh_with_group(cue)
+        self.inspector.set_cue(cue)
+        self._changed()
+
+    # ------------------------------------------------------------- playback
+
+    def go(self):
+        now = time.monotonic()
+        if now - self.last_go < self.settings.double_go:
+            return
+        self.last_go = now
+        item = self._standby_item()
+        if item is None:
+            self.flash("End of the cue list. Click a cue to set what GO fires next.")
+            return
+        last, _ = self._fire_from_list(item)
+        self._advance_from(last)
+
+    def _next_item(self, item, warn: bool = True):
+        """The main-list row that comes after this one: its "Go to cue" target
+        if it has one, otherwise the next row (None at the end of the list)."""
+        cue = self.show_.find(item.data(0, ROLE_ID)) if item is not None else None
+        if cue is not None and cue.goto.strip() and not self._waits_at_end(cue):
+            target = self.find_cue(cue.goto, numbers_only=True)
+            if target is not None:
+                top = self.show_.parent_of(target.id) or target   # a cue in a group -> the group
+                return self.items.get(top.id)
+            if warn:
+                self.flash(f"Cue {cue.number}: there's no cue {cue.goto.strip()} to go to, "
+                           "so the show continues with the next cue.", error=True)
+        row = self.tree.indexOfTopLevelItem(item)
+        if 0 <= row < self.tree.topLevelItemCount() - 1:
+            return self.tree.topLevelItem(row + 1)
+        return None
+
+    def _fire_from_list(self, item, extra_delay: float = 0.0, auto: bool = False):
+        """Fire a main-list cue the way GO does, then any cues it carries along
+        with ⇊ (start the next at the same time). Returns (last row fired, ids)."""
+        fired = []
+        while item is not None:
+            cue = self.show_.find(item.data(0, ROLE_ID))
+            if cue is None or cue.id in fired:      # ⇊ chains never go round in a circle
+                break
+            self.fire(cue, honor_delay=True, extra_delay=extra_delay)
+            self._armed.add(cue.id)                 # GO-started: its ↓ / ⇊ apply
+            # a new run starts after extra_delay: its own ↓ can't be due before then
+            self._followed[cue.id] = time.monotonic() + extra_delay
+            if auto or fired:
+                self._auto_fired.add(cue.id)
+            fired.append(cue.id)
+            if cue.then != "continue":
+                break
+            nxt = self._next_item(item)
+            if nxt is None or nxt.data(0, ROLE_ID) in fired:
+                break
+            item = nxt
+        return item, fired
+
+    def _follow(self, cue: Cue, delay: float):
+        """↓ — start the cue after this one (or its "Go to cue"), `delay` seconds from now."""
+        item = self.items.get(cue.id)
+        if item is None or item.parent() is not None:
+            return
+        if self._waits_at_end(cue):
+            self._standby_on_goto(cue, delay)
+            return
+        target = self._next_item(item)
+        if target is None:
+            return
+        standby = self._standby_item()
+        standby_id = standby.data(0, ROLE_ID) if standby is not None else None
+        last, fired = self._fire_from_list(target, extra_delay=delay, auto=True)
+        if standby_id in fired:                     # the marker was on a cue that now plays
+            self._advance_from(last)
+
+    def _standby_on_goto(self, cue: Cue, delay: float):
+        """↓ + "Go and wait": the cue ended by itself, so the GO marker goes to its
+        Go to cue (after the ↓ wait, if any) and waits for GO."""
+        target = self.find_cue(cue.goto, numbers_only=True)
+        if target is None:
+            self.flash(f"Cue {cue.number}: there's no cue {cue.goto.strip()} to go to.", error=True)
+            return
+        top = self.show_.parent_of(target.id) or target
+        key = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+
+        def go_there():
+            item = self.items.get(top.id)
+            if item is None:
+                return
+            self.tree.setCurrentItem(item)
+            self.tree.scrollToItem(item)
+            self.flash(f"Cue {cue.number} ended: standing by on {top.number} {top.name}. "
+                       f"Press {key} to play it.")
+        if delay > 0.01:
+            QTimer.singleShot(int(delay * 1000), go_there)
+        else:
+            go_there()
+
+    # ------------------------------------------------------------ go to cue
+
+    def focus_jump(self):
+        if not hasattr(self, "jump_box"):
+            self.jump_box = JumpDialog(self)
+        self.jump_box.open_box()
+
+    def find_cue(self, text: str, numbers_only: bool = False) -> Cue | None:
+        """A cue by its number (main list first, then inside groups),
+        or by a piece of its name if only one cue matches."""
+        t = text.strip().lower()
+        if not t:
+            return None
+        for cue in self.show_.cues:
+            if cue.number.strip().lower() == t:
+                return cue
+        for cue in self.show_.all_cues():
+            if cue.number.strip().lower() == t:
+                return cue
+        if numbers_only:
+            return None
+        named = [c for c in self.show_.all_cues() if t in c.name.lower()]
+        return named[0] if len(named) == 1 else None
+
+    def jump_preview_text(self, text: str) -> str:
+        cue = self.find_cue(text)
+        if not text.strip():
+            return ""
+        if cue is None:
+            return f"<span style='color:#ff8a80'>No cue “{text.strip()}”</span>"
+        g = self.show_.parent_of(cue.id)
+        where = f" (in group {g.number})" if g is not None else ""
+        return f"→ {cue.number}  {cue.name}{where}"
+
+    def jump(self, text: str, play: bool) -> bool:
+        """Go to cue: stand by on it (play=False) or play it now. False if not found."""
+        cue = self.find_cue(text)
+        if cue is None:
+            self.flash(f"No cue “{text.strip()}”." if text.strip() else "Type a cue number first.",
+                       error=True)
+            return False
+        item = self.items[cue.id]
+        group = self.show_.parent_of(cue.id)
+        key = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+        if play:
+            self.last_go = time.monotonic()
+            if group is not None:                      # a cue inside a group: just that cue
+                self.fire(cue)
+                self.flash(f"Playing {cue.number} {cue.name} (from group {group.number}).")
+            else:
+                last, _ = self._fire_from_list(item)
+                self._advance_from(last)
+                self.flash(f"Playing {cue.number} {cue.name}.")
+        else:
+            self.tree.setCurrentItem(item)
+            self.tree.scrollToItem(item)
+            if group is not None:
+                self.flash(f"Cue {cue.number} is in group {group.number}: {key} plays the whole group.")
+            else:
+                self.flash(f"Standing by on {cue.number} {cue.name}. Press {key} to play it.")
+        self.activateWindow()
+        self.tree.setFocus()
+        return True
+
+    def _advance_from(self, item):
+        """Move the GO marker to the cue after this one (or its "Go to cue")."""
+        nxt = self._next_item(item, warn=False)
+        if nxt is not None:
+            self.tree.setCurrentItem(nxt)
+            self.tree.scrollToItem(nxt)
+        else:
+            self.tree.clearSelection()
+            self.tree.setCurrentIndex(QModelIndex())
+            self._current_changed(None, None)
+
+    def fire(self, cue: Cue, from_pos: float | None = None, honor_delay: bool = False,
+             extra_delay: float = 0.0, audition: bool = False) -> bool:
+        """Play a cue. A group plays all its cues, each after its own delay.
+        ▶ Play on a single cue starts it straight away; GO honours its delay.
+        `extra_delay` pushes the whole thing later (used by auto-follow)."""
+        top = self.show_.parent_of(cue.id) or cue
+        self._stop_requested.discard(top.id)
+        self._fired_at[top.id] = time.monotonic()
+        if extra_delay == 0.0 and not honor_delay and top is cue:
+            self._armed.discard(top.id)             # ▶ Play: an audition, no auto-follow
+        if cue.is_control:
+            delay = (cue.delay if honor_delay else 0.0) + extra_delay
+            return self._fire_stop(cue, delay)
+        if cue.is_send:
+            delay = (cue.delay if honor_delay else 0.0) + extra_delay
+            return self._fire_send(cue, delay)
+        if cue.is_group:
+            if not cue.children:
+                what = "Playlist" if cue.is_playlist else "Group"
+                self.flash(f"{what} {cue.number} is empty.", error=True)
+                return False
+            if cue.is_playlist:
+                return self._start_playlist(cue, extra_delay, audition)
+            self._playlists.pop(cue.id, None)
+            self._group_started[cue.id] = time.monotonic() + extra_delay
+            if audition and self.audition_on():
+                self._auditioning.add(cue.id)
+            else:
+                self._auditioning.discard(cue.id)
+            ok = True
+            for ch in cue.children:
+                ok = self._fire_one(ch, None, ch.delay + extra_delay, cue.level_db,
+                                    restart=extra_delay <= 0, audition=audition) and ok
+            return ok
+        g = self.show_.parent_of(cue.id)
+        extra = g.level_db if g is not None else 0.0
+        delay = (cue.delay if honor_delay else 0.0) + extra_delay
+        return self._fire_one(cue, from_pos, delay, extra, restart=extra_delay <= 0,
+                              audition=audition)
+
+    # ------------------------------------------------------------ show control
+
+    def _setup_control(self):
+        """Open the MIDI ports and the OSC listener chosen in Settings."""
+        self._close_control()
+        s = self.settings
+        problems = []
+        if s.midi_in:
+            try:
+                self.midi_in = midi.Input(s.midi_in, lambda m: self.bridge.midi.emit(bytes(m)))
+            except OSError as e:
+                problems.append(f"MIDI input: {e.strerror or e}")
+        if s.midi_out:
+            try:
+                self.midi_out = midi.Output(s.midi_out)
+            except OSError as e:
+                problems.append(f"MIDI output: {e.strerror or e}")
+        if s.osc_in:
+            try:
+                self.osc_server = osc.Server(s.osc_port, lambda a, args, ip:
+                                             self.bridge.osc.emit(a, list(args), ip))
+            except OSError as e:
+                problems.append(f"OSC port {s.osc_port}: {e.strerror or e}")
+        if problems:
+            self.flash("Show control: " + "; ".join(problems) + ". Check File ▸ Settings.",
+                       error=True, ms=10000)
+        self.rebuild_triggers()
+        self.check_timer.start()
+
+    def _close_control(self):
+        for port in (self.midi_in, self.midi_out, self.osc_server):
+            if port is not None:
+                port.close()
+        self.midi_in = self.midi_out = self.osc_server = None
+
+    def rebuild_triggers(self):
+        """Hotkeys and MIDI triggers -> cue ids (the first cue wins a duplicate)."""
+        self._hotkeys, self._midi_map = {}, {}
+        for c in self.show_.all_cues():
+            if c.hotkey and c.hotkey not in self._hotkeys:
+                self._hotkeys[c.hotkey] = c.id
+            if c.midi_trigger and c.midi_trigger not in self._midi_map:
+                self._midi_map[c.midi_trigger] = c.id
+
+    def midi_learn(self, callback, what: str = "this"):
+        """The next note / control / program change that arrives goes to callback."""
+        if self.midi_in is None:
+            self.flash("Choose a MIDI input first (File ▸ Settings ▸ Show control).", error=True)
+            return False
+        self._learn = callback
+        self.flash(f"Listening: press the key, pad or button for {what} on your MIDI device… "
+                   "(it waits 15 s)", ms=15000)
+        QTimer.singleShot(15000, lambda cb=callback: self._learn_timeout(cb))
+        return True
+
+    def _learn_timeout(self, cb):
+        if self._learn is cb:
+            self._learn = None
+            self.flash("MIDI learn: nothing arrived.", error=True)
+
+    def _on_midi(self, msg: bytes):
+        trig = midi.trigger_of(msg)
+        if self._learn is not None:
+            if trig:
+                cb, self._learn = self._learn, None
+                cb(trig)
+                self.flash(f"Learned: {midi.describe_trigger(trig)}")
+            return
+        s = self.settings
+        if trig:
+            if trig == s.midi_go:
+                self.go()
+                return
+            if trig == s.midi_stop:
+                self.stop_all()
+                return
+            cue = self.show_.find(self._midi_map.get(trig, ""))
+            if cue is not None:
+                self.trigger_cue(cue, f"MIDI {midi.describe_trigger(trig)}")
+            return
+        m = midi.parse_msc(msg)
+        if m is not None and s.msc_follow:
+            dev, command, cue_no, _lst = m
+            if dev != 127 and s.msc_device != 127 and dev != s.msc_device:
+                return
+            if command in ("go", "fire"):
+                if not cue_no:
+                    self.go()
+                    return
+                cue = self.find_cue(cue_no, numbers_only=True)
+                if cue is not None:
+                    self.trigger_cue(cue, f"MSC GO {cue_no}")
+            elif command == "stop":
+                self.stop_all()
+
+    def _on_osc(self, address: str, args: list, sender: str):
+        """QLab-style remote control: /go, /stop, /panic, /cue/N/start, /cue/N/stop,
+        /playhead/N (or /select/N); and, if asked, follow Eos cues."""
+        parts = [p for p in address.split("/") if p]
+        if not parts:
+            return
+        head = parts[0].lower()
+        if head == "go" and len(parts) == 1:
+            self.go()
+        elif head == "stop" and len(parts) == 1:
+            self.stop_all()
+        elif head == "panic" and len(parts) == 1:
+            self.panic()
+        elif head == "cue" and len(parts) == 3:
+            cue = self.find_cue(parts[1], numbers_only=True)
+            if cue is None:
+                return
+            if parts[2].lower() in ("start", "go"):
+                self.trigger_cue(cue, f"OSC from {sender}")
+            elif parts[2].lower() == "stop":
+                self.stop_cue(cue, self.settings.stop_fade)
+        elif head in ("playhead", "select") and len(parts) == 2:
+            cue = self.find_cue(parts[1], numbers_only=True)
+            if cue is not None:
+                self.select_cue((self.show_.parent_of(cue.id) or cue).id)
+        elif (head == "eos" and self.settings.follow_eos and len(parts) >= 6
+              and parts[1:3] == ["out", "event"] and parts[3] == "cue" and parts[-1] == "fire"):
+            cue = self.find_cue(parts[-2], numbers_only=True)   # /eos/out/event/cue/<list>/<cue>/fire
+            if cue is not None:
+                self.trigger_cue(cue, f"Eos cue {parts[-2]}")
+
+    def trigger_cue(self, cue: Cue, source: str = ""):
+        """A hotkey, MIDI or OSC trigger: fire this cue the way GO would (delay, ↓, ⇊),
+        without moving the GO marker."""
+        top = self.show_.parent_of(cue.id)
+        if top is None:
+            item = self.items.get(cue.id)
+            if item is None:
+                return
+            self._fire_from_list(item)
+        else:
+            self.fire(cue, honor_delay=True)
+        if source:
+            self.flash(f"{source} ▸ cue {cue.number} {cue.name}".strip(), ms=3000)
+
+    def set_hotkey(self, cue: Cue, text: str) -> bool:
+        """Give a cue its hotkey ('' clears it). Refuses keys that already do something."""
+        from PySide6.QtGui import QKeySequence
+        if self._edit_blocked():
+            return False
+        text = text.strip()
+        if text:
+            seq = QKeySequence(text)
+            if seq.isEmpty():
+                return False
+            combo = seq[0]
+            mods = combo.keyboardModifiers()
+            if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+                self.flash("Ctrl combinations belong to the menus: pick a key, F-key, or Shift/Alt + key.",
+                           error=True)
+                return False
+            if combo.key() in RESERVED_KEYS or combo.key() in GO_KEYS[self.settings.go_key][1]:
+                self.flash(f"{seq.toString()} already does something in the app: pick another key.",
+                           error=True)
+                return False
+            text = hotkey_text(combo)
+            other = self.show_.find(self._hotkeys.get(text, ""))
+            if other is not None and other is not cue:
+                self.flash(f"{text} is already the hotkey of cue {other.number} {other.name}.",
+                           error=True)
+                return False
+        if cue.hotkey != text:
+            cue.hotkey = text
+            self.rebuild_triggers()
+            self._changed()
+        return True
+
+    def set_midi_trigger(self, cue: Cue, trigger: str):
+        if self._edit_blocked():
+            return
+        other = self.show_.find(self._midi_map.get(trigger, "")) if trigger else None
+        if other is not None and other is not cue:
+            self.flash(f"{midi.describe_trigger(trigger)} already fires cue {other.number} "
+                       f"{other.name}. Clear it there first.", error=True)
+            return
+        if cue.midi_trigger != trigger:
+            cue.midi_trigger = trigger
+            self.rebuild_triggers()
+            self._changed()
+        if self.inspector.cue is cue:
+            self.inspector.fill_triggers()
+
+    def _send_preview(self, cue: Cue) -> tuple[str, str]:
+        """(what it sends, '') or ('', what's wrong) for a Network / MIDI cue."""
+        try:
+            if cue.kind == "network":
+                dev = showcontrol.find_device(self.show_, cue.params.get("device", ""))
+                if dev is None:
+                    return "", ("Add a network device: Show ▸ Network Devices" if not self.show_.network
+                                else "Choose a network device in the cue panel")
+                msgs = showcontrol.build_network(dev, cue.params)
+                text = "; ".join(osc.to_text(a, args) for a, args in msgs)
+                if not dev.get("host"):
+                    return "", f"{dev['name']} has no IP address (Show ▸ Network Devices)"
+                return f"{text} → {dev['name']}", ""
+            data = showcontrol.build_midi(cue.params)
+            return " ".join(midi.to_hex(d) for d in data), ""
+        except ValueError as e:
+            return "", str(e)[:1].upper() + str(e)[1:]
+
+    def _send_now(self, cue: Cue) -> bool:
+        what, err = self._send_preview(cue)
+        try:
+            if err:
+                raise ValueError(err)
+            if cue.kind == "network":
+                dev = showcontrol.find_device(self.show_, cue.params.get("device", ""))
+                port = int(dev.get("port") or showcontrol.DEVICE_TYPES.get(dev.get("type"), ("", 53000))[1])
+                osc.send(dev["host"], port, showcontrol.build_network(dev, cue.params))
+            else:
+                if self.midi_out is None:
+                    raise ValueError("no MIDI output: choose one in File ▸ Settings ▸ Show control")
+                for data in showcontrol.build_midi(cue.params):
+                    self.midi_out.send(data)
+        except (ValueError, OSError) as e:
+            why = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+            self._sent[cue.id] = (time.time(), False, why)
+            self.flash(f"Cue {cue.number} {cue.name}: not sent: {why}", error=True)
+            self._refresh_row(cue)
+            return False
+        self._sent[cue.id] = (time.time(), True, what)
+        self._refresh_row(cue)
+        return True
+
+    def _fire_send(self, cue: Cue, delay: float) -> bool:
+        """A Network / MIDI cue: send its message (after its delay)."""
+        self._cancel_pending(cue.id)
+
+        def run():
+            self._pending.pop(cue.id, None)
+            self._send_now(cue)
+            self._stop_runs[cue.id] = (time.monotonic(), 0.05)   # so ↓ can follow it
+        if delay > 0:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(run)
+            t.setProperty("due", time.monotonic() + delay)
+            self._pending[cue.id] = t
+            t.start(int(delay * 1000))
+        else:
+            run()
+        return True
+
+    def _add_send_cue(self, kind: str, params: dict):
+        sb = self._standby_item()
+        row = self.tree.indexOfTopLevelItem(sb) + 1 if sb is not None else self.tree.topLevelItemCount()
+        cue = Cue(kind=kind, number=self.show_.next_number(), params=params)
+        cue.name = control_auto_name(cue, self.show_)
+        self.show_.cues.insert(row, cue)
+        self.tree.insertTopLevelItem(row, self._make_item(cue))
+        self.tree.setCurrentItem(self.items[cue.id])
+        self._changed()
+        return cue
+
+    def add_network_cue(self):
+        """A Network cue: sends OSC to a lighting desk, a mixer or any OSC device."""
+        if self._edit_blocked():
+            return
+        if not self.show_.network:
+            self.flash("First, tell the show where your desk or mixer is.")
+            self.edit_network_devices()
+            if not self.show_.network:
+                return
+        dev = self.show_.network[0]
+        cmd = next(iter(showcontrol.NET_COMMANDS.get(dev.get("type", "osc"), {"custom": ""})))
+        self._add_send_cue("network", {"device": dev["name"], "cmd": cmd, "cue": "", "list": "",
+                                       "num": "", "text": ""})
+        self.flash("Added a Network cue. Choose what it sends in the panel below; "
+                   "▶ Send now tries it.")
+
+    def add_midi_cue(self):
+        """A MIDI cue: sends a program change, note, CC or MSC GO to the MIDI output."""
+        if self._edit_blocked():
+            return
+        self._add_send_cue("midi", {"msg": "pc", "ch": 1, "num": 0, "val": 127, "dev": 1,
+                                    "cue": "", "list": "", "hex": ""})
+        if not self.settings.midi_out:
+            self.flash("Added a MIDI cue. Choose the MIDI output in File ▸ Settings ▸ Show control.")
+        else:
+            self.flash("Added a MIDI cue. Choose what it sends in the panel below.")
+
+    def edit_network_devices(self):
+        if self._edit_blocked():
+            return
+        dlg = NetworkDialog(self.show_.network, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.show_.network = dlg.devices()
+        renamed = dlg.renamed()                            # keep cues pointing at a renamed device
+        for c in self.show_.all_cues():
+            if c.kind == "network" and c.params.get("device") in renamed:
+                c.params = dict(c.params, device=renamed[c.params["device"]])
+        for c in self.show_.all_cues():
+            if c.is_send:
+                self._refresh_row(c)
+        if self.inspector.cue is not None:
+            self.inspector.set_cue(self.inspector.cue)
+        self._changed()
+
+    # ------------------------------------------------------------ playlists
+
+    def _start_playlist(self, g: Cue, extra_delay: float, audition: bool) -> bool:
+        """GO on a playlist: play its first cue; _run_playlists starts each next one
+        exactly when the one before ends (+ its gap)."""
+        kids = list(g.children)
+        if g.shuffle:
+            random.shuffle(kids)
+        if extra_delay <= 0:                          # GO again: start over from the top
+            for ch in g.children:
+                if ch is not kids[0]:
+                    self._cancel_pending(ch.id)
+                    for eng in self._engines():
+                        eng.stop_cue(ch.id, 0.05)
+                    self.video.stop(0.05, cue_id=ch.id)
+        self._group_started[g.id] = time.monotonic() + extra_delay
+        if audition and self.audition_on():
+            self._auditioning.add(g.id)
+        else:
+            self._auditioning.discard(g.id)
+        self._playlists[g.id] = {"order": [c.id for c in kids], "pos": -1, "db": g.level_db,
+                                 "audition": audition, "hold": 0.0, "last": False, "pass": 1}
+        return self._playlist_next(g, extra_delay)
+
+    def _playlist_next(self, g: Cue, delay: float) -> bool:
+        """Start the playlist's next cue `delay` seconds from now (plus its own gap).
+        A cue that can't play is skipped. False when there was nothing left to play."""
+        run = self._playlists.get(g.id)
+        if run is None:
+            return False
+        tried = 0
+        while tried < len(run["order"]):
+            pos = run["pos"] + 1
+            if pos >= len(run["order"]):
+                passes = playlist_passes(g)
+                if passes is not None and run["pass"] >= passes:
+                    run["last"] = True                 # let the last cue play out
+                    return False
+                run["pass"] += 1
+                order = [c.id for c in g.children]
+                if g.shuffle:
+                    prev = run["order"][run["pos"]] if run["order"] else None
+                    random.shuffle(order)
+                    if len(order) > 1 and order[0] == prev:   # no track twice in a row
+                        order[0], order[-1] = order[-1], order[0]
+                run["order"], pos = order, 0
+            run["pos"] = pos
+            tried += 1
+            nxt = self.show_.find(run["order"][pos])
+            if nxt is None or self.show_.parent_of(nxt.id) is not g:
+                continue
+            wait = max(0.0, delay) + nxt.delay
+            run["hold"] = time.monotonic() + wait + 0.05
+            if self._fire_one(nxt, None, wait, run["db"], restart=wait <= 0,
+                              audition=run["audition"]):
+                return True
+        self._playlists.pop(g.id, None)
+        return False
+
+    def _run_playlists(self, st: dict):
+        """Each tick: shortly before a playlist's cue ends, start the next one on time."""
+        now = time.monotonic()
+        for gid, run in list(self._playlists.items()):
+            g = self.show_.find(gid)
+            if g is None or not g.is_playlist or not g.children:
+                self._playlists.pop(gid, None)
+                continue
+            if now < run["hold"]:
+                continue
+            cid = run["order"][run["pos"]] if 0 <= run["pos"] < len(run["order"]) else None
+            cur = st.get(cid) if cid else None
+            if cur is None and cid and self.video.is_playing(cid):
+                continue                              # a video still opening
+            if cur is None:                           # ended (length unknown) or never started
+                if run["last"] or not self._playlist_next(g, 0.0):
+                    self._playlists.pop(gid, None)
+                continue
+            el, length, stopping = cur
+            if run["last"] or stopping or length is None or el < 0:
+                continue
+            remaining = length - el
+            if remaining <= self.FOLLOW_LOOKAHEAD:
+                self._playlist_next(g, max(0.0, remaining))
+
+    def play_group_from(self, g: Cue, t: float, audition: bool | None = None) -> bool:
+        """The red line in a group's timeline: start the group (or playlist) `t` seconds
+        in, or, if it's already running, jump it there. `audition` None keeps how it's
+        running now (a stopped group plays like ▶ Play)."""
+        if not g.is_group or not g.children:
+            return False
+        running = g.id in self._running
+        if audition is None:
+            audition = (g.id in self._auditioning) if running else True
+        if not running:                               # a fresh start, like ▶ Play: no ↓ after
+            self._stop_requested.discard(g.id)
+            self._fired_at[g.id] = time.monotonic()
+            self._armed.discard(g.id)
+        if audition and self.audition_on():
+            self._auditioning.add(g.id)
+        else:
+            self._auditioning.discard(g.id)
+        now = time.monotonic()
+        self._group_started[g.id] = now - t
+
+        def silence(ch):
+            self._cancel_pending(ch.id)
+            for eng in self._engines():
+                eng.stop_cue(ch.id, 0.03)
+            self.video.stop(0.03, cue_id=ch.id)
+
+        if g.is_playlist:
+            kids = list(g.children)
+            base, k = 0.0, len(kids) - 1
+            for i, ch in enumerate(kids):             # same layout as the timeline's bars
+                length = ch.play_length(self._duration(ch))
+                span = ch.delay + (length if length is not None else 3.0)
+                if t < base + span:
+                    k = i
+                    break
+                base += span
+            else:                                     # past the end: the last cue
+                last_len = kids[-1].play_length(self._duration(kids[-1]))
+                base -= kids[-1].delay + (last_len if last_len is not None else 3.0)
+            ch = kids[k]
+            offset = max(0.0, t - base)
+            for other in kids:
+                if other is not ch:
+                    silence(other)
+            old = self._playlists.get(g.id)
+            db = old["db"] if old is not None else g.level_db
+            done = (old["pass"] - 1) if old is not None else 0   # times through already played
+            one = group_length(g, self._duration)
+            if done and one:
+                self._group_started[g.id] = now - (done * one + t)
+            if offset < ch.delay:                     # in the gap before it
+                wait, from_pos = ch.delay - offset, None
+            else:
+                wait = 0.0
+                length = ch.play_length(self._duration(ch))
+                into = offset - ch.delay
+                if length is not None:
+                    into = min(into, max(0.0, length - 0.1))
+                from_pos = None if length is None else ch.start + into
+            self._playlists[g.id] = {"order": [c.id for c in kids], "pos": k, "db": db,
+                                     "audition": audition, "hold": now + wait + 0.05,
+                                     "last": False, "pass": done + 1}
+            return self._fire_one(ch, from_pos, wait, db, restart=True, audition=audition)
+
+        ok = False                                    # all together: each cue where it is at t
+        for ch in g.children:
+            length = ch.play_length(self._duration(ch))
+            if t < ch.delay:
+                ok = self._fire_one(ch, None, ch.delay - t, g.level_db, restart=True,
+                                    audition=audition) or ok
+            elif length is None or t < ch.delay + length:
+                fp = None if length is None else ch.start + (t - ch.delay)
+                ok = self._fire_one(ch, fp, 0.0, g.level_db, restart=True, audition=audition) or ok
+            else:
+                silence(ch)                           # already over at this point
+        return ok
+
+    def _group_pos(self, g: Cue, st: dict) -> float | None:
+        """Where the red line goes in a group's timeline: seconds since GO, or for a
+        playlist, the spot in the bar of the cue that is sounding (right even shuffled)."""
+        if g.id not in st:
+            return None
+        if not g.is_playlist:
+            return st[g.id][0]
+        run = self._playlists.get(g.id)
+        if run is None or not (0 <= run["pos"] < len(run["order"])):
+            return None
+        order, pos = run["order"], run["pos"]
+        cid = order[pos]
+        if cid in st and st[cid][0] < 0 and pos > 0 and order[pos - 1] in st:
+            cid = order[pos - 1]                      # the one before still sounds
+        if cid not in st:
+            return None
+        base = 0.0
+        for ch in g.children:
+            if ch.id == cid:
+                return base + ch.delay + st[cid][0]
+            length = ch.play_length(self._duration(ch))
+            base += ch.delay + (length if length is not None else 3.0)
+        return None
+
+    def _playlist_text(self, g: Cue, st: dict) -> str | None:
+        """'▶ 2/5  Song name  1:02  −2:31' for a running playlist's row."""
+        run = self._playlists.get(g.id)
+        if run is None or not (0 <= run["pos"] < len(run["order"])):
+            return None
+        # the cue now sounding: the previous one while the next still waits
+        pos = run["pos"]
+        cid = run["order"][pos]
+        if cid in st and st[cid][0] < 0 and pos > 0 and run["order"][pos - 1] in st:
+            pos -= 1
+            cid = run["order"][pos]
+        cue = self.show_.find(cid)
+        if cue is None or cid not in st:
+            return None
+        el, length, stopping = st[cid]
+        n = len(run["order"])
+        passes = playlist_passes(g)
+        if passes is None:
+            n = f"{n} · loop {run['pass']}"
+        elif passes > 1:
+            n = f"{n} · loop {run['pass']}/{passes}"
+        if el < 0:
+            return f"{pos + 1}/{n} {cue.name} in {-el:.1f} s"
+        rem = f"  −{fmt_time(length - el).split('.')[0]}" if length else ""
+        mark = "Fading out " if stopping else "▶ "
+        return f"{mark}{pos + 1}/{n}  {cue.name}  {fmt_time(el).split('.')[0]}{rem}"
+
+    def _run_fade(self, cue: Cue, target_txt: str, fade: float):
+        """A Fade cue: bring a playing cue (or a whole group) to a new level."""
+        target = self.find_cue(target_txt, numbers_only=True) if target_txt else None
+        if target is None or not (target.has_media or target.is_group):
+            what = f"cue {target_txt}" if target_txt else "a cue (set its target)"
+            self.flash(f"Fade cue {cue.number}: there's no {what} to fade.", error=True)
+            return
+        level = cue.fade_level
+        if target.id in self._playlists:
+            self._playlists[target.id]["db"] = level   # the next cues start at this level
+        if target.is_group:
+            pairs = [(ch, ch.level_db + level) for ch in target.children]
+        else:
+            g = self.show_.parent_of(target.id)
+            pairs = [(target, level + (g.level_db if g is not None else 0.0))]
+        for c, db in pairs:
+            for eng in self._engines():
+                eng.fade_to(c.id, db, fade)
+            self.video.fade_to(c.id, db, fade)
+
+    def _fire_stop(self, cue: Cue, delay: float) -> bool:
+        """A Stop cue: fade out and stop what is playing at its GO (everything, or
+        one cue) — never cues that start after it."""
+        mark_t = time.monotonic()
+        mark_serial = self.engine.last_serial + 1
+        earlier_pending = [cid for cid in self._pending if cid != cue.id]
+        self._cancel_pending(cue.id)
+
+        def run():
+            self._pending.pop(cue.id, None)
+            fade = max(0.0, cue.fade_out)
+            target_txt = cue.stop_target.strip()
+            if cue.is_fade:
+                self._run_fade(cue, target_txt, fade)
+            elif target_txt:
+                target = self.find_cue(target_txt, numbers_only=True)
+                if target is None:
+                    self.flash(f"Stop cue {cue.number}: there's no cue {target_txt} to stop.", error=True)
+                else:
+                    self.stop_cue(target, fade)
+            else:
+                for cid in earlier_pending:
+                    self._cancel_pending(cid)
+                self.engine.stop_older(mark_serial, fade)
+                self.video.stop_older(mark_t, fade)
+                for tid in list(self._armed) + list(self._top_running):
+                    if self._fired_at.get(tid, 0.0) < mark_t and tid != cue.id:
+                        self._armed.discard(tid)
+                        self._stop_requested.add(tid)
+                        self._playlists.pop(tid, None)
+            # shows as "running" for the length of its fade, so ↓ can follow it
+            self._stop_runs[cue.id] = (time.monotonic(), max(fade, 0.05))
+
+        if delay > 0:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(run)
+            t.setProperty("due", time.monotonic() + delay)
+            self._pending[cue.id] = t
+            t.start(int(delay * 1000))
+        else:
+            run()
+        return True
+
+    def _fire_one(self, cue: Cue, from_pos, delay: float, extra_db: float,
+                  restart: bool = True, audition: bool = False) -> bool:
+        if cue.is_send:                               # a Network / MIDI cue inside a group
+            return self._fire_send(cue, delay)
+        level = cue.level_db + extra_db
+        self._cancel_pending(cue.id)
+        audition = audition and self.audition_on()
+        if audition:
+            self._auditioning.add(cue.id)
+        else:
+            self._auditioning.discard(cue.id)
+        if cue.kind == "audio":
+            asset = self.media.audio.get(cue.path)
+            if asset is None:
+                state = self.media.state(cue)
+                why = "is still loading" if state == "loading" else \
+                    f"can't play: {self.media.errors.get(cue.path, 'file not loaded')}"
+                self.flash(f"Cue {cue.number} {why}", error=True)
+                return False
+            engine, outs = self.engine, parse_output(cue.output)
+            if audition:
+                a = self.settings.audition
+                if a.startswith("device:"):
+                    engine, outs = self.aud_engine, ((0, 1) if len(outs) == 2 else (0,))
+                else:
+                    outs = parse_output(a[len("outs:"):])
+                    if max(outs) >= engine.channels:
+                        # never fall back to the house speakers for an audition
+                        self._auditioning.discard(cue.id)
+                        self.flash(f"Audition is set to output {a[len('outs:'):]}, but only "
+                                   f"{engine.channels} outputs are open, so it wasn't played. "
+                                   "Check File ▸ Settings (Outputs to use / Audition).", error=True)
+                        return False
+            for other in self._engines():           # a cue plays in one place at a time
+                if other is not engine and other.is_playing(cue.id):
+                    other.stop_cue(cue.id, 0.03)
+            ok = engine.play(cue.id, asset, cue.start, cue.end, level,
+                             cue.fade_in, cue.fade_out, outs=outs,
+                             from_pos=from_pos, delay=delay, restart=restart)
+            if not ok:
+                self.flash(f"Cue {cue.number}: output {output_label(cue.output)} isn't available "
+                           f"on this audio device, so it played on 1+2.", error=True)
+            return True
+        if not self.video.available:
+            self.flash("Video is not available: install libmpv (see README).", error=True)
+            return False
+        if not os.path.isfile(cue.path):
+            self.flash(f"Cue {cue.number}: file not found.", error=True)
+            return False
+        self._configure_video()
+        if (not self.settings.video_windowed and self.video.is_windowed(cue.screen)
+                and not self._screen_warned):
+            self._screen_warned = True
+            self.flash(f"Screen {cue.screen + 1} is not connected, so the video plays in a window.",
+                       error=True, ms=10000)
+
+        screen = -1 if audition else cue.screen      # audition: a small preview window
+
+        def start():
+            self._pending.pop(cue.id, None)
+            self.video.play(cue.id, cue.path, screen, cue.start, cue.end, level,
+                            cue.fade_in, cue.fade_out, from_pos=from_pos)
+        if delay > 0:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(start)
+            t.setProperty("due", time.monotonic() + delay)
+            self._pending[cue.id] = t
+            t.start(int(delay * 1000))
+        else:
+            start()
+        return True
+
+    def _cancel_pending(self, cue_id: str | None = None):
+        for cid in list(self._pending):
+            if cue_id is None or cid == cue_id:
+                self._pending.pop(cid).stop()
+
+    def route_to_all(self, cue: Cue):
+        """'Use for all audio/video cues' in the cue panel."""
+        if self._edit_blocked():
+            return
+        if cue.kind == "audio":
+            self.show_.default_output = cue.output
+            targets = [c for c in self.show_.media_cues() if c.kind == "audio"]
+            for c in targets:
+                c.output = cue.output
+            what = f"output {output_label(cue.output)}"
+        else:
+            self.show_.default_screen = cue.screen
+            targets = [c for c in self.show_.media_cues() if c.kind == "video"]
+            for c in targets:
+                c.screen = cue.screen
+            what = f"screen {cue.screen + 1}"
+        for c in targets:
+            self._refresh_row(c)
+        kind = "audio" if cue.kind == "audio" else "video"
+        self.flash(f"All {len(targets)} {kind} cues now play on {what} (new {kind} cues too).")
+        self._changed()
+
+    def stop_cue(self, cue: Cue | None, fade: float = 0.2):
+        if cue is None:
+            return
+        top = self.show_.parent_of(cue.id) or cue
+        self._stop_requested.add(top.id)
+        self._armed.discard(top.id)                  # stopped by hand: no auto-follow
+        self._playlists.pop(top.id, None)            # a playlist stops for good
+        if cue.is_control or cue.is_send:
+            self._cancel_pending(cue.id)
+            self._stop_runs.pop(cue.id, None)
+            return
+        group = cue if cue.is_group else (top if top.is_playlist else None)
+        for c in (group.children if group is not None else [cue]):
+            self._cancel_pending(c.id)
+            for eng in self._engines():
+                eng.stop_cue(c.id, fade)
+            self.video.stop(fade, cue_id=c.id)
+
+    def stop_all(self):
+        now = time.monotonic()
+        if now - self.last_esc < 1.0:
+            self.panic()
+            return
+        self.last_esc = now
+        fade = self.settings.stop_fade
+        self._stop_requested.update(self._top_running)
+        self._armed.clear()
+        self._cancel_pending()
+        self._stop_runs.clear()
+        self._playlists.clear()
+        for eng in self._engines():
+            eng.stop_all(fade)
+        self.video.stop(fade)
+        if self._running:
+            self.flash(f"Stopping everything ({fade:.1f} s fade). Press Esc again to stop instantly.")
+
+    def panic(self):
+        self._stop_requested.update(self._top_running)
+        self._armed.clear()
+        self._cancel_pending()
+        self._stop_runs.clear()
+        self._playlists.clear()
+        for eng in self._engines():
+            eng.stop_all(0.0)
+        self.video.stop(0.0)
+        self.last_esc = 0.0
+        self.flash("Stopped instantly.")
+
+    def _video_closed(self, cue_id: str):
+        """A video window was closed by hand: treat it like stopping that cue."""
+        cue = self.show_.find(cue_id)
+        if cue is None:
+            return
+        top = self.show_.parent_of(cue_id) or cue
+        self._stop_requested.add(top.id)
+        self._armed.discard(top.id)
+        self._playlists.pop(top.id, None)
+        self.flash(f"Video {cue.number} {cue.name} closed from its window.")
+
+    def toggle_black(self):
+        """Put a black screen up on every screen this show uses (or take it down)."""
+        on = self.black_act.isChecked()
+        self._configure_video()
+        screens = {c.screen for c in self.show_.media_cues() if c.kind == "video"}
+        screens.add(self.show_.default_screen or 0)
+        self.video.set_black(on, sorted(screens))
+
+    def _statuses(self) -> dict:
+        """cue id -> (elapsed, length, stopping) for everything running or waiting.
+        Groups get one entry summing up their cues."""
+        st = {}
+        for eng in reversed(self._engines()):      # the show engine wins if a cue is in both
+            st.update({cid: (v.elapsed, v.length, v.stopping) for cid, v in eng.status().items()})
+        st.update(self.video.status())
+        now = time.monotonic()
+        for cid, t in self._pending.items():               # video and stop cues still in their delay
+            st[cid] = (now - t.property("due"), None, False)
+        for cid, (t0, length) in list(self._stop_runs.items()):
+            if now - t0 >= length:
+                del self._stop_runs[cid]
+            else:
+                st[cid] = (now - t0, length, False)
+        for g in self.show_.cues:
+            if not g.is_group:
+                continue
+            kids = [st[ch.id] for ch in g.children if ch.id in st]
+            run = self._playlists.get(g.id)
+            if kids or run is not None:
+                started = self._group_started.get(g.id, now)
+                length = group_length(g, self._duration)
+                if g.is_playlist and length is not None:
+                    passes = playlist_passes(g)
+                    length = None if passes is None else length * passes
+                st[g.id] = (now - started, length, bool(kids) and all(k[2] for k in kids))
+        return st
+
+    def _status_text(self, el, length, stopping, cue=None) -> str:
+        if el < 0:
+            return f"Waiting {-el:.1f} s"
+        if cue is not None and cue.is_stop:
+            return "Stopping…" if length and length > 0.06 else "Stopped"
+        if cue is not None and cue.is_fade:
+            return f"Fading… {max(0.0, (length or 0) - el):.1f} s" if length and length > 0.06 else "Faded"
+        if cue is not None and cue.is_send:
+            return "Sent" if self._sent.get(cue.id, (0, True))[1] else "Not sent"
+        rem = f"  −{fmt_time(length - el).split('.')[0]}" if length else ""
+        return ("Fading out " if stopping else "▶ ") + fmt_time(el).split(".")[0] + rem
+
+    def _tick(self):
+        st = self._statuses()
+        self._run_playlists(st)
+        now_running = set(st)
+        lines = []
+        for cid in now_running | self._running:
+            item = self.items.get(cid)
+            cue = self.show_.find(cid)
+            if item is None or cue is None:
+                continue
+            if cid in st:
+                el, length, stopping = st[cid]
+                aud = cid in self._auditioning
+                text = (self._playlist_text(cue, st) if cue.is_playlist else None) or \
+                    self._status_text(el, length, stopping, cue)
+                item.setText(C_STATUS, ("🎧 " if aud else "") + text)
+                item.setForeground(C_STATUS, QBrush(QColor("white")))
+                waiting = el < 0
+                bg = QBrush(QColor("#2a3240") if waiting else ROW_STOPPING if stopping
+                            else ROW_AUDITION if aud else ROW_PLAYING)
+                for c in range(len(COLS)):
+                    if c == C_PLAYHEAD and cue.color:
+                        continue                            # keep the color strip
+                    item.setBackground(c, bg)
+                if item.parent() is None:                   # summary lines: main-list cues only
+                    if waiting:
+                        what = f"in {-el:.1f} s"
+                    elif stopping:
+                        what = "fading"
+                    elif length:
+                        what = f"{fmt_time(length - el).split('.')[0]} left"
+                    else:
+                        what = fmt_time(el).split('.')[0]
+                    mark = "🎧" if aud else "▶"
+                    lines.append(f"{mark} {cue.number:>4} {cue.name[:28]:<28} {what}")
+            else:
+                for c in range(len(COLS)):
+                    item.setBackground(c, QBrush())
+        stopped = self._running - now_running
+        self._running = now_running
+        for cid in stopped:
+            cue = self.show_.find(cid)
+            if cue is not None:
+                self._refresh_row(cue)
+        self._check_finished(st)
+        self._auditioning -= stopped                 # after _check_finished: it needs to know
+        self.running_label.setText("\n".join(lines[:4]) + (f"\n… and {len(lines) - 4} more" if len(lines) > 4 else ""))
+        self.meter.set_levels(self.engine.peak)
+        sel = self._selected()
+        self.inspector.wave.set_play_pos(
+            st[sel.id][0] if sel and sel.id in st and sel.has_media and st[sel.id][0] >= 0 else None)
+        if sel is not None and sel.is_group:
+            self.inspector.timeline.set_play_pos(self._group_pos(sel, st))
+        if self.engine.underruns > 20 and not self.banner.isVisible():
+            self._update_banner()
+
+    FOLLOW_LOOKAHEAD = 0.35     # seconds: schedule ↓ this early so the next cue starts on time
+
+    def _check_finished(self, st: dict):
+        """Watch main-list cues end: run ↓ auto-follows, and stand by on the next cue."""
+        # ↓: shortly before a GO-started cue ends, start the next one exactly at its
+        # end (+ wait). The audio engine times the start to the sample.
+        now = time.monotonic()
+        for c in self.show_.cues:
+            if (c.then != "follow" or c.id not in st or c.id not in self._armed
+                    or self._followed.get(c.id, 0.0) > now or c.id in self._stop_requested
+                    or self._waits_at_end(c)):            # those act once the cue has ended
+                continue
+            el, length, stopping = st[c.id]
+            if stopping or length is None:
+                continue
+            remaining = length - el
+            if remaining <= self.FOLLOW_LOOKAHEAD:
+                self._follow(c, max(0.0, remaining) + c.then_wait)
+                # this run is done with ↓ (set after _follow: a cue looping onto itself
+                # must not be followed again while its old run plays out)
+                self._followed[c.id] = max(self._followed.get(c.id, 0.0),
+                                           now + max(0.0, remaining) + 0.1)
+
+        now_top = {c.id: st[c.id][2] for c in self.show_.cues if c.id in st}
+        old_top = self._top_running
+        ended = [cid for cid, was_stopping in old_top.items()
+                 if cid not in now_top and not was_stopping and cid not in self._stop_requested
+                 and cid not in self._auditioning]            # auditions never move GO
+        gone = set(old_top) - set(now_top)            # runs that are over (ended or stopped)
+        self._top_running = now_top
+        self._stop_requested &= set(now_top)          # forget stops of cues that are over
+        jumped = False
+        for cid in ended:                             # ended with no known length: follow now
+            c = self.show_.find(cid)
+            if (c is not None and c.then == "follow" and cid in self._armed
+                    and self._followed.get(cid, 0.0) <= now):
+                jumped = jumped or self._waits_at_end(c)
+                self._follow(c, c.then_wait)
+                self._followed[cid] = max(self._followed.get(cid, 0.0), now + 0.1)
+        for cid in gone:
+            self._armed.discard(cid)
+            self._followed.pop(cid, None)
+            self._auto_fired.discard(cid)
+            self._auditioning.discard(cid)
+
+        if not ended or jumped or not self.settings.advance_on_end or self._typing():
+            return
+        if self.inspector.wave._drag or self.inspector.timeline._drag is not None:
+            return
+        item = self._standby_item()
+        if item is not None and item.data(0, ROLE_ID) in ended:
+            self._advance_from(item)
+            # skip cues that ↓ or ⇊ already started
+            for _ in range(len(self.show_.cues)):
+                nxt = self._standby_item()
+                if nxt is None or nxt.data(0, ROLE_ID) not in self._auto_fired \
+                        or nxt.data(0, ROLE_ID) not in now_top:
+                    break
+                self._advance_from(nxt)
+
+    # ------------------------------------------------------------ show files
+
+    def _confirm_discard(self) -> bool:
+        """Before replacing an unsaved show. False = user cancelled."""
+        if self.show_.file is not None or not self.show_.cues:
+            return True
+        r = QMessageBox.question(
+            self, "Save show?", "This show has never been saved. Save it first?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+            QMessageBox.StandardButton.Cancel)
+        if r == QMessageBox.StandardButton.Cancel:
+            return False
+        if r == QMessageBox.StandardButton.Save:
+            return self.save_as()
+        untitled_autosave().unlink(missing_ok=True)
+        return True
+
+    def new_show(self):
+        if not self._confirm_discard():
+            return
+        self.panic()
+        self.show_ = Show()
+        self._suggested_name = None
+        self._populate()
+        self._update_title()
+        self._reset_history()
+
+    def open_show(self, file: str | None = None) -> bool:
+        if file is None:
+            if not self._confirm_discard():
+                return False
+            start = self.settings.last_show or str(Path.home())
+            file, _ = QFileDialog.getOpenFileName(self, "Open show", str(Path(start).parent),
+                                                  f"Open Cue shows (*{SHOW_EXT})")
+            if not file:
+                return False
+        try:
+            show = Show.read(file)
+        except Exception as exc:                    # noqa: BLE001
+            QMessageBox.warning(self, "Open show", f"Could not open {file}:\n{exc}")
+            return False
+        self.panic()
+        self.show_ = show
+        self._suggested_name = None
+        self._populate()
+        self.settings.last_show = show.file
+        self._update_title()
+        self._reset_history()
+        missing = [c for c in show.media_cues() if not os.path.isfile(c.path)]
+        if missing:
+            self.flash(f"{len(missing)} media file(s) are missing (shown in red).", error=True, ms=10000)
+        else:
+            self.flash(f"Opened {show.name}.")
+        return True
+
+    def import_qlab(self, path: str | None = None, media_dirs: list | None = None,
+                    list_index: int | None = None, quiet: bool = False) -> bool:
+        """File ▸ Import QLab Workspace: turn a .qlab4/.qlab5 file into a new show."""
+        from PySide6.QtWidgets import QInputDialog
+        from opencue.qlab import QLabError, convert, read_workspace
+        if not quiet and not self._confirm_discard():
+            return False
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Import a QLab workspace", str(Path.home()),
+                "QLab workspaces (*.qlab3 *.qlab4 *.qlab5 *.qlab5backup);;All files (*)")
+            if not path:
+                return False
+        try:
+            ws = read_workspace(path)
+        except (QLabError, OSError) as exc:
+            QMessageBox.warning(self, "Import QLab workspace", str(exc))
+            return False
+        if list_index is None:
+            list_index = 0
+            if len(ws.lists) > 1 and not quiet:
+                names = [f"{n}  ({len(c)} cues)" for n, c in ws.lists]
+                choice, ok = QInputDialog.getItem(self, "Import QLab workspace",
+                                                  "This workspace has several cue lists. Import which one?",
+                                                  names, 0, False)
+                if not ok:
+                    return False
+                list_index = names.index(choice)
+        dirs = list(media_dirs or [])
+        result = convert(ws, list_index, dirs)
+        if result.missing and not quiet:
+            n_media = sum(1 for _ in result.show.media_cues())
+            r = QMessageBox.question(
+                self, "Find the media",
+                f"{len(result.missing)} of the {n_media} sound/video files weren't found next to the "
+                "workspace.\n\nChoose the folder that holds them? Open Cue Player looks for each "
+                "file by name, in that folder and its subfolders.")
+            if r == QMessageBox.StandardButton.Yes:
+                folder = QFileDialog.getExistingDirectory(self, "Folder with the show's media",
+                                                          str(Path(path).parent))
+                if folder:
+                    result = convert(ws, list_index, dirs + [folder])
+        self.panic()
+        self.show_ = result.show
+        self._suggested_name = ws.name
+        self._populate()
+        self._update_title()
+        self._changed()
+        self._reset_history()
+        summary = (f"Imported {result.imported} cues from “{ws.name}” (QLab {ws.version}).")
+        if not quiet:
+            box = QMessageBox(self)
+            box.setWindowTitle("Import QLab workspace")
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setText(summary)
+            info = []
+            if result.missing:
+                info.append(f"{len(result.missing)} file(s) still not found (shown in red): "
+                            "use File ▸ Find Missing Media, or Replace file on each cue.")
+            info.append("Use File ▸ Save As to make a show folder: it copies the media into it.")
+            box.setInformativeText("\n\n".join(info))
+            details = result.report + [f"Missing file: {m}" for m in result.missing]
+            if details:
+                box.setDetailedText("\n".join(details))
+            box.exec()
+        else:
+            self.flash(summary)
+        self.last_import = result
+        return True
+
+    def find_missing_media(self, folder: str | None = None) -> int:
+        """Point at a folder; every cue whose file is missing is looked up there by name."""
+        if self._edit_blocked():
+            return 0
+        from opencue.qlab import MediaFinder
+        missing = [c for c in self.show_.media_cues() if not os.path.isfile(c.path)]
+        if not missing:
+            if folder is None:
+                QMessageBox.information(self, "Find missing media", "No files are missing.")
+            return 0
+        if folder is None:
+            folder = QFileDialog.getExistingDirectory(self, "Folder with the missing media", str(Path.home()))
+            if not folder:
+                return 0
+        finder = MediaFinder(Path(folder), [])
+        fixed = 0
+        for c in missing:
+            found = finder.find([c.path])
+            if found:
+                c.path = self.show_.import_media(found)
+                self.media.request(c, force=True)
+                self._refresh_with_group(c)
+                fixed += 1
+        self.inspector.set_cue(self._selected())
+        self.flash(f"Found {fixed} of {len(missing)} missing file(s).", error=fixed < len(missing))
+        if fixed:
+            self._changed()
+        return fixed
+
+    def restore_untitled(self) -> bool:
+        f = untitled_autosave()
+        if not f.exists():
+            return False
+        try:
+            show = Show.read(str(f))
+        except Exception:                           # noqa: BLE001
+            return False
+        if not show.cues:
+            return False
+        r = QMessageBox.question(self, "Restore show?",
+                                 f"An unsaved show with {len(show.cues)} cue(s) was found from last time. Restore it?")
+        if r != QMessageBox.StandardButton.Yes:
+            f.unlink(missing_ok=True)
+            return False
+        show.file = None
+        self.show_ = show
+        self._populate()
+        self._update_title()
+        self._reset_history()
+        return True
+
+    def save(self) -> bool:
+        if self.show_.file is None:
+            return self.save_as()
+        try:
+            self.show_.write()
+        except OSError as exc:
+            QMessageBox.warning(self, "Save", f"Could not save:\n{exc}")
+            return False
+        self.flash(f"Saved {self.show_.file}")
+        return True
+
+    def save_as(self) -> bool:
+        base = Path(self.settings.last_show).parent.parent if self.settings.last_show else \
+            Path(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)) / "Shows"
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Save show as (a folder with this name will be created)",
+            str(base / (getattr(self, "_suggested_name", None) if self.show_.file is None
+                        and getattr(self, "_suggested_name", None) else
+                        self.show_.name.replace("Untitled show", "My Show"))),
+            f"Open Cue show (*{SHOW_EXT})")
+        if not chosen:
+            return False
+        file = make_show_file(chosen)
+        if Path(file).exists() and file != self.show_.file:
+            if QMessageBox.question(self, "Replace?", f"{file} already exists. Replace it?") \
+                    != QMessageBox.StandardButton.Yes:
+                return False
+        self._commit_undo()
+        old_file = self.show_.file
+        self.show_.file = file
+        errors = []
+        moved = {}
+        for cue in self.show_.media_cues():
+            if os.path.isfile(cue.path):
+                try:
+                    new_path = self.show_.import_media(cue.path)
+                except OSError as exc:
+                    errors.append(f"{Path(cue.path).name}: {exc}")
+                    continue
+                if new_path != cue.path:
+                    moved[cue.path] = new_path
+                    cue.path = new_path
+                    self.media.request(cue)
+        self.history.remap_paths(moved)      # undo keeps pointing at the show's own copies
+        try:
+            self.show_.write()
+        except OSError as exc:
+            self.show_.file = old_file
+            QMessageBox.warning(self, "Save", f"Could not save:\n{exc}")
+            return False
+        if old_file is None:
+            untitled_autosave().unlink(missing_ok=True)
+        self.settings.last_show = file
+        self._update_title()
+        self.inspector.set_cue(self._selected())
+        if errors:
+            QMessageBox.warning(self, "Save", "Some media could not be copied:\n" + "\n".join(errors[:10]))
+        self.flash(f"Saved to {Path(file).parent} (media copied into its media folder)")
+        return True
+
+    def autosave(self):
+        try:
+            if self.show_.file:
+                self.show_.write()
+            elif self.show_.cues:
+                self.show_.write(str(untitled_autosave()), relative=False)
+            else:
+                return
+            self.statusBar().showMessage(f"Autosaved {time.strftime('%H:%M:%S')}", 3000)
+        except OSError as exc:
+            self.flash(f"Autosave failed: {exc}", error=True)
+
+    # ------------------------------------------------------------ dialogs
+
+    def open_settings(self):
+        if self._edit_blocked():
+            return
+        dlg = SettingsDialog(self.settings, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        audio_changed, rate_changed = dlg.apply()
+        if audio_changed:
+            self._stop_requested.update(self._top_running)
+            self.engine.stop()
+            self.engine = self._make_engine()
+            if rate_changed:
+                self.media.set_rate(self.settings.rate)
+                for cue in self.show_.media_cues():
+                    self.media.request(cue)
+                    self._refresh_with_group(cue)
+            self._update_banner()
+            self.flash(f"Audio output: {self.engine.device_name}", error=bool(self.engine.error))
+        if audio_changed or dlg.audition_changed:
+            self._setup_audition()          # the show output keeps playing if only this changed
+        if dlg.control_changed or (self.settings.midi_in and self.midi_in is None) or \
+                (self.settings.osc_in and self.osc_server is None):
+            self._setup_control()
+        self._screen_warned = False
+        self._apply_go_key()
+        self.inspector.set_cue(self._selected())
+
+    def show_shortcuts(self):
+        QMessageBox.information(self, "Keyboard shortcuts", (
+            f"{GO_KEYS[self.settings.go_key][0].split(' (')[0]} — GO (fire the cue at the ▶ marker; "
+            "press again for the next one)\n"
+            "Esc — Stop all, with a fade\n"
+            "Esc twice — Stop all instantly\n"
+            "Up / Down — choose what GO fires next\n"
+            "Ctrl+P — play the selected cue without moving\n"
+            "Ctrl+I — add files (or drag them into the list)\n"
+            "Ctrl+Up / Ctrl+Down — move the selected cue\n"
+            "Ctrl+G — group the selected cues    Ctrl+Shift+G — ungroup\n"
+            "Delete — delete the selected cue\n"
+            "Ctrl+S — save    Ctrl+O — open    Ctrl+N — new show\n\n"
+            "Ctrl+Z — undo    Ctrl+Shift+Z or Ctrl+Y — redo\n"
+            "Ctrl+T — add a Stop cue (fades out what's playing)\n"
+            "Ctrl+B — black screen on the video screens, on/off\n"
+            "Ctrl+Shift+F — add a Fade cue (changes a playing cue's level)\n"
+            "Ctrl+Shift+P — new playlist (its cues play one after another)\n"
+            "Ctrl+Shift+N — add a Network cue (Eos, X32, Wing, any OSC)\n"
+            "Ctrl+Shift+M — add a MIDI cue\n"
+            "A cue's own hotkey (set in its panel) fires that cue\n"
+            "Ctrl+K — Check Show (missing files, bad cue numbers…)\n"
+            "Ctrl+L — Show Mode: lock editing for the show, on/off\n\n"
+            "The GO key and Esc also work when a video window has focus.\n"
+            "Change the GO key in File ▸ Settings.\n\n"
+            "Then (the icon after a cue's name, click it to change):\n"
+            "  ● just this cue   ↓ when it ends, start the next   ⇊ start the next together\n\n"
+            "In the waveform:\n"
+            "  click — set the green listening point (▶ Play starts there;\n"
+            "          if the cue is playing, it jumps there)\n"
+            "  double-click — play from that point\n"
+            "  drag the yellow markers — trim start and end\n"
+            "  drag the white squares — set the fades"))
+
+    def about(self):
+        QMessageBox.about(self, APP_NAME, (
+            f"<b>{APP_NAME}</b> {__version__} — prototype<br><br>"
+            "A simple, free cue player for theater, cabaret and schools.<br>"
+            f"Audio output: {self.engine.device_name or 'default'} at {self.engine.rate} Hz<br>"
+            f"Video: {'libmpv available' if self.video.available else 'not available (install libmpv)'}<br><br>"
+            f"Python {sys.version.split()[0]}<br>"
+            f"Start-up: {getattr(self, 'startup_report', '')}"))
+
+    # ------------------------------------------------------------ closing
+
+    def closeEvent(self, e):
+        if self._running:
+            if QMessageBox.question(self, "Quit", "Cues are playing. Quit anyway?") \
+                    != QMessageBox.StandardButton.Yes:
+                e.ignore()
+                return
+        if not self._confirm_discard():
+            e.ignore()
+            return
+        if self.show_.file:
+            try:
+                self.show_.write()
+            except OSError:
+                pass
+        self.ui_timer.stop()
+        self._close_control()
+        self.engine.stop()
+        if self.aud_engine is not None:
+            self.aud_engine.stop()
+        self.video.close()
+        self.media.shutdown()
+        e.accept()
+
+
+def media_mod_exts():
+    from opencue.model import AUDIO_EXTS, VIDEO_EXTS
+    return AUDIO_EXTS | VIDEO_EXTS
+
+
+# ======================================================================
+# Keys: Space and Esc work everywhere except while typing in a field
+# ======================================================================
+
+class KeyFilter(QObject):
+    TYPING = TEXT_INPUTS
+
+    def __init__(self, window: MainWindow):
+        super().__init__(window)
+        self.w = window
+
+    def eventFilter(self, obj, ev):
+        if ev.type() != QEvent.Type.KeyPress:
+            return False
+        key = ev.key()
+        go_keys = GO_KEYS[self.w.settings.go_key][1]
+        if key not in go_keys and key != Qt.Key.Key_Escape:
+            return self._hotkey(ev)
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False                       # dialogs and menus keep their keys
+        if not self.w.isActiveWindow():
+            return False
+        if ev.isAutoRepeat():
+            return True                        # holding the key never fires twice
+        if key in go_keys:
+            if ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
+                return False
+            if isinstance(QApplication.focusWidget(), self.TYPING):
+                return False                   # typing a cue name
+            self.w.go()
+            return True
+        fw = QApplication.focusWidget()
+        if isinstance(fw, JumpField):
+            fw.clear()                         # Esc in "go to cue": just cancel the jump
+            self.w.tree.setFocus()
+            return True
+        if isinstance(fw, self.TYPING):
+            self.w.tree.setFocus()             # Esc in a field: leave the field and stop
+        self.w.stop_all()
+        return True
+
+    def _hotkey(self, ev) -> bool:
+        """A cue's own hotkey fires it (not while typing, in a dialog or a menu)."""
+        if not self.w._hotkeys or ev.key() in RESERVED_KEYS:
+            return False
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False
+        if not self.w.isActiveWindow():
+            return False
+        fw = QApplication.focusWidget()
+        if isinstance(fw, self.TYPING) or isinstance(fw, QKeySequenceEdit) or \
+                (fw is not None and isinstance(fw.parent(), QKeySequenceEdit)):
+            return False
+        cid = self.w._hotkeys.get(hotkey_text(ev.keyCombination()))
+        cue = self.w.show_.find(cid) if cid else None
+        if cue is None:
+            return False
+        if not ev.isAutoRepeat():
+            self.w.trigger_cue(cue, f"Hotkey {cue.hotkey}")
+        return True

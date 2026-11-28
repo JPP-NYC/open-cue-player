@@ -1,0 +1,394 @@
+# Open Cue Player — prototype 0.12
+
+A simple, free cue player for theater, cabaret and schools.
+Space fires the next cue, Esc stops everything. Audio and video cues, fades,
+drag-to-trim on the waveform, group cues, auto-follow, and a picker for each
+cue's output or screen.
+
+Built and tested on Linux. Windows and macOS launchers are included but
+untested.
+
+## What's new in 0.12: show control
+
+- **Hotkeys.** Every cue has a **Triggers** line at the bottom of its panel.
+  Click **Hotkey** and press a key (F2–F12, a letter, a number, with Shift or
+  Alt if you like). That key fires the cue, wherever the GO marker is, the
+  same way GO would (delay, ↓, ⇊). Keys that already do something (Space,
+  Enter, Esc, arrows, Delete, F1, Ctrl+…) are refused, and so is a key
+  another cue already has. Hotkeys work in Show Mode, but not while you're
+  typing in a field.
+- **Network cues** (Cue ▸ Add Network Cue, **Ctrl+Shift+N**, or the button
+  with three linked dots). They send OSC over the network:
+  - **ETC Eos**: fire a cue (cue # and list #), press GO, or fire a macro
+  - **Behringer X32 / Midas M32**: recall a scene (00–99)
+  - **Behringer Wing**: load an item of the show open on the console
+  - **any OSC device**: type the message, e.g. `/eos/chan/1/at 50`
+  First list your devices in **Show ▸ Network Devices**: a name, the type,
+  the IP address and the port (8000 for Eos is common; 10023 for X32;
+  2223 for Wing). **Send test** checks the connection (the X32 and Wing
+  answer it). The devices are saved with the show.
+  In Eos: Setup ▸ System ▸ Show Control ▸ OSC: turn **OSC RX** on, with the
+  same port.
+- **MIDI cues** (Cue ▸ Add MIDI Cue, **Ctrl+Shift+M**, or the button with
+  the MIDI socket): program change, note, control change, **MSC GO / STOP /
+  RESUME** for a lighting desk (device ID, cue #, list #), or raw bytes.
+  They go to the **MIDI output** chosen in File ▸ Settings ▸ Show control.
+- **Network and MIDI cues work like any cue**: GO them, put a Delay on
+  them, chain them with ⇊ / ↓, or put them in a group ("song + lights cue"
+  on one GO). **▶ Send now** in the panel tries one without moving GO. The
+  list shows what each one sends, and when it last went out.
+- **MIDI in** (File ▸ Settings ▸ Show control):
+  - **GO from MIDI** / **STOP from MIDI**: click Learn, then press your
+    pedal, pad or button.
+  - **Per cue**: Learn on a cue's Triggers line: that note / button fires
+    the cue.
+  - **Follow MSC from the lighting desk**: when the desk sends MSC GO for
+    cue 12, cue 12 fires here.
+  - Linux: USB MIDI interfaces work as they are, nothing to install.
+- **OSC in** (File ▸ Settings ▸ Show control, off by default): listen on a
+  port (53000, like QLab) for `/go`, `/stop`, `/panic`, `/cue/12/start`,
+  `/cue/12/stop`, `/playhead/12`. Controllers made for QLab (TouchOSC,
+  a Stream Deck…) work as they are.
+  - **Follow Eos**: when Eos fires cue 12, cue 12 fires here. In Eos, set
+    OSC TX on, with this computer's address (Settings shows it) and the port.
+- **Check Show** also checks the new cues: a Network cue with no device or
+  IP address, a MIDI cue with no MIDI output chosen, a hotkey or MIDI trigger
+  used twice.
+
+## What came in 0.11.3
+
+- **License: GPL-3.0.** The full text is in the new `LICENSE` file.
+  Nothing else changed in the app.
+
+## What came in 0.11.2
+
+- **Loop × for playlists.** On the playlist's **Plays** line in the cue panel:
+  - **Loop ×**: click the ▲ ▼ arrows (or type a number) for how many
+    times the whole list plays: *off* = once, ×2 = twice, ×3… up to ×99.
+    Then the playlist ends, and a ↓ on it starts the next cue.
+  - **Forever**: start again from the top until it's stopped (the ×
+    counter is greyed out while Forever is on).
+  - The list shows the total length (e.g. `12:30 ×3`), and while it plays,
+    which time through it is on: `▶ 2/5 · loop 2/3  Song  1:02  −2:31`.
+
+## What came in 0.11.1
+
+- **Move the red line in a playlist or group.** In the timeline in the cue
+  panel, the red line shows where it's playing. Now you can move it:
+  - **drag the red line** (or the little red handle on the time ruler) and
+    let go: playback jumps there, even into another track. The next
+    tracks follow on as usual.
+  - **click** the time ruler or any empty spot in the timeline to jump
+    straight there.
+  - When nothing is playing, a click sets a **green start point**:
+    ▶ Play starts the playlist there, and a double-click plays from there.
+    GO always starts from the top.
+  - In a plain group, every cue jumps to where it would be at that time.
+  - It works in Show Mode too (it changes playback, not the show).
+  - Tip: to see the timeline while the playlist plays, click its row. That
+    also puts the GO marker on it, so click the next cue before you press GO.
+
+## What came in 0.11
+
+- **Playlists.** The **Pl** button in the tool row (or Cue ▸ New Playlist,
+  **Ctrl+Shift+P**) makes a playlist: one row in the cue list, one GO, and its
+  cues play one after another, with no need to set ↓ on each.
+  - Select some cues first and press **Pl**: they become the playlist.
+    With nothing to take in, you get an empty playlist and a file picker to
+    choose its tracks. You can also drop files (or drag cues) onto it later.
+  - Back to back, no gap. For a gap before a track, drag its bar to the right
+    in the playlist's timeline (the cue panel).
+  - **Loop** (see 0.11.2 above) and **Shuffle** (a new random order each
+    time round) are in the cue panel, on the **Plays** line. That line
+    also turns any group into a playlist, or a playlist back into a group.
+  - While it plays, its row shows the track and the time left, e.g.
+    `▶ 2/5  Song  1:02  −2:31`.
+  - STOP, Esc or a Stop cue stops it for good; so does stopping any one of
+    its tracks.
+  - A Fade cue aimed at a playlist also sets the level of the tracks still
+    to come, so faded preshow music stays down.
+  - ↓ on the playlist starts the next cue when its last track ends (never,
+    with Loop on: Check Show warns about that).
+  - ▶ Play auditions the whole playlist.
+- A `.gitignore` file for GitHub: it keeps show folders, media files and
+  QLab workspaces out of the project.
+
+## What came in 0.10.1
+
+- **Go and play / Go and wait** for "Go to cue #" (in the cue panel, right
+  after the cue number). It says plainly what happens at the target cue:
+  - **↓ + Go and play** — when this cue ends, the target cue plays.
+  - **↓ + Go and wait** — when this cue ends by itself, the GO marker goes
+    to the target cue and waits for GO. While the cue is playing, GO still
+    fires the next cue in the list (a Stop cue right after a song, say). If
+    you stop the cue by hand, the marker stays where it is.
+  - **●** always means go and wait (the marker jumps there as soon as you
+    press GO); **⇊** always means go and play (both start together). Picking
+    the other choice switches Then for you, with a message saying what changed.
+  - The list shows `→1 wait` in the Then column for a go-and-wait cue.
+
+## What came in 0.10
+
+- **Fade cue** (Cue ▸ Add Fade Cue, Ctrl+Shift+F, or the ramp button in the
+  tool row). It changes the level of a cue that is already playing, for
+  example walk-in music down under the curtain speech, then another Fade cue
+  to bring it back up. In its panel: **Fades cue #**, **Fade to** (the level),
+  and **Fade time**. Fade to -60 dB is silent but still playing; use a Stop
+  cue to actually stop it. It's added for the nearest cue above it, and its
+  name follows the settings ("Fade cue 1 to -20 dB") until you type your own.
+- **Audition to headphones.** File ▸ Settings ▸ **Audition (▶ Play)**: pick
+  other outputs of your interface (e.g. 3+4 for the booth headphones) or
+  another sound device. Then ▶ Play, double-clicking the waveform and Ctrl+P
+  play only there, never to the house, while GO always plays to the show
+  outputs. Auditioning rows show 🎧 and turn purple. If the audition outputs
+  aren't available, the cue is not played at all (it never falls back to the
+  house). A video auditions in a small preview window instead of full screen.
+- **Show Mode** (Show ▸ Show Mode, **Ctrl+L**, or the padlock): locks editing
+  for the performance. GO, STOP, ▶ Play, Go to cue and flags still work;
+  adding, deleting, moving, dragging, the cue panel, Undo and Settings are
+  locked. An orange **SHOW MODE** label shows it's on, it asks before
+  unlocking, and it stays on if the app is restarted.
+- **Notes, colors and flags.**
+  - **Notes** box at the bottom of the cue panel. The notes of the cue on
+    stand-by show under NEXT, and a ✎ in the list marks cues with notes
+    (hover the name to read them).
+  - **Color** picker next to the name (or right-click ▸ Color, for several
+    cues at once): a color strip at the start of the row.
+  - **⚑ Flag** a cue to come back to it later (works in Show Mode too, so you
+    can mark something during a run).
+- **Check Show** (Show ▸ Check Show, **Ctrl+K**, or the clipboard button).
+  Lists what will go wrong before the audience finds out: missing or
+  unreadable files, Stop / Fade / Go to cue numbers that don't exist,
+  outputs or screens that aren't there, duplicate cue numbers, empty groups,
+  trims that leave nothing, fades longer than the cue, and the flagged cues.
+  Double-click a line to go to that cue. A **⚠ badge** in the tool row shows
+  how many problems there are (hover it for the list); it updates as you work.
+- **QLab import** now brings in Fade cues that fade to a level (as Fade
+  cues), plus cue notes, colors and flags.
+
+## What came in 0.9
+
+- **Video editing, like audio.** Select a video cue and the panel shows a
+  strip of its frames (and its soundtrack underneath, if it has one):
+  - drag the **yellow markers** to trim the start and end
+  - drag the **white squares** for the fade in / fade out (to and from black)
+  - **click** the strip to set the green point: the picture on the right
+    shows that exact frame; ▶ Play starts there; double-click plays from there
+  - click while the video plays to jump there
+  - GO always plays from the start marker, with its fade-in
+  The frames are read once in the background (needs ffmpeg) and remembered.
+  Still images show in the preview; they stay up until stopped.
+
+## What came in 0.8
+
+- **Undo / Redo**: Edit menu, **Ctrl+Z** / **Ctrl+Shift+Z** (or Ctrl+Y), and
+  the two curved arrows at the start of the tool row. It says what it will
+  undo, e.g. "Undo edit cue 3 (fade in)", and covers every change to the show:
+  edits, add, delete, move, group, Then, Go to cue, Stop cues. Dragging a
+  waveform marker counts as one step. While typing in a field, Ctrl+Z undoes
+  the typing first. The history starts fresh when you open, import or start
+  a show. Playing cues keep playing when you undo.
+- **Fixed: video window wouldn't close.** Clicking the X on a video window
+  did nothing and left a frozen window that STOP couldn't reach. Now the X
+  stops that video and closes its window, and STOP also closes any video
+  window left open with nothing playing.
+
+## What came in 0.7.1
+
+- **Tool row under GO / STOP**: small buttons for the everyday cue work —
+  add files, add a Stop cue, move up / down, group / ungroup, go to cue,
+  play the selected cue, black screen, settings. Hover a button to see what
+  it does and its keyboard shortcut. (No Delete button, on purpose: deleting
+  stays in the Cue menu and the Delete key, with a confirmation.)
+
+## What's new in 0.7
+
+- **Stop cue** (Cue ▸ Add Stop Cue, Ctrl+T): when GO reaches it, it fades out
+  and stops what's playing. In its panel:
+  - **Fade out**: how long the fade takes (0 = stop instantly)
+  - **Stops cue #**: empty = everything playing; a cue number = just that cue
+  - It only stops what was already playing, so a Stop cue with ⇊ into the
+    next cue gives you "fade everything out and start the next one".
+  - ↓ after a Stop cue starts the next cue once the fade is done.
+- **Import QLab workspaces** (File ▸ Import QLab Workspace…): opens .qlab4,
+  .qlab5 and .qlab5backup files. Brings in audio and video cues (trims,
+  level, pre-wait as Delay, auto-continue ⇊ / auto-follow ↓, loops), groups,
+  Stop cues, and Fade cues that fade to silence (as Stop cues with that fade).
+  Other cue types are listed in the import report.
+  - The workspace doesn't contain the sound files. Put the show's media folder
+    next to the workspace, or point the importer at the folder when it asks.
+  - Then File ▸ Save As to make a show folder with copies of the media.
+- **Find Missing Media** (File menu): point at a folder and every missing file
+  is looked up there by name.
+- The launcher repairs a half-made Python environment by itself.
+
+## What came in 0.6
+
+- **Go to cue #, per cue** (in the cue panel, next to Then): where the show
+  goes after this cue. Leave it empty for the next cue in the list, or type a
+  cue number:
+  - with **●** the GO marker jumps to that cue after GO, and waits for GO
+  - with **↓** that cue plays when this one ends ("play directly")
+  - with **⇊** that cue plays at the same time as this one
+  - type the cue's **own number** with ↓ to **loop** it until you stop it
+  The list shows the target after the Then icon (for example `↓ →12`).
+  If the number doesn't exist, the show simply continues with the next cue.
+- **Quick jump moved to a pop-up:** Ctrl+J (Show ▸ Go to Cue…). Type a number,
+  Enter = stand by on it, Shift+Enter = play it now, Esc closes the box.
+
+## What came in 0.5
+
+- **Faster start:** the launcher no longer reinstalls the Python parts after
+  every update (only when they actually change), and no longer probes the
+  sound and video libraries on every launch. The window opens first, then the
+  sound card connects. The terminal shows a line like
+  `ready in 0.8 s (… audio 0.3 s)`; Help ▸ About shows it too.
+
+## What came in 0.4
+
+- **Then** — the icon after each cue's name says what happens next.
+  Click it to change:
+  - **●** just this cue (the default)
+  - **↓** when this cue ends, start the next cue automatically. Set an
+    **after** time in the cue panel for blank space between them.
+    The handover is timed to the sample, so music can segue without a gap.
+  - **⇊** start the next cue at the same time as this one
+  - Chains work: ↓ and ⇊ on several cues in a row run them all.
+    The GO marker skips cues that started on their own.
+  - Esc cancels a ↓ that hasn't happened yet. ▶ Play (auditioning) never
+    triggers ↓ or ⇊; only GO does.
+- **GO key** in File ▸ Settings: Space (default), Enter, or Page Down
+  (what most presentation clickers send). Esc always stops everything.
+
+## What came in 0.3
+
+- **Group cues:** select some cues (Ctrl+click or Shift+click) and press
+  **Ctrl+G**. One GO starts every cue in the group. Each cue inside stays
+  fully editable (level, output, trims, fades, listening point).
+  - The group's panel shows a **timeline**: drag a cue right to start it
+    later (blank space before it). Click a cue in the timeline to edit it.
+  - **Group level** raises or lowers all its cues together.
+  - Drag cues or files onto a group in the list to add them.
+    Ctrl+Shift+G (or right-click ▸ Ungroup) takes them back out.
+- **Delay** on every cue: blank time between GO and the cue starting.
+- **Stand by after a cue ends:** when the cue at the GO marker finishes by
+  itself, the marker moves to the next cue, ready to go. Cues you stop by hand
+  leave the marker where it is. (Switch in File ▸ Settings.)
+
+## What came in 0.2
+
+- **Listening point:** click the waveform to set where ▶ Play starts.
+  Clicking while the cue plays jumps there. Double-click plays from that spot.
+- **Video window closes** when a video stops or ends. To hold a black screen
+  instead (with a projector), turn it on in File ▸ Settings, or use
+  Show ▸ Black Screen (Ctrl+B).
+- **Outputs and screens per cue:** each audio cue picks its output, each video
+  cue picks its screen, with a "Use for all…" button for the whole show.
+
+## Install (Ubuntu / Ubuntu Studio)
+
+1. Install the system pieces (one time):
+
+   ```
+   sudo apt install python3-venv libportaudio2 libmpv2 libxcb-cursor0 ffmpeg
+   ```
+
+   `libmpv2` is for video, `ffmpeg` lets it read M4A/AAC audio.
+   If `libmpv2` isn't found, run `apt search libmpv` and install the library it lists.
+
+2. Unzip the folder anywhere, open a terminal in it, and run:
+
+   ```
+   ./run.sh
+   ```
+
+   (If it says "permission denied", use `bash run.sh`.)
+   The first run downloads the Python parts (about 150 MB, one time).
+   After that it starts in a couple of seconds.
+
+   Updating: unzip the new version over the old folder, or into a
+   new folder. Your shows and settings are kept.
+
+## Using it
+
+- **Add cues:** drag audio or video files (or a whole folder) into the cue list.
+- **GO:** press **Space**. The cue marked ▶ plays and the marker moves down.
+  Click any cue (or use the arrow keys) to choose what plays next.
+- **Stop:** **Esc** fades everything out (1 s by default).
+  **Esc twice** stops instantly.
+- **Edit a cue:** select it and use the panel at the bottom.
+  - Drag the **yellow markers** on the waveform to set start and end.
+  - Drag the **white squares** to set the fade-in and fade-out.
+  - **Click** the waveform to set the green **listening point**, then ▶ Play
+    to hear your edit from there. Double-click plays straight away.
+  - Or type exact values in the boxes. Your original files are never changed.
+- **Try a cue without moving the GO marker:** ▶ Play (Ctrl+P). Set an
+  audition output in Settings to hear it on headphones only.
+- **Before the show:** Show ▸ Check Show (Ctrl+K), then Show Mode (Ctrl+L).
+- **Output / Screen:** the picker in the cue panel. "Use for all audio cues"
+  (or "all video cues") applies it to every cue of that kind, and to new ones.
+- **Video:** plays full screen on its screen, with fades to and from black.
+  Space and Esc also work while a video window has focus.
+
+Press **F1** in the app for all keyboard shortcuts.
+
+## Saving
+
+- **File ▸ Save As** creates a show folder:
+
+  ```
+  My Show/
+      My Show.ocshow    the cue list
+      media/            copies of every file the show uses
+  ```
+
+  Copy that folder to a USB stick or another computer and it opens intact.
+- After the first save, every change is **saved automatically**.
+  The previous version is kept as `My Show.ocshow.bak`.
+- An unsaved show is autosaved too, and offered back after a crash.
+- The last show reopens automatically when you start the app.
+
+## Settings worth knowing (File ▸ Settings)
+
+- **Audio output:** "System default" goes through PulseAudio/PipeWire.
+  Pick your interface directly for the lowest delay.
+- **Outputs to use:** how many outputs of your interface the cues can pick
+  from. Keep 2 with "System default".
+- **Buffer size:** 512 is a good start. If you hear crackles, use 1024.
+- **Double-GO protection:** a second Space within 0.3 s is ignored.
+- **Keep a black screen up between video cues:** off by default (the video
+  window closes). Turn it on when a projector is in the room.
+- **Show video in a window:** for testing on one monitor.
+
+## Limits of this prototype
+
+- One video at a time per screen; no projection mapping.
+- Groups can't contain other groups or Stop cues.
+- QLab import: MIDI, OSC, light, network, script and memo cues aren't
+  imported yet, nor fades of video size or opacity.
+- MIDI on Mac and Windows will come with their packages (it needs the
+  python-rtmidi library there).
+- Coming next: Mac and Windows packages, pause / resume, multiple cue lists.
+
+## Reporting problems
+
+Tell me what you did, what you expected, and what happened.
+If the app printed errors in the terminal, paste them too.
+Also useful: Help ▸ About shows the audio device and versions.
+
+## Running the tests
+
+```
+.venv/bin/python -m tests.test_core
+```
+
+The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
+`tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
+`tests.test_video_editor`.
+
+## License
+
+GPL-3.0 (GNU General Public License, version 3). Anyone may use, study,
+change and share Open Cue Player for free. Anyone who hands out a changed
+version must share its source code under the same license. The full text is
+in the `LICENSE` file.

@@ -1,0 +1,483 @@
+"""Headless tests for the engine, decoding and show files.
+
+Run from the project folder:   python -m tests.test_core
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+TMP = Path(tempfile.mkdtemp(prefix="opencue-test-"))
+os.environ["XDG_CACHE_HOME"] = str(TMP / "cache")
+
+from opencue import media                                   # noqa: E402
+from opencue.engine import AudioEngine, db_to_gain           # noqa: E402
+from opencue.model import Cue, Show, group_length, make_show_file  # noqa: E402
+
+RATE = 48000
+
+
+def tone(path, seconds=2.0, rate=44100, channels=1, amp=0.5):
+    t = np.arange(int(seconds * rate)) / rate
+    x = (amp * np.ones_like(t)).astype(np.float32)   # DC "tone": easy to measure gain
+    if channels == 2:
+        x = np.stack([x, x], axis=1)
+    sf.write(path, x, rate, subtype="FLOAT")
+    return path
+
+
+def run(engine, seconds):
+    """Drive the engine callback by hand; return the rendered output."""
+    n = engine.blocksize
+    blocks = int(seconds * RATE / n)
+    out = np.zeros((blocks * n, 2), dtype=np.float32)
+    buf = np.zeros((n, 2), dtype=np.float32)
+    for b in range(blocks):
+        engine._callback(buf, n, None, None)
+        out[b * n:(b + 1) * n] = buf
+    return out
+
+
+def test_decode_resample_and_cache():
+    p = tone(str(TMP / "mono44k.wav"), seconds=2.0, rate=44100, channels=1)
+    a = media.load_audio(p, RATE)
+    assert a.rate == RATE
+    assert abs(a.duration - 2.0) < 0.01, a.duration
+    assert a.data.shape[1] == 2
+    mid = np.asarray(a.data[RATE // 2:RATE])
+    assert np.allclose(mid, 0.5, atol=1e-3)
+    assert a.peaks.max() > 0.49
+    a2 = media.load_audio(p, RATE)       # second load comes from the cache
+    assert a2.frames == a.frames
+    print("ok  decode, resample 44.1k->48k, mono->stereo, cache")
+
+
+def test_mp3_and_ffmpeg_fallback():
+    if not shutil.which("ffmpeg"):
+        print("skip ffmpeg fallback (ffmpeg not installed)")
+        return
+    src = tone(str(TMP / "src.wav"), seconds=1.0, rate=48000)
+    m4a = str(TMP / "clip.m4a")
+    os.system(f'ffmpeg -v error -y -i "{src}" -c:a aac "{m4a}"')
+    a = media.load_audio(m4a, RATE)
+    assert 0.9 < a.duration < 1.2, a.duration
+    print("ok  ffmpeg fallback (m4a)")
+
+
+def test_play_with_fades():
+    p = tone(str(TMP / "dc.wav"), seconds=2.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("c1", a, start=0.5, end=1.5, level_db=-6.0, fade_in=0.2, fade_out=0.2)
+    out = run(e, 1.2)[:, 0]
+    g = db_to_gain(-6.0) * 0.5
+    assert abs(out[0]) < 1e-4, out[0]                       # fade starts at 0
+    assert abs(out[int(0.5 * RATE)] - g) < 1e-3              # full level mid-cue
+    assert out[int(0.1 * RATE)] < g                          # still fading in
+    assert abs(out[int(1.0 * RATE) + 10]) < 1e-6             # stopped at end trim
+    assert np.all(np.diff(out[:int(0.2 * RATE)]) >= -1e-7)   # fade-in is smooth
+    assert not e.status()
+    print("ok  trims, level, fade in/out")
+
+
+def test_stop_all_fade_and_restart():
+    p = tone(str(TMP / "dc2.wav"), seconds=3.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    e.play("b", a, 0.0, None, 0.0, 0.0, 0.0)
+    out = run(e, 0.2)[:, 0]
+    assert abs(out[-1] - 1.0) < 1e-3                         # two cues summed
+    e.stop_all(fade=0.5)
+    out = run(e, 0.6)[:, 0]
+    assert np.all(np.diff(out) <= 1e-7)                      # smooth fade down
+    assert abs(out[-1]) < 1e-6 and not e.status()
+    # GO on a cue that is already playing restarts it without a click
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    run(e, 0.3)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    run(e, 0.1)
+    assert e.status()["a"].elapsed < 0.2
+    print("ok  stop all with fade, restart a playing cue")
+
+
+def test_live_level_change():
+    p = tone(str(TMP / "dc3.wav"), seconds=2.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    run(e, 0.1)
+    e.set_level("a", -60.0)
+    out = run(e, 0.1)[:, 0]
+    assert out[0] > 0.4 and abs(out[-1]) < 1e-6
+    print("ok  live level change is smoothed")
+
+
+def test_output_routing():
+    p = tone(str(TMP / "dc4.wav"), seconds=2.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480, channels=8)
+    assert e.play("pair", a, 0.0, None, 0.0, 0.0, 0.0, outs=(2, 3))
+    assert e.play("mono", a, 0.0, None, 0.0, 0.0, 0.0, outs=(6,))
+    buf = np.zeros((480, 8), dtype=np.float32)
+    e._callback(buf, 480, None, None)
+    levels = np.round(buf[-1], 3).tolist()
+    assert levels == [0, 0, 0.5, 0.5, 0, 0, 0.5, 0], levels   # mono = average of L+R
+    assert not e.play("bad", a, 0.0, None, 0.0, 0.0, 0.0, outs=(8, 9))  # doesn't exist
+    e._callback(buf, 480, None, None)
+    assert abs(buf[-1, 0] - 0.5) < 1e-3                       # fell back to outs 1+2
+    print("ok  per-cue outputs: stereo pair, single output, fallback")
+
+
+def test_play_from_position():
+    p = tone(str(TMP / "dc5.wav"), seconds=4.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, start=0.5, end=3.5, level_db=0.0, fade_in=0.0, fade_out=1.0, from_pos=2.0)
+    out = run(e, 0.02)[:, 0]
+    assert out[0] < 0.01                                        # 5 ms anti-click ramp
+    assert abs(out[int(0.01 * RATE)] - 0.5) < 1e-3              # then full level
+    assert abs(e.status()["a"].elapsed - 1.52) < 0.02           # position counts from start trim
+    run(e, 1.0)
+    out = run(e, 0.6)[:, 0]
+    assert out[0] < 0.5                                          # inside the fade-out
+    assert not e.status()                                        # ended at the end trim
+    print("ok  play from a listening point (with anti-click ramp)")
+
+
+def test_delay():
+    p = tone(str(TMP / "dc6.wav"), seconds=2.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0, delay=0.25)
+    e.play("b", a, 0.0, None, 0.0, 0.0, 0.0)
+    run(e, 0.01)
+    assert e.status()["a"].elapsed < -0.2                      # waiting
+    out = run(e, 0.5)[:, 0]
+    k = int(0.24 * RATE) - 480                                 # just before "a" comes in
+    assert abs(out[k] - 0.5) < 1e-3 and abs(out[k + 960] - 1.0) < 1e-3, (out[k], out[k + 960])
+    exact = np.argmax(out > 0.75) + 480                        # sample-accurate start
+    assert abs(exact - 0.25 * RATE) <= 1, exact
+    e.play("c", a, 0.0, None, 0.0, 0.0, 0.0, delay=1.0)
+    run(e, 0.1)
+    e.stop_cue("c", fade=0.5)                                  # stop while waiting = cancel
+    run(e, 0.02)
+    assert "c" not in e.status()
+    print("ok  delayed start (sample-accurate), cancel while waiting")
+
+
+def test_group_roundtrip():
+    src = tone(str(TMP / "g1.wav"), seconds=1.0)
+    show = Show()
+    g = Cue(kind="group", number="1", name="Storm", level_db=-2)
+    g.children = [Cue(kind="audio", path=src, name="Rain", delay=0.0),
+                  Cue(kind="audio", path=src, name="Thunder", delay=1.5, output="3+4")]
+    show.cues = [g, Cue(kind="audio", path=src, number="2", name="After")]
+    show.file = make_show_file(str(TMP / "shows" / "Storm"))
+    for c in show.media_cues():
+        c.path = show.import_media(c.path)
+    show.write()
+    s2 = Show.read(show.file)
+    g2 = s2.cues[0]
+    assert g2.is_group and [c.name for c in g2.children] == ["Rain", "Thunder"]
+    assert g2.children[1].delay == 1.5 and g2.children[1].output == "3+4"
+    assert all(Path(c.path).exists() for c in s2.media_cues())
+    assert s2.find(g2.children[1].id).name == "Thunder"
+    assert s2.parent_of(g2.children[0].id) is g2 and s2.parent_of(s2.cues[1].id) is None
+    assert group_length(g2, lambda c: 1.0) == 2.5
+    print("ok  group cues: save, reopen, find, length")
+
+
+def test_history():
+    from opencue.history import History
+    src = tone(str(TMP / "h1.wav"), seconds=1.0)
+    show = Show(cues=[Cue(kind="audio", path=src, number="1", name="A"),
+                      Cue(kind="audio", path=src, number="2", name="B")])
+    h = History()
+    h.reset(show.snapshot())
+    show.cues[0].fade_in = 2.0
+    assert h.commit(show.snapshot()) == "edit cue 1 (fade in)"
+    show.cues.append(Cue(kind="stop", number="3", name="Stop all"))
+    assert h.commit(show.snapshot()) == "add stop cue 3"
+    del show.cues[1]
+    assert h.commit(show.snapshot()) == "delete cue 2"
+    g = Cue(kind="group", number="4", children=[show.cues.pop(0)])
+    show.cues.insert(0, g)
+    assert h.commit(show.snapshot()) == "group cues"
+    assert h.commit(show.snapshot()) is None                     # nothing changed
+    state, label = h.undo()
+    assert label == "group cues" and not Show.from_snapshot(state, None).cues[0].is_group
+    state, label = h.redo()
+    assert Show.from_snapshot(state, None).cues[0].is_group
+    h.remap_paths({src: "/show/media/h1.wav"})
+    back = Show.from_snapshot(h.undo()[0], None)
+    assert back.cues[0].path == "/show/media/h1.wav"
+    print("ok  undo history: descriptions, undo/redo, path remap after Save As")
+
+
+def test_fade_to_level():
+    p = tone(str(TMP / "dc7.wav"), seconds=3.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    run(e, 0.1)
+    e.fade_to("a", -20.0, 0.5)
+    out = run(e, 0.6)[:, 0]
+    assert np.all(np.diff(out) <= 1e-7)                        # smooth, only going down
+    assert abs(out[-1] - 0.05) < 1e-3, out[-1]                 # 0.5 at -20 dB
+    mid = out[int(0.25 * RATE)]
+    assert 0.1 < mid < 0.25, mid                               # half-way in dB, not in volts
+    e.fade_to("a", -60.0, 0.2)                                 # to silence: really silent
+    out = run(e, 0.3)[:, 0]
+    assert out[-1] == 0.0 and "a" in e.status()                # silent but still playing
+    e.fade_to("a", 0.0, 0.0)                                   # instant back up
+    out = run(e, 0.05)[:, 0]
+    assert abs(out[-1] - 0.5) < 1e-3
+    print("ok  fade a playing cue to a level (smooth, in dB), to silence, and back")
+
+
+def test_show_roundtrip():
+    src = tone(str(TMP / "walkin.wav"), seconds=1.0)
+    show = Show()
+    show.cues.append(Cue(kind="audio", path=src, number="1", name="Walk-in",
+                         level_db=-3, fade_in=2, start=0.1, end=0.9, output="5"))
+    show.default_output, show.default_screen = "3+4", 2
+    f = make_show_file(str(TMP / "shows" / "Annie"))
+    assert f.endswith("Annie/Annie.ocshow"), f
+    show.file = f
+    show.cues[0].path = show.import_media(src)
+    show.write()
+    assert (TMP / "shows" / "Annie" / "media" / "walkin.wav").exists()
+    show.write()
+    assert Path(f + ".bak").exists()
+    # move the whole folder: the show must still find its media
+    moved = TMP / "usb" / "Annie"
+    shutil.move(str(TMP / "shows" / "Annie"), str(moved))
+    s2 = Show.read(str(moved / "Annie.ocshow"))
+    c = s2.cues[0]
+    assert Path(c.path).exists(), c.path
+    assert (c.name, c.level_db, c.fade_in, c.start, c.end) == ("Walk-in", -3, 2, 0.1, 0.9)
+    assert c.output == "5" and (s2.default_output, s2.default_screen) == ("3+4", 2)
+    assert s2.next_number() == "2"
+    print("ok  show save, media copy, move folder, reopen")
+
+
+def test_notes_colors_flags_roundtrip():
+    show = Show()
+    show.cues.append(Cue(kind="stop", number="1", name="Stop", color="red", flagged=True,
+                         notes="Wait for the blackout\nthen go"))
+    f = str(TMP / "flags" / "flags.ocshow")
+    show.file = f
+    show.write()
+    c = Show.read(f).cues[0]
+    assert (c.color, c.flagged, c.notes) == ("red", True, "Wait for the blackout\nthen go")
+    print("ok  notes, colors and flags are saved")
+
+
+def test_qlab_fades_notes_colors():
+    from opencue import qlab
+    tone(str(TMP / "walkin.wav"), seconds=0.5)
+
+    def fade(num, end, dur, target="A"):
+        return {"$cls": "FadeCue", "number": num, "cueTargetUniqueID": target, "duration": dur,
+                "fade": {"entries": {"dict": {0: {"endValue": end, "live": True}}}}}
+    raw = [
+        {"$cls": "AudioCue", "uniqueID": "A", "number": "1", "name": "walkin.wav",
+         "fileTarget": {"relativePath": "walkin.wav"}, "notes": {"NSString": "Preshow, house open"},
+         "colorName": "forest", "flagged": True},
+        fade("2", 0.1, 3.0),                      # to -20 dB: a Fade cue
+        fade("3", 0.0, 4.0),                      # to silence: a Stop cue with that fade
+    ]
+    ws = qlab.Workspace(path=TMP / "ws.qlab5", name="t", version="5", lists=[("Main", raw)])
+    r = qlab.convert(ws)
+    a, f, s = r.show.cues
+    assert (a.kind, a.name, a.notes, a.color, a.flagged) == \
+        ("audio", "walkin", "Preshow, house open", "green", True), a
+    assert (f.kind, f.stop_target, f.fade_level, f.fade_out) == ("fade", "1", -20.0, 3.0), f
+    assert f.name == "Fade cue 1 to -20 dB", f.name
+    assert (s.kind, s.stop_target, s.fade_out) == ("stop", "1", 4.0), s
+    assert not r.missing
+    print("ok  QLab import: fade to a level, fade to silence, notes, colors, flags")
+
+
+def test_check_show():
+    from opencue.checks import check_show
+    wav = tone(str(TMP / "check.wav"), seconds=2.0)
+    vid = str(TMP / "clip.mp4")
+    Path(vid).write_bytes(b"x")
+    ok = Cue(kind="audio", path=wav, number="1", name="Fine")
+    missing = Cue(kind="audio", path=str(TMP / "gone.wav"), number="2", name="Gone")
+    broken = Cue(kind="audio", path=str(TMP / "check.wav"), number="3", name="Broken")
+    out5 = Cue(kind="audio", path=wav, number="4", name="Out 5", output="5+6")
+    trimmed = Cue(kind="audio", path=wav, number="5", name="Trim", start=1.0, end=1.0)
+    late = Cue(kind="audio", path=wav, number="6", name="Late start", start=3.0)
+    fades = Cue(kind="audio", path=wav, number="7", name="Fades", fade_in=1.5, fade_out=1.5)
+    video = Cue(kind="video", path=vid, number="8", name="Clip", screen=2)
+    stop_bad = Cue(kind="stop", number="9", stop_target="99")
+    stop_ok = Cue(kind="stop", number="10", stop_target="1")
+    fade_none = Cue(kind="fade", number="11")
+    fade_ctrl = Cue(kind="fade", number="12", stop_target="10")
+    goto_bad = Cue(kind="audio", path=wav, number="13", name="Goto", goto="77")
+    empty = Cue(kind="group", number="14", name="Empty")
+    dup = Cue(kind="audio", path=wav, number="1", name="Duplicate")
+    last = Cue(kind="audio", path=wav, number="15", name="Last", then="follow")
+    show = Show(cues=[ok, missing, broken, out5, trimmed, late, fades, video, stop_bad,
+                      stop_ok, fade_none, fade_ctrl, goto_bad, empty, dup, last])
+    # a broken file (exists, but failed to load) is reported with the reason
+    broken.path = broken.path + "-x"
+    Path(broken.path).write_bytes(b"")
+    probs = check_show(show, lambda c: 2.0 if c.kind == "audio" else None,
+                       errors={broken.path: "not a sound file"}, channels=2, screen_count=2,
+                       video_ok=False)
+    by = {}
+    for p in probs:
+        by.setdefault(p.number, []).append(p)
+
+    def has(num, word, sev=None):
+        hits = [p for p in by.get(num, []) if word.lower() in p.text.lower()
+                and (sev is None or p.severity == sev)]
+        assert hits, (num, word, [(p.severity, p.text) for p in by.get(num, [])])
+
+    has("2", "missing", "error")
+    has("3", "not a sound file", "error")
+    has("4", "output 5+6", "error")
+    has("5", "trimmed to nothing", "error")
+    has("6", "only 2.00 s", "error")
+    has("7", "longer than", "warning")
+    has("8", "libmpv", "error")
+    has("8", "screen 3", "warning")
+    has("9", "no cue 99", "error")
+    has("11", "no cue to fade", "error")
+    has("12", "stop cue", "error")
+    has("13", "no cue 77", "warning")
+    has("14", "empty group", "warning")
+    has("1", "used by 2 cues", "warning")
+    has("15", "last cue", "warning")
+    assert "10" not in by, by.get("10")             # a good Stop cue: nothing to say
+    assert [p for p in by["1"] if p.cue_id == ok.id], "duplicate is reported on the first cue"
+    # a clean show has nothing to report
+    clean = Show(cues=[Cue(kind="audio", path=wav, number="1", name="A")])
+    assert check_show(clean, lambda c: 2.0, channels=2) == []
+    print("ok  Check Show finds missing files, bad targets, outputs, screens, trims")
+
+
+def test_playlist_model():
+    from opencue.checks import check_show
+    wav = tone(str(TMP / "pl.wav"), seconds=2.0)
+    kids = [Cue(kind="audio", path=wav, number=f"5.{k}", name=f"T{k}", delay=d)
+            for k, d in ((1, 0.0), (2, 0.5), (3, 0.0))]
+    pl = Cue(kind="group", number="5", name="Preshow", group_mode="playlist", loop=True,
+             loop_count=4, shuffle=True, then="follow", children=kids)
+    assert pl.is_playlist and not Cue(kind="group").is_playlist
+    assert abs(group_length(pl, lambda c: 2.0) - 6.5) < 1e-9          # 2 + 0.5 + 2 + 2
+    pl.group_mode = "all"
+    assert abs(group_length(pl, lambda c: 2.0) - 2.5) < 1e-9          # together: latest end
+    pl.group_mode = "playlist"
+    assert group_length(pl, lambda c: None) is None
+    show = Show(cues=[pl, Cue(kind="audio", path=wav, number="6")])
+    f = str(TMP / "pl" / "pl.ocshow")
+    show.file = f
+    show.write()
+    back = Show.read(f).cues[0]
+    assert (back.group_mode, back.loop, back.loop_count, back.shuffle, len(back.children)) == \
+        ("playlist", True, 4, True, 3)
+    from opencue.model import playlist_passes
+    assert playlist_passes(back) is None
+    back.loop = False
+    assert playlist_passes(back) == 4
+    texts = [p.text for p in check_show(show, lambda c: 2.0)]
+    assert any("loops forever, so it never ends" in t for t in texts), texts
+    print("ok  playlist: one-after-another length, saved settings, loop + ↓ warning")
+
+
+def test_osc_and_midi_bytes():
+    from opencue import midi, osc, showcontrol
+    # OSC: what goes on the wire, and back
+    data = osc.encode("/-action/goscene", [5])
+    assert data == b"/-action/goscene\0\0\0\0,i\0\0\0\0\0\x05", data
+    assert osc.decode(osc.encode("/x", [1, 2.5, "two words", True])) == \
+        [("/x", [1, 2.5, "two words", True])]
+    assert osc.parse_text('/eos/chan/1/at 50 "a b" 0.5') == ("/eos/chan/1/at", [50, "a b", 0.5])
+    bundle = b"#bundle\0" + b"\0" * 8
+    for m in (osc.encode("/go"), osc.encode("/stop")):
+        bundle += len(m).to_bytes(4, "big") + m
+    assert [a for a, _ in osc.decode(bundle)] == ["/go", "/stop"]
+    assert osc.decode(b"garbage") == []
+    # MSC exactly as ETC's support article spells it: device 1, GO cue 1, list 2
+    assert midi.to_hex(midi.msc(1, "go", "1", "2")) == "F0 7F 01 02 01 01 31 00 32 F7"
+    assert midi.parse_msc(midi.msc(1, "go", "12.5", "3")) == (1, "go", "12.5", "3")
+    assert midi.to_hex(midi.program_change(1, 5)) == "C0 05"
+    assert midi.to_hex(midi.note_on(10, 60, 100)) == "99 3C 64"
+    assert midi.parse_hex("b0 14 7f") == bytes([0xB0, 0x14, 0x7F])
+    # parser: running status, clock bytes in between, SysEx
+    p = midi.Parser()
+    got = p.feed(bytes([0x90, 60, 100, 0xF8, 62, 90, 0xF0, 0x7F, 1, 2, 1, 1, 0x31, 0xF7]))
+    assert got == [bytes([0x90, 60, 100]), bytes([0x90, 62, 90]),
+                   bytes([0xF0, 0x7F, 1, 2, 1, 1, 0x31, 0xF7])], got
+    assert midi.trigger_of(bytes([0x90, 60, 100])) == "note:1:60"
+    assert midi.trigger_of(bytes([0x90, 60, 0])) is None            # note on, velocity 0 = off
+    assert midi.trigger_of(bytes([0xC9, 4])) == "pc:10:4"
+    assert midi.describe_trigger("note:1:60") == "Note C4 (60), ch 1"
+    # presets
+    eos = {"name": "Eos", "type": "eos", "host": "10.101.100.101", "port": 8000}
+    assert showcontrol.build_network(eos, {"cmd": "fire", "cue": "12", "list": "1"}) == \
+        [("/eos/cue/1/12/fire", [])]
+    assert showcontrol.build_network(eos, {"cmd": "fire", "cue": "4.5"}) == [("/eos/cue/4.5/fire", [])]
+    assert showcontrol.build_network(eos, {"cmd": "go"}) == [("/eos/key/go_0", [])]
+    x32 = {"name": "X32", "type": "x32"}
+    assert showcontrol.build_network(x32, {"cmd": "scene", "num": "7"}) == [("/-action/goscene", [7])]
+    wing = {"name": "Wing", "type": "wing"}
+    assert showcontrol.build_network(wing, {"cmd": "item", "num": "3"}) == \
+        [("/$ctl/lib/$actionidx", [3]), ("/$ctl/lib/$action", ["GO"])]
+    for bad in ({"cmd": "scene", "num": "100"}, {"cmd": "scene", "num": ""}):
+        try:
+            showcontrol.build_network(x32, bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    assert showcontrol.describe_network(eos, {"cmd": "fire", "cue": "12", "list": "1"}) == \
+        "Eos: fire cue 1/12"
+    assert showcontrol.build_midi({"msg": "msc_go", "dev": 1, "cue": "1", "list": "2"}) == \
+        [midi.msc(1, "go", "1", "2")]
+    print("ok  OSC and MIDI bytes: Eos, X32, Wing, MSC (ETC's own example), parser")
+
+
+def test_send_cues_saved_and_checked():
+    from opencue.checks import check_show
+    show = Show(network=[{"name": "Eos", "type": "eos", "host": "10.0.0.5", "port": 8000}])
+    net = Cue(kind="network", number="1", params={"device": "Eos", "cmd": "fire", "cue": "5"},
+              hotkey="F5", midi_trigger="note:1:60")
+    bad = Cue(kind="network", number="2", params={"device": "Gone", "cmd": "fire", "cue": "5"})
+    mid = Cue(kind="midi", number="3", params={"msg": "pc", "ch": 1, "num": 4}, hotkey="F5",
+              midi_trigger="note:1:60")
+    show.cues += [net, bad, mid]
+    f = str(TMP / "sc" / "sc.ocshow")
+    show.file = f
+    show.write()
+    back = Show.read(f)
+    assert back.network == show.network and back.cues[0].params["cue"] == "5"
+    assert back.cues[0].hotkey == "F5" and back.cues[0].midi_trigger == "note:1:60"
+    assert back.cues[0].is_send and not back.cues[0].has_media
+    texts = {(p.number, p.text) for p in check_show(back, midi_out=False)}
+    assert any(n == "2" and "no device" in t for n, t in texts), texts
+    assert any(n == "3" and "no MIDI output" in t for n, t in texts), texts
+    assert any(n == "3" and "Hotkey F5" in t for n, t in texts), texts
+    assert any(n == "3" and "MIDI trigger" in t for n, t in texts), texts
+    assert not any(n == "1" for n, t in texts), texts
+    print("ok  Network / MIDI cues, devices and triggers: saved, and Check Show finds problems")
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    shutil.rmtree(TMP, ignore_errors=True)
+    print("all core tests passed")

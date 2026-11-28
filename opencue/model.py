@@ -1,0 +1,357 @@
+"""Cues and shows: the data that gets saved to disk.
+
+A show lives in its own folder:
+
+    My Show/
+        My Show.ocshow      <- the cue list (JSON, human readable)
+        media/              <- copies of every audio/video file the show uses
+
+Keeping copies inside the folder means the whole show can be moved to
+another computer (USB stick, backup drive) and still open intact.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import uuid
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+SHOW_EXT = ".ocshow"
+FORMAT_VERSION = 1
+
+AUDIO_EXTS = {".wav", ".wave", ".aif", ".aiff", ".aifc", ".flac", ".mp3",
+              ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wma", ".caf"}
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mpg",
+              ".mpeg", ".wmv", ".mts", ".m2ts", ".ts", ".png", ".jpg",
+              ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
+
+
+def kind_for_path(path: str) -> str | None:
+    ext = Path(path).suffix.lower()
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in VIDEO_EXTS:
+        return "video"
+    return None
+
+
+@dataclass
+class Cue:
+    kind: str                      # "audio", "video", "group", "stop", "fade", "network", "midi"
+    path: str = ""                 # absolute path while the app is running (not for groups)
+    number: str = ""
+    name: str = ""
+    level_db: float = 0.0          # cue volume, 0 dB = file as recorded (group: added to its cues)
+    fade_in: float = 0.0           # seconds
+    fade_out: float = 0.0          # seconds, applied before the end point
+    start: float = 0.0             # trim: where playback begins (seconds)
+    end: float | None = None       # trim: where playback ends (None = end of file)
+    output: str = "1+2"            # audio: "1+2" (stereo pair) or "5" (one output)
+    screen: int = 1                # video: screen number, 0 = first screen
+    delay: float = 0.0             # blank time between GO and the cue starting (seconds)
+    then: str = "none"             # after this cue: "none", "follow" (start next when done),
+                                   # "continue" (start next at the same time)
+    then_wait: float = 0.0         # follow: blank time after the end before the next starts
+    goto: str = ""                 # cue number the show goes to after this one ("" = next in list)
+    goto_wait: bool = False        # ↓ with a Go to cue #: when it ends, stand by on that cue
+                                   # (wait for GO) instead of playing it
+    stop_target: str = ""          # stop / fade cue: the cue number it acts on ("" = everything, stop only)
+    fade_level: float = -20.0      # fade cue: level the target goes to (dB, -60 = silent)
+    color: str = ""                # row color: "", "red", "orange", "yellow", "green", "blue", "purple"
+    flagged: bool = False          # marked to come back to
+    notes: str = ""
+    group_mode: str = "all"        # group: "all" (start together) or "playlist" (one after another)
+    loop: bool = False             # playlist: loop forever (start again from the top each time)
+    loop_count: int = 1            # playlist: how many times the whole list plays (1 = once)
+    shuffle: bool = False          # playlist: play the tracks in a random order
+    params: dict = field(default_factory=dict)   # network / MIDI cue: what it sends
+    hotkey: str = ""               # a key that fires this cue, e.g. "F5" or "Shift+A"
+    midi_trigger: str = ""         # a MIDI message that fires it, e.g. "note:1:60"
+    children: list = field(default_factory=list)   # group: the cues inside it
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+
+    @property
+    def is_group(self) -> bool:
+        return self.kind == "group"
+
+    @property
+    def is_playlist(self) -> bool:
+        """A group whose cues play one after another (each one's delay = gap before it)."""
+        return self.kind == "group" and self.group_mode == "playlist"
+
+    @property
+    def is_stop(self) -> bool:
+        return self.kind == "stop"
+
+    @property
+    def is_fade(self) -> bool:
+        return self.kind == "fade"
+
+    @property
+    def is_control(self) -> bool:
+        """Stop and Fade cues: they act on other cues instead of playing a file."""
+        return self.kind in ("stop", "fade")
+
+    @property
+    def is_send(self) -> bool:
+        """Network (OSC) and MIDI cues: they send a message to another device."""
+        return self.kind in ("network", "midi")
+
+    @property
+    def has_media(self) -> bool:
+        return self.kind in ("audio", "video")
+
+    def effective_end(self, duration: float | None) -> float | None:
+        if self.end is not None:
+            return self.end if duration is None else min(self.end, duration)
+        return duration
+
+    def play_length(self, duration: float | None) -> float | None:
+        end = self.effective_end(duration)
+        if end is None:
+            return None
+        return max(0.0, end - self.start)
+
+
+def playlist_passes(group: Cue) -> int | None:
+    """How many times a playlist plays its list: None = forever."""
+    return None if group.loop else max(1, int(group.loop_count or 1))
+
+
+def group_length(group: Cue, duration_of) -> float | None:
+    """How long a group runs: the latest end among its cues (delay + length).
+    Cues of unknown length (still images) are left out.
+    A playlist runs its cues one after another: the sum of gaps + lengths (one pass),
+    or None while a length is unknown."""
+    if group.is_playlist:
+        total = 0.0
+        for ch in group.children:
+            length = ch.play_length(duration_of(ch)) if ch.has_media else 0.0
+            if length is None:
+                return None
+            total += ch.delay + length
+        return total
+    ends = []
+    for ch in group.children:
+        if not ch.has_media:
+            continue
+        length = ch.play_length(duration_of(ch))
+        if length is not None:
+            ends.append(ch.delay + length)
+    if ends:
+        return max(ends)
+    return 0.0 if not group.children else None
+
+
+def parse_output(text: str) -> tuple[int, ...]:
+    """'1+2' -> (0, 1);  '5' -> (4,).  Bad text -> (0, 1)."""
+    try:
+        outs = tuple(int(p) - 1 for p in str(text).split("+"))
+        if 1 <= len(outs) <= 2 and all(o >= 0 for o in outs):
+            return outs
+    except ValueError:
+        pass
+    return (0, 1)
+
+
+def output_choices(channels: int) -> list[tuple[str, str]]:
+    """(label, value) for the output picker: stereo pairs first, then single outputs."""
+    pairs = [(f"Outs {i}+{i + 1}", f"{i}+{i + 1}") for i in range(1, channels, 2)]
+    singles = [(f"Out {i} only", f"{i}") for i in range(1, channels + 1)]
+    return pairs + singles
+
+
+def output_label(value: str) -> str:
+    outs = parse_output(value)
+    return f"{outs[0] + 1}+{outs[1] + 1}" if len(outs) == 2 else f"{outs[0] + 1}"
+
+
+@dataclass
+class Show:
+    cues: list[Cue] = field(default_factory=list)
+    file: str | None = None        # path to the .ocshow file (None = never saved)
+    default_output: str = "1+2"    # given to new audio cues
+    default_screen: int | None = None  # given to new video cues (None = not chosen yet)
+    network: list = field(default_factory=list)   # devices for Network cues:
+                                                  # {"name", "type", "host", "port"}
+
+    @property
+    def folder(self) -> Path | None:
+        return Path(self.file).parent if self.file else None
+
+    @property
+    def media_dir(self) -> Path | None:
+        return self.folder / "media" if self.folder else None
+
+    @property
+    def name(self) -> str:
+        return Path(self.file).stem if self.file else "Untitled show"
+
+    def next_number(self) -> str:
+        best = 0.0
+        for c in self.cues:
+            try:
+                best = max(best, float(c.number))
+            except ValueError:
+                pass
+        n = int(best) + 1
+        return str(n)
+
+    def all_cues(self):
+        """Every cue, including the cues inside groups (groups included)."""
+        for c in self.cues:
+            yield c
+            if c.is_group:
+                yield from c.children
+
+    def media_cues(self):
+        """Every cue that plays a file (no groups, no stop cues)."""
+        return (c for c in self.all_cues() if c.has_media)
+
+    def find(self, cue_id: str) -> Cue | None:
+        for c in self.all_cues():
+            if c.id == cue_id:
+                return c
+        return None
+
+    def find_number(self, text: str) -> Cue | None:
+        """A cue by its number: the main list first, then inside groups."""
+        t = str(text).strip().lower()
+        if not t:
+            return None
+        for c in self.cues:
+            if c.number.strip().lower() == t:
+                return c
+        for c in self.all_cues():
+            if c.number.strip().lower() == t:
+                return c
+        return None
+
+    def parent_of(self, cue_id: str) -> Cue | None:
+        """The group a cue is in, or None if it's in the main list."""
+        for c in self.cues:
+            if c.is_group and any(ch.id == cue_id for ch in c.children):
+                return c
+        return None
+
+    def container_of(self, cue_id: str) -> list:
+        """The list holding this cue: show.cues or a group's children."""
+        g = self.parent_of(cue_id)
+        return g.children if g is not None else self.cues
+
+    # ------------------------------------------------------------------ media
+
+    def import_media(self, src: str) -> str:
+        """Copy a media file into the show's media folder (if the show has
+        been saved) and return the path the cue should use."""
+        media = self.media_dir
+        if media is None:
+            return os.path.abspath(src)
+        src_p = Path(src).resolve()
+        try:
+            src_p.relative_to(self.folder.resolve())
+            return str(src_p)              # already inside the show folder
+        except ValueError:
+            pass
+        media.mkdir(parents=True, exist_ok=True)
+        dest = media / src_p.name
+        n = 1
+        while dest.exists():
+            if dest.stat().st_size == src_p.stat().st_size:
+                return str(dest)           # same file already copied
+            dest = media / f"{src_p.stem}-{n}{src_p.suffix}"
+            n += 1
+        shutil.copy2(src_p, dest)
+        return str(dest)
+
+    # ------------------------------------------------------------- save/load
+
+    def to_json(self, relative_to: Path | None) -> str:
+        def encode(c: Cue) -> dict:
+            d = asdict(c)
+            d["children"] = [encode(ch) for ch in c.children]
+            if not c.has_media:
+                d["path"] = ""
+            elif relative_to is not None:
+                try:
+                    d["path"] = Path(c.path).resolve().relative_to(
+                        relative_to.resolve()).as_posix()
+                except ValueError:
+                    d["path"] = os.path.abspath(c.path)
+            return d
+        cues = [encode(c) for c in self.cues]
+        defaults = {"output": self.default_output, "screen": self.default_screen}
+        return json.dumps({"app": "Open Cue Player", "format": FORMAT_VERSION,
+                           "defaults": defaults, "network": self.network, "cues": cues},
+                          indent=2)
+
+    def write(self, file: str | None = None, relative: bool = True) -> None:
+        """Write atomically, keeping the previous version as .bak."""
+        file = file or self.file
+        if file is None:
+            raise ValueError("show has no file")
+        target = Path(file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = self.to_json(target.parent if relative else None)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        if target.exists():
+            try:
+                shutil.copy2(target, target.with_suffix(target.suffix + ".bak"))
+            except OSError:
+                pass
+        os.replace(tmp, target)
+
+    @classmethod
+    def read(cls, file: str) -> "Show":
+        p = Path(file)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return cls.from_data(data, p.parent, str(p.resolve()))
+
+    def snapshot(self) -> str:
+        """The whole show as text (absolute paths), for Undo / Redo."""
+        return self.to_json(None)
+
+    @classmethod
+    def from_snapshot(cls, text: str, file: str | None) -> "Show":
+        return cls.from_data(json.loads(text), Path("/"), file)
+
+    @classmethod
+    def from_data(cls, data: dict, base: Path, file: str | None) -> "Show":
+        known = set(Cue.__dataclass_fields__)
+
+        def decode(d: dict, nested: bool) -> Cue:
+            kids = d.get("children", []) if not nested else []   # no groups inside groups
+            d = {k: v for k, v in d.items() if k in known and k != "children"}
+            if d.get("kind") in ("audio", "video"):
+                path = Path(d.get("path", ""))
+                if not path.is_absolute():
+                    path = (base / path).resolve()
+                d["path"] = str(path)
+            cue = Cue(**d)
+            cue.children = [decode(k, True) for k in kids] if cue.is_group else []
+            return cue
+        cues = [decode(d, False) for d in data.get("cues", [])]
+        defaults = data.get("defaults", {})
+        network = [dict(d) for d in data.get("network", []) if isinstance(d, dict)]
+        return cls(cues=cues, file=file,
+                   default_output=str(defaults.get("output", "1+2")),
+                   default_screen=defaults.get("screen"), network=network)
+
+
+def make_show_file(chosen: str) -> str:
+    """Turn a path picked in a 'Save As' dialog into <folder>/<name>.ocshow.
+
+    Picking ~/Shows/Annie gives ~/Shows/Annie/Annie.ocshow.
+    """
+    p = Path(chosen)
+    if p.suffix.lower() == SHOW_EXT:
+        p = p.with_suffix("")
+    if p.parent.name == p.name:            # already "<name>/<name>"
+        folder = p.parent
+    else:
+        folder = p
+    return str(folder / (p.name + SHOW_EXT))

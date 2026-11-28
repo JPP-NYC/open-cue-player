@@ -1,0 +1,6 @@
+PySide6-Essentials>=6.6
+numpy>=1.24
+sounddevice>=0.4.6
+soundfile>=0.12
+soxr>=0.3.7
+python-mpv>=1.0.4

@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Shows and their media: these stay on your computer, never on GitHub
+*.ocshow
+*.ocshow.bak
+*.ocshow.tmp
+media/
+*.wav
+*.wave
+*.aif
+*.aiff
+*.aifc
+*.flac
+*.mp3
+*.ogg
+*.oga
+*.opus
+*.m4a
+*.aac
+*.wma
+*.caf
+*.mp4
+*.mov
+*.m4v
+*.mkv
+*.avi
+*.webm
+*.mpg
+*.mpeg
+*.wmv
+*.mts
+*.m2ts
+
+# QLab workspaces (other people's shows)
+*.qlab4
+*.qlab5
+*.qlab5backup
+
+# Editors and system files
+.DS_Store
+.idea/
+.vscode/
+*.swp
