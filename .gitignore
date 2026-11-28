@@ -45,3 +45,7 @@ media/
 .idea/
 .vscode/
 *.swp
+
+# Mac and Windows builds (made on GitHub, see packaging/)
+build/
+dist/

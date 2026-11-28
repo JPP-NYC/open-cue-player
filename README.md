@@ -1,14 +1,30 @@
-# Open Cue Player — prototype 0.12
+# Open Cue Player — prototype 0.13
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Esc stops everything. Audio and video cues, fades,
 drag-to-trim on the waveform, group cues, auto-follow, and a picker for each
 cue's output or screen.
 
-Built and tested on Linux. Windows and macOS launchers are included but
-untested.
+Runs on Linux, macOS and Windows. Downloads for every version are on the
+[Releases page](https://github.com/JPP-NYC/open-cue-player/releases/latest):
+the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
+Linux is the most tested; the Mac and Windows versions are new (see
+"Install" below).
 
-## What's new in 0.12: show control
+## What's new in 0.13: Mac and Windows
+
+- **Ready-made Mac app and Windows program.** Nothing else to install:
+  video (libmpv), ffmpeg and MIDI are inside. GitHub builds them for each
+  release and checks that they start, play audio files, show video and
+  find MIDI.
+- **Video on the Mac** is drawn inside the player's own window (macOS
+  doesn't let the video engine open a window of its own). Same fades, keep
+  black, X to stop, and Space / Esc on the video window, as on Linux.
+- **Self-test:** `OpenCuePlayer --self-test` (or `./run.sh --self-test`)
+  lists what the player found: audio, video, ffmpeg, MIDI. Add `--video` to
+  check that a picture reaches the screen. Handy when something won't play.
+
+## What came in 0.12: show control
 
 - **Hotkeys.** Every cue has a **Triggers** line at the bottom of its panel.
   Click **Hotkey** and press a key (F2–F12, a letter, a number, with Shift or
@@ -285,6 +301,42 @@ untested.
 - **Outputs and screens per cue:** each audio cue picks its output, each video
   cue picks its screen, with a "Use for all…" button for the whole show.
 
+## Install on a Mac
+
+Needs macOS 15 (Sequoia) or newer, on an Apple silicon Mac (M1 or later).
+
+1. Download `OpenCuePlayer-…-mac.zip` from the
+   [Releases page](https://github.com/JPP-NYC/open-cue-player/releases/latest)
+   and double-click it. Drag **OpenCuePlayer** into your Applications folder.
+2. Double-click it. The first time, macOS says it can't check the app for
+   malicious software, because the app isn't signed with an Apple account yet.
+   Click **Done**, then open **System Settings ▸ Privacy & Security**, scroll
+   down and click **Open Anyway** next to "OpenCuePlayer was blocked".
+   Confirm with your password. After that it opens normally.
+3. If macOS says the app "is damaged", open Terminal and run
+   `xattr -dr com.apple.quarantine /Applications/OpenCuePlayer.app`,
+   then open it again.
+
+If you use show control (OSC to or from a console), macOS asks once whether
+Open Cue Player may connect to devices on your local network: click
+**Allow**. (Changed your mind? System Settings ▸ Privacy & Security ▸
+Local Network.)
+
+## Install on Windows
+
+Windows 10 or 11, 64-bit.
+
+1. Download `OpenCuePlayer-…-windows.zip` from the
+   [Releases page](https://github.com/JPP-NYC/open-cue-player/releases/latest),
+   right-click it and choose **Extract All**. Keep the whole
+   `OpenCuePlayer` folder together.
+2. Double-click `OpenCuePlayer.exe`. The first time, Windows may say
+   "Windows protected your PC": click **More info**, then **Run anyway**.
+   The app isn't signed yet; that's all the warning means.
+
+Windows may ask about network access the first time: allow it on private
+networks if you use OSC.
+
 ## Install (Ubuntu / Ubuntu Studio)
 
 1. Install the system pieces (one time):
@@ -366,15 +418,26 @@ Press **F1** in the app for all keyboard shortcuts.
 - Groups can't contain other groups or Stop cues.
 - QLab import: MIDI, OSC, light, network, script and memo cues aren't
   imported yet, nor fades of video size or opacity.
-- MIDI on Mac and Windows will come with their packages (it needs the
-  python-rtmidi library there).
-- Coming next: Mac and Windows packages, pause / resume, multiple cue lists.
+- Mac and Windows: new in 0.13 and not yet tried in a real show. The Mac
+  version needs macOS 15 and an Apple silicon Mac. Running from the source
+  code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
+  by hand; the downloads are easier.
+- Coming next: pause / resume, multiple cue lists.
 
 ## Reporting problems
 
 Tell me what you did, what you expected, and what happened.
 If the app printed errors in the terminal, paste them too.
-Also useful: Help ▸ About shows the audio device and versions.
+Also useful: Help ▸ About shows the audio device and versions, and the
+self-test lists what the player found:
+
+- Linux: `./run.sh --self-test`
+- Mac: in Terminal,
+  `/Applications/OpenCuePlayer.app/Contents/MacOS/OpenCuePlayer --self-test`.
+  The app's messages are in `~/Library/Logs/OpenCuePlayer/OpenCuePlayer.log`.
+- Windows: in the OpenCuePlayer folder, `OpenCuePlayer.exe --self-test=report.txt`,
+  then send `report.txt`. The app's messages are in
+  `%LOCALAPPDATA%\OpenCuePlayer\OpenCuePlayer.log`.
 
 ## Running the tests
 
@@ -384,7 +447,11 @@ Also useful: Help ▸ About shows the audio device and versions.
 
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
-`tests.test_video_editor`.
+`tests.test_video_editor`, and `tests.test_video <a bright video file>`.
+`OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
+
+The Mac and Windows builds are made by `.github/workflows/build.yml`
+with the scripts in `packaging/`.
 
 ## License
 

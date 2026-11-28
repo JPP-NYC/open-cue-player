@@ -1,0 +1,139 @@
+# Makes the downloads for every release, on GitHub's own machines:
+#   open-cue-player-<version>.zip      Linux (the code, run with ./run.sh)
+#   OpenCuePlayer-<version>-mac.zip    Mac app
+#   OpenCuePlayer-<version>-windows.zip  Windows program
+#
+# - Publish a release (gh release create v0.13 ...) and the three zips are
+#   added to it about ten minutes later.
+# - "Run workflow" on the Actions tab (or a push to the mac-windows branch)
+#   builds them as a test; download them from the run's page.
+
+name: Release downloads
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    branches: [mac-windows]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux zip
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Core tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libportaudio2
+          python -m pip install -r requirements.txt
+          python -m tests.test_core
+
+      - name: Make the zip (the code, in an opencue-player folder, as before)
+        run: |
+          V=$(python -c "import opencue; v = opencue.__version__; print(v[:-2] if v.endswith('.0') else v)")
+          mkdir -p dist
+          git archive --format=zip --prefix=opencue-player/ -o "dist/open-cue-player-$V.zip" HEAD
+          unzip -l "dist/open-cue-player-$V.zip" | tail -1
+
+      - name: Keep the zip with this run
+        uses: actions/upload-artifact@v5
+        with:
+          name: OpenCuePlayer-Linux
+          path: dist/open-cue-player-*.zip
+
+      - name: Add the zip to the release
+        if: github.event_name == 'release'
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/open-cue-player-*.zip --clobber
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Mac GitHub offers (macOS 15): Homebrew's libraries only
+          # run on the macOS they were built for and newer.
+          - name: Mac (Apple silicon)
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      PYTHONUTF8: "1"
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Video and ffmpeg (Mac, from Homebrew)
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv
+          P="$(brew --prefix)"
+          echo "HELPERS=--binary $P/lib/libmpv.dylib --binary $P/bin/ffmpeg --binary $P/bin/ffprobe" >> "$GITHUB_ENV"
+
+      - name: Video and ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python packaging/fetch_windows_libs.py build/bin
+          echo "HELPERS=$(for f in build/bin/*; do printf -- '--binary %s ' "$f"; done)" >> "$GITHUB_ENV"
+
+      - name: Python parts
+        shell: bash
+        run: python -m pip install -r requirements.txt python-rtmidi pyinstaller
+
+      - name: Core tests
+        shell: bash
+        run: python -m tests.test_core
+
+      - name: Build the app
+        shell: bash
+        run: python packaging/build.py $HELPERS
+
+      - name: Hide Homebrew, so the check proves the app carries everything
+        if: runner.os == 'macOS'
+        run: |
+          cd dist/OpenCuePlayer.app/Contents
+          echo "Libraries still pointing outside the app (should be none):"
+          find . -type f \( -name "*.dylib" -o -name "*.so" -o -perm -u+x \) -print0 \
+            | xargs -0 otool -L 2>/dev/null | grep -E "^[[:space:]]+/(opt/homebrew|usr/local)" | sort | uniq -c || true
+          sudo mv /opt/homebrew /opt/homebrew-hidden
+
+      - name: Check the built app
+        shell: bash
+        run: python packaging/check_app.py
+
+      - name: Check video on screen (information only)
+        continue-on-error: true
+        shell: bash
+        run: python packaging/check_app.py --video
+
+      - name: Keep the zip with this run
+        uses: actions/upload-artifact@v5
+        with:
+          name: OpenCuePlayer-${{ runner.os }}
+          path: |
+            dist/OpenCuePlayer-*.zip
+            build/selftest*.txt
+
+      - name: Add the zip to the release
+        if: github.event_name == 'release'
+        shell: bash
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/OpenCuePlayer-*.zip --clobber

@@ -217,9 +217,10 @@ def test_history():
     assert label == "group cues" and not Show.from_snapshot(state, None).cues[0].is_group
     state, label = h.redo()
     assert Show.from_snapshot(state, None).cues[0].is_group
-    h.remap_paths({src: "/show/media/h1.wav"})
+    copied = str(TMP / "show" / "media" / "h1.wav")              # absolute on every system
+    h.remap_paths({src: copied})
     back = Show.from_snapshot(h.undo()[0], None)
-    assert back.cues[0].path == "/show/media/h1.wav"
+    assert back.cues[0].path == copied, back.cues[0].path
     print("ok  undo history: descriptions, undo/redo, path remap after Save As")
 
 
@@ -251,7 +252,7 @@ def test_show_roundtrip():
                          level_db=-3, fade_in=2, start=0.1, end=0.9, output="5"))
     show.default_output, show.default_screen = "3+4", 2
     f = make_show_file(str(TMP / "shows" / "Annie"))
-    assert f.endswith("Annie/Annie.ocshow"), f
+    assert Path(f).parts[-2:] == ("Annie", "Annie.ocshow"), f
     show.file = f
     show.cues[0].path = show.import_media(src)
     show.write()
