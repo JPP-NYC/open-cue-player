@@ -53,7 +53,13 @@ def short(v: str) -> str:
 
 
 def macos_minimum(app: Path) -> str:
-    """Newest macOS any part of the app was built for (Homebrew builds for its own)."""
+    """Oldest macOS the app runs on: the newest one its libraries were built for.
+
+    Homebrew builds its libraries for the macOS of the machine (macOS 15 on
+    GitHub).  PySide6's Python modules (*.so) carry a newer label but load
+    fine on older systems (the GitHub check runs them on macOS 15), so they
+    don't count.
+    """
     found: dict[tuple, list] = {}
     for f in app.rglob("*"):
         if f.is_file() and not f.is_symlink() and (f.suffix in (".dylib", ".so") or os.access(f, os.X_OK)):
@@ -63,7 +69,8 @@ def macos_minimum(app: Path) -> str:
     for ver in sorted(found, reverse=True)[:3]:
         names = sorted(set(found[ver]))
         print(f"  built for macOS {ver[0]}.{ver[1]}: {len(names)} file(s), e.g. {', '.join(names[:8])}")
-    best = max(found, default=(12, 0))
+    real = [v for v, names in found.items() if any(not n.endswith(".so") for n in names)]
+    best = max(real, default=(12, 0))
     return f"{best[0]}.{best[1]}"
 
 
@@ -110,7 +117,11 @@ def main() -> int:
             "CFBundleVersion": ver,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": macos_minimum(app),
-            "NSMicrophoneUsageDescription": "Open Cue Player lists your audio interfaces' inputs.",
+            "NSMicrophoneUsageDescription":
+                "Open Cue Player only plays sound, but it lists your audio interfaces.",
+            "NSLocalNetworkUsageDescription":
+                "Show control: Open Cue Player sends and receives OSC messages "
+                "to and from consoles on your network.",
         })
         plist.write_bytes(plistlib.dumps(info))
         print(f"needs macOS {info['LSMinimumSystemVersion']} or newer", flush=True)

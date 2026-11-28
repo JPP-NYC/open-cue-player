@@ -1,11 +1,14 @@
-# Builds the Mac app and the Windows program on GitHub's own machines.
+# Makes the downloads for every release, on GitHub's own machines:
+#   open-cue-player-<version>.zip      Linux (the code, run with ./run.sh)
+#   OpenCuePlayer-<version>-mac.zip    Mac app
+#   OpenCuePlayer-<version>-windows.zip  Windows program
 #
-# - When you publish a release (gh release create ...), the two zips are
-#   added to that release a few minutes later.
+# - Publish a release (gh release create v0.13 ...) and the three zips are
+#   added to it about ten minutes later.
 # - "Run workflow" on the Actions tab (or a push to the mac-windows branch)
 #   builds them as a test; download them from the run's page.
 
-name: Mac and Windows builds
+name: Release downloads
 
 on:
   release:
@@ -18,6 +21,41 @@ permissions:
   contents: write
 
 jobs:
+  linux:
+    name: Linux zip
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Core tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libportaudio2
+          python -m pip install -r requirements.txt
+          python -m tests.test_core
+
+      - name: Make the zip (the code, in an opencue-player folder, as before)
+        run: |
+          V=$(python -c "import opencue; v = opencue.__version__; print(v[:-2] if v.endswith('.0') else v)")
+          mkdir -p dist
+          git archive --format=zip --prefix=opencue-player/ -o "dist/open-cue-player-$V.zip" HEAD
+          unzip -l "dist/open-cue-player-$V.zip" | tail -1
+
+      - name: Keep the zip with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCuePlayer-Linux
+          path: dist/open-cue-player-*.zip
+
+      - name: Add the zip to the release
+        if: github.event_name == 'release'
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/open-cue-player-*.zip --clobber
+
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -37,9 +75,9 @@ jobs:
       PYTHONUTF8: "1"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
