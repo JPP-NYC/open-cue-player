@@ -33,6 +33,9 @@ def dark_palette(app):
 
 def main(argv=None) -> int:
     argv = sys.argv if argv is None else argv
+    if any(a == "--self-test" or a.startswith("--self-test=") for a in argv[1:]):
+        from opencue.selftest import run
+        return run(argv[1:])
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 

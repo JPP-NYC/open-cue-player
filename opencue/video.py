@@ -9,6 +9,14 @@ picture, and the video's own sound fades along with it.
 
 If libmpv isn't installed, `VideoOutput.available` is False and the app
 keeps working for audio.
+
+Two ways to put the picture on screen:
+
+* native (Linux, Windows): mpv opens and closes its own window.
+* embedded (macOS): libmpv can't open a window of its own there, so each
+  screen gets a Qt OpenGL window and mpv draws into it through its render
+  API.  OPENCUE_VIDEO=embedded (or native) picks one by hand, e.g. to test
+  the Mac way on Linux.
 """
 
 from __future__ import annotations
@@ -16,11 +24,12 @@ from __future__ import annotations
 import math
 import os
 import struct
+import sys
 import tempfile
 import time
 import zlib
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 try:
     import mpv
@@ -30,6 +39,144 @@ except Exception as exc:          # libmpv missing
     MPV_ERROR = str(exc).split(".")[0]
 
 STILL_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
+
+
+def default_mode() -> str:
+    mode = os.environ.get("OPENCUE_VIDEO", "").strip().lower()
+    if mode in ("native", "embedded"):
+        return mode
+    return "embedded" if sys.platform == "darwin" else "native"
+
+
+# Qt key -> mpv key name, for keys pressed while an embedded video window has focus
+_MPV_KEY_NAMES = {
+    Qt.Key.Key_Space: "SPACE", Qt.Key.Key_Return: "ENTER", Qt.Key.Key_Enter: "KP_ENTER",
+    Qt.Key.Key_PageDown: "PGDWN", Qt.Key.Key_Escape: "ESC",
+}
+
+_VIEW_CLASS = None
+
+
+def _video_view(screen: "_Screen"):
+    """A Qt OpenGL window that mpv draws into (embedded mode)."""
+    global _VIEW_CLASS
+    if _VIEW_CLASS is None:
+        _VIEW_CLASS = _make_view_class()
+    return _VIEW_CLASS(screen)
+
+
+def _make_view_class():
+    # imported here so the native mode (Linux, Windows) never loads OpenGL
+    from PySide6.QtGui import QGuiApplication, QOpenGLContext, QSurfaceFormat
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+    class VideoView(QOpenGLWidget):
+        frameReady = Signal()
+
+        def __init__(self, screen: "_Screen"):
+            super().__init__(None)
+            self.owner = screen
+            self.ctx = None              # mpv render context, made once OpenGL is ready
+            self.pending = None          # file to load once it is
+            self.failed = False
+            self._gpa = None
+            self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+            self.setWindowTitle("Open Cue Player - Audition preview" if screen.index < 0
+                                else f"Open Cue Player - Video (screen {screen.index + 1})")
+            # mpv draws a black picture in a "compatibility" context (seen with
+            # Mesa), and macOS only offers modern OpenGL as "core": ask for core.
+            fmt = QSurfaceFormat()
+            fmt.setVersion(3, 2)
+            fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+            self.setFormat(fmt)
+            if not screen.windowed:
+                self.setCursor(Qt.CursorShape.BlankCursor)
+            self.frameReady.connect(self.update, Qt.ConnectionType.QueuedConnection)
+
+        # -------------------------------------------------- window
+
+        def present(self) -> None:
+            if self.isVisible():
+                return
+            s = self.owner
+            screens = QGuiApplication.screens()
+            if s.windowed or not 0 <= s.index < len(screens):
+                self.resize(*((640, 360) if s.index < 0 else (960, 540)))
+                self.show()
+            else:
+                target = screens[s.index]
+                self.setScreen(target)
+                self.setGeometry(target.geometry())
+                self.showFullScreen()
+
+        def conceal(self) -> None:
+            self.pending = None
+            self.hide()
+
+        def release(self) -> None:
+            """Free mpv's render context (before the player is destroyed), then go."""
+            self.pending = None
+            if self.ctx is not None:
+                self.makeCurrent()
+                try:
+                    self.ctx.free()
+                except Exception:
+                    pass
+                self.ctx = None
+                self.doneCurrent()
+            self.hide()
+            self.deleteLater()
+
+        # -------------------------------------------------- OpenGL
+
+        def initializeGL(self) -> None:
+            p = self.owner.player
+            if p is None or self.ctx is not None:
+                return
+            gl = QOpenGLContext.currentContext()
+
+            def get_proc_address(_ctx, name):
+                return gl.getProcAddress(name) or 0
+            self._gpa = mpv.MpvGlGetProcAddressFn(get_proc_address)
+            try:
+                self.ctx = mpv.MpvRenderContext(
+                    p, "opengl", opengl_init_params={"get_proc_address": self._gpa})
+            except Exception as exc:
+                self.failed = True
+                self.owner.owner.error.emit(f"Could not open the video output: {exc}")
+                return
+            self.ctx.update_cb = self.frameReady.emit       # called from mpv's thread
+            path, self.pending = self.pending, None
+            if path is not None:
+                self.owner.load_now(path)
+
+        def paintGL(self) -> None:
+            if self.ctx is None:
+                return
+            ratio = self.devicePixelRatioF()
+            self.ctx.render(flip_y=True, opengl_fbo={
+                "w": int(self.width() * ratio), "h": int(self.height() * ratio),
+                "fbo": self.defaultFramebufferObject()})
+
+        # -------------------------------------------------- keys and X
+
+        def keyPressEvent(self, e) -> None:
+            name = _MPV_KEY_NAMES.get(e.key())
+            o = self.owner.owner
+            if e.isAutoRepeat():
+                return
+            if name == "ESC":
+                o.keyPressed.emit("stop")
+            elif name in o.go_keys:
+                o.keyPressed.emit("go")
+            else:
+                super().keyPressEvent(e)
+
+        def closeEvent(self, e) -> None:        # the window's X (or Cmd+W)
+            e.ignore()
+            self.owner.owner._windowClosed.emit(self.owner.index)
+
+    return VideoView
 
 
 def _curve(x: float) -> float:
@@ -61,6 +208,7 @@ class _Screen:
         self.owner = owner
         self.index = index
         self.player = None
+        self.view = None              # embedded mode: the Qt window mpv draws into
         self.windowed = False
         self.cue: dict | None = None
         self.black = False            # showing the black hold image
@@ -86,7 +234,9 @@ class _Screen:
                    else f"Open Cue Player - Video (screen {self.index + 1})"),
             keepaspect=True, volume_max=100,
         )
-        if self.windowed:
+        if o.mode == "embedded":
+            opts.update(vo="libmpv")          # we draw it in our own window
+        elif self.windowed:
             opts.update(fs=False, geometry="640x360" if self.index < 0 else "960x540")
         else:
             opts.update(fs=True, fs_screen=self.index, screen=self.index)
@@ -129,17 +279,53 @@ class _Screen:
         self.dead = False
         self.player = p
         self.last_g = None
+        if o.mode == "embedded":
+            try:
+                self.view = _video_view(self)
+            except Exception as exc:
+                self.close()
+                o.error.emit(f"Could not open the video output: {exc}")
+                return False
         return True
 
     def close(self) -> None:
         self.cue = None
         self.black = False
+        view, self.view = self.view, None
+        if view is not None:
+            view.release()            # the render context must go before the player
         p, self.player = self.player, None
         if p is not None:
             try:
                 p.terminate()
             except Exception:
                 pass
+
+    def load_now(self, path: str) -> None:
+        try:
+            self.player.loadfile(path, "replace")
+        except Exception as exc:
+            self.owner.error.emit(f"Video error: {exc}")
+
+    def _load(self, path: str) -> None:
+        """Start a file; in embedded mode, show our window first."""
+        v = self.view
+        if v is None:
+            self.player.loadfile(path, "replace")
+            return
+        if v.failed:
+            raise RuntimeError("the video window could not start OpenGL")
+        v.present()
+        if v.ctx is None:
+            v.pending = path              # loaded as soon as OpenGL is ready
+        else:
+            self.player.loadfile(path, "replace")
+
+    def go_idle(self) -> None:
+        """Stop the player; its window closes (native) or we hide ours (embedded)."""
+        if self.view is not None:
+            self.view.conceal()
+        self.player.command("stop")
 
     # ---------------------------------------------------------- playback
 
@@ -158,7 +344,7 @@ class _Screen:
             p["end"] = f"{end:.3f}" if end is not None and not is_still else "none"
             self.last_g = None
             self.apply(g0, gain)
-            p.loadfile(path, "replace")
+            self._load(path)
         except Exception as exc:
             self.owner.error.emit(f"Video error: {exc}")
             return False
@@ -188,7 +374,7 @@ class _Screen:
             if self.index >= 0 and (self.owner.keep_black or self.owner.manual_black):
                 self.show_black()
             else:
-                p.command("stop")       # mpv closes its window when idle
+                self.go_idle()          # the video window closes
                 self.black = False
         except Exception:
             pass
@@ -202,7 +388,7 @@ class _Screen:
             p["end"] = "none"
             self.last_g = None
             self.apply(1.0, 0.0)
-            p.loadfile(_black_png(), "replace")
+            self._load(_black_png())
             self.black = True
         except Exception:
             return False
@@ -211,7 +397,7 @@ class _Screen:
     def hide_black(self) -> None:
         if self.black and self.cue is None and self.player is not None:
             try:
-                self.player.command("stop")
+                self.go_idle()
             except Exception:
                 pass
         self.black = False
@@ -335,6 +521,7 @@ class VideoOutput(QObject):
         self.manual_black = False    # "Show black screen" from the menu
         self.screen_count = 1
         self.go_keys = ("SPACE",)
+        self.mode = default_mode()   # "native" or "embedded" (see the top of this file)
         self.screens: dict[int, _Screen] = {}
         self._timer = QTimer(self)
         self._timer.setInterval(15)
@@ -404,7 +591,7 @@ class VideoOutput(QObject):
             elif cue_id is None and s.cue is None and s.player is not None \
                     and (s.index < 0 or not (self.keep_black or self.manual_black)):
                 try:                              # stray window with nothing playing: close it
-                    s.player.command("stop")
+                    s.go_idle()
                 except Exception:
                     s.close()
                 s.black = False
@@ -487,7 +674,7 @@ class VideoOutput(QObject):
         if s.player is not None and not s.dead:
             try:
                 s.apply(0.0, 0.0)
-                s.player.command("stop")          # idle: mpv closes its window
+                s.go_idle()                       # idle: the window closes
             except Exception:
                 s.close()
         if self.manual_black:
