@@ -47,7 +47,7 @@ jobs:
           unzip -l "dist/open-cue-player-$V.zip" | tail -1
 
       - name: Keep the zip with this run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: OpenCuePlayer-Linux
           path: dist/open-cue-player-*.zip
@@ -126,7 +126,7 @@ jobs:
         run: python packaging/check_app.py --video
 
       - name: Keep the zip with this run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: OpenCuePlayer-${{ runner.os }}
           path: |

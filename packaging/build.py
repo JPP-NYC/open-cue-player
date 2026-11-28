@@ -53,13 +53,14 @@ def short(v: str) -> str:
 
 
 def macos_minimum(app: Path) -> str:
-    """Oldest macOS the app runs on: the newest one its libraries were built for.
+    """Oldest macOS the app runs on: the macOS of the machine that built it.
 
-    Homebrew builds its libraries for the macOS of the machine (macOS 15 on
-    GitHub).  PySide6's Python modules (*.so) carry a newer label but load
-    fine on older systems (the GitHub check runs them on macOS 15), so they
-    don't count.
+    Homebrew builds its libraries for the macOS it runs on (macOS 15 on
+    GitHub), and the GitHub check runs the finished app on that same macOS.
+    PySide6's files carry a newer label but load fine there, so labels are
+    only listed, for information.
     """
+    import platform
     found: dict[tuple, list] = {}
     for f in app.rglob("*"):
         if f.is_file() and not f.is_symlink() and (f.suffix in (".dylib", ".so") or os.access(f, os.X_OK)):
@@ -68,10 +69,9 @@ def macos_minimum(app: Path) -> str:
                 found.setdefault((int(m.group(1)), int(m.group(2))), []).append(f.name)
     for ver in sorted(found, reverse=True)[:3]:
         names = sorted(set(found[ver]))
-        print(f"  built for macOS {ver[0]}.{ver[1]}: {len(names)} file(s), e.g. {', '.join(names[:8])}")
-    real = [v for v, names in found.items() if any(not n.endswith(".so") for n in names)]
-    best = max(real, default=(12, 0))
-    return f"{best[0]}.{best[1]}"
+        print(f"  labeled macOS {ver[0]}.{ver[1]}: {len(names)} file(s), e.g. {', '.join(names[:8])}")
+    major = int(platform.mac_ver()[0].split(".")[0])
+    return f"{major}.0"
 
 
 def main() -> int:
