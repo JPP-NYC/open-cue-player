@@ -25,8 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The oldest Mac GitHub offers: Homebrew's libraries only run on
+          # the macOS they were built for and newer.
           - name: Mac (Apple silicon)
-            os: macos-latest
+            os: macos-14
           - name: Windows
             os: windows-latest
     env:
