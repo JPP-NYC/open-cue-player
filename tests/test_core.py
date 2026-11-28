@@ -252,7 +252,7 @@ def test_show_roundtrip():
                          level_db=-3, fade_in=2, start=0.1, end=0.9, output="5"))
     show.default_output, show.default_screen = "3+4", 2
     f = make_show_file(str(TMP / "shows" / "Annie"))
-    assert f.endswith("Annie/Annie.ocshow"), f
+    assert Path(f).parts[-2:] == ("Annie", "Annie.ocshow"), f
     show.file = f
     show.cues[0].path = show.import_media(src)
     show.write()
