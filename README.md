@@ -459,3 +459,7 @@ GPL-3.0 (GNU General Public License, version 3). Anyone may use, study,
 change and share Open Cue Player for free. Anyone who hands out a changed
 version must share its source code under the same license. The full text is
 in the `LICENSE` file.
+
+## Credits
+
+Built with AI assistance. Idea, design, features and testing by JP Perreaux.
