@@ -476,6 +476,26 @@ def test_send_cues_saved_and_checked():
     print("ok  Network / MIDI cues, devices and triggers: saved, and Check Show finds problems")
 
 
+def test_screen_numbers_for_mpv():
+    from opencue.video import match_monitor, windows_monitors
+    # Issue #4: Qt (the screen menu) lists the primary first, Windows (and so
+    # mpv) lists the two DisplayLink monitors first.
+    win = [(3840, 1071, 5760, 2151), (-1920, 1071, 0, 2151), (0, 0, 3840, 2160)]
+    qt = [(0, 0, 3840, 2160), (3840, 1071, 1920, 1080), (-1920, 1071, 1920, 1080)]
+    assert [match_monitor(g, 1.0, win) for g in qt] == [2, 0, 1]
+    # 150% scaling on the 4K one: Qt keeps the corner, divides the size
+    assert match_monitor((0, 0, 2560, 1440), 1.5, win) == 2
+    # corner a little off: the monitor it overlaps most wins
+    assert match_monitor((2, 0, 2560, 1440), 1.5, win) == 2
+    assert match_monitor((9000, 9000, 100, 100), 1.0, win) is None
+    note = ""
+    if sys.platform == "win32":
+        mons = windows_monitors()
+        assert isinstance(mons, list) and all(r > x and b > y for x, y, r, b in mons), mons
+        note = f" ({len(mons)} monitor(s) here)"
+    print(f"ok  Screen numbers: the menu's screens are matched to mpv's on Windows{note}")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

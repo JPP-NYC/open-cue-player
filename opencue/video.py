@@ -48,6 +48,76 @@ def default_mode() -> str:
     return "embedded" if sys.platform == "darwin" else "native"
 
 
+# ---------------------------------------------------------------- screen numbers
+# The screen menu counts screens in Qt's order (primary first).  In native
+# mode mpv picks its screen by number, and on Windows it counts monitors in
+# Windows' own order (EnumDisplayMonitors), which can be different: with
+# three monitors, "Screen 1" could open on a side monitor (issue #4).  So on
+# Windows the menu's screen is matched to mpv's number by position.  Linux
+# passes the number through unchanged, and macOS uses Qt's own windows.
+
+def windows_monitors() -> list[tuple[int, int, int, int]]:
+    """Monitor rectangles (left, top, right, bottom), in the order mpv
+    numbers them on Windows."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32")
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                   ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, enum_proc, wintypes.LPARAM]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    rects: list[tuple[int, int, int, int]] = []
+
+    def found(_mon, _dc, rect, _data):
+        r = rect.contents
+        rects.append((r.left, r.top, r.right, r.bottom))
+        return True
+    callback = enum_proc(found)
+    if not user32.EnumDisplayMonitors(None, None, callback, 0):
+        raise OSError("EnumDisplayMonitors failed")
+    return rects
+
+
+def match_monitor(geometry: tuple[int, int, int, int], scale: float,
+                  monitors: list[tuple[int, int, int, int]]) -> int | None:
+    """Which of `monitors` (left, top, right, bottom, in real pixels) is the
+    Qt screen with this geometry (x, y, width, height)?
+
+    Qt keeps a screen's top-left corner in real pixels and divides only its
+    size by the display scaling, so the corner is matched first.  Failing
+    that, the monitor that overlaps the screen most wins."""
+    x, y, w, h = geometry
+    for i, (left, top, _right, _bottom) in enumerate(monitors):
+        if (left, top) == (x, y):
+            return i
+    w, h = round(w * scale), round(h * scale)
+    best, best_area = None, 0
+    for i, (left, top, right, bottom) in enumerate(monitors):
+        ow = min(right, x + w) - max(left, x)
+        oh = min(bottom, y + h) - max(top, y)
+        if ow > 0 and oh > 0 and ow * oh > best_area:
+            best, best_area = i, ow * oh
+    return best
+
+
+def mpv_screen(index: int) -> int:
+    """mpv's number for the screen that the menu calls `index` (0 = Screen 1)."""
+    if sys.platform != "win32" or index < 0:
+        return index
+    from PySide6.QtGui import QGuiApplication
+    screens = QGuiApplication.screens()
+    if index >= len(screens):
+        return index
+    try:
+        monitors = windows_monitors()
+    except Exception:
+        return index
+    sc = screens[index]
+    g = sc.geometry()
+    found = match_monitor((g.x(), g.y(), g.width(), g.height()), sc.devicePixelRatio(), monitors)
+    return index if found is None else found
+
+
 # Qt key -> mpv key name, for keys pressed while an embedded video window has focus
 _MPV_KEY_NAMES = {
     Qt.Key.Key_Space: "SPACE", Qt.Key.Key_Return: "ENTER", Qt.Key.Key_Enter: "KP_ENTER",
@@ -239,7 +309,8 @@ class _Screen:
         elif self.windowed:
             opts.update(fs=False, geometry="640x360" if self.index < 0 else "960x540")
         else:
-            opts.update(fs=True, fs_screen=self.index, screen=self.index)
+            n = mpv_screen(self.index)        # Windows may number its monitors differently
+            opts.update(fs=True, fs_screen=n, screen=n)
         # Advanced: extra mpv options, e.g. OPENCUE_MPV_OPTS="hwdec=no,vo=x11"
         for item in os.environ.get("OPENCUE_MPV_OPTS", "").split(","):
             if "=" in item:

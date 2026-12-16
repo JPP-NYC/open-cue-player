@@ -95,6 +95,9 @@ def run(argv) -> int:
     check("audio output (PortAudio)", audio_out)
     check("audio files", audio_files)
     check("video (libmpv)", video)
+    if not (sys.platform.startswith("linux")
+            and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
+        check("screens", _screens, required=False)
     check("ffmpeg", tool("ffmpeg"))
     check("ffprobe", tool("ffprobe"), required=False)
     if sys.platform.startswith("linux"):
@@ -114,6 +117,22 @@ def run(argv) -> int:
         sys.stdout.write(text)
         sys.stdout.flush()
     return 0 if not failed else 1
+
+
+def _screens() -> str:
+    """The screens as the screen menu numbers them (and, on Windows, the
+    number mpv gets for each, which can differ: issue #4)."""
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([sys.argv[0]])
+    from opencue.video import mpv_screen
+    out = []
+    for i, sc in enumerate(QApplication.screens()):
+        g = sc.geometry()
+        text = f"Screen {i + 1} {sc.name()} {g.width()}×{g.height()} at {g.x()},{g.y()}"
+        if sys.platform == "win32":
+            text += f" (mpv --screen={mpv_screen(i)})"
+        out.append(text)
+    return "; ".join(out) or "none found"
 
 
 def _video_on_screen() -> str:

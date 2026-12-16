@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.13
+# Open Cue Player — prototype 0.13.1
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Esc stops everything. Audio and video cues, fades,
@@ -10,6 +10,14 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## Fixed in 0.13.1
+
+- **Windows with two or more monitors:** a video cue now plays on the screen
+  picked in its screen menu. Before, Windows' own monitor order could send
+  it to another monitor
+  ([issue #4](https://github.com/JPP-NYC/open-cue-player/issues/4)). The
+  self-test now lists the screens too.
 
 ## What's new in 0.13: Mac and Windows
 
