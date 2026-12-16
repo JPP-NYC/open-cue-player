@@ -460,6 +460,11 @@ change and share Open Cue Player for free. Anyone who hands out a changed
 version must share its source code under the same license. The full text is
 in the `LICENSE` file.
 
+## Trademarks
+
+QLab is a trademark of Figure 53. Open Cue Player is an independent
+project, not affiliated with Figure 53.
+
 ## Credits
 
 Built with AI assistance. Idea, design, features and testing by JP Perreaux.
