@@ -6,6 +6,7 @@ Run from the project folder:   python -m tests.test_core
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -413,6 +414,16 @@ def test_osc_and_midi_bytes():
         bundle += len(m).to_bytes(4, "big") + m
     assert [a for a, _ in osc.decode(bundle)] == ["/go", "/stop"]
     assert osc.decode(b"garbage") == []
+    # hostile packets: a negative or oversized bundle size must not hang or crash
+    hdr = b"#bundle\0" + b"\0" * 8
+    assert osc.decode(hdr + struct.pack(">i", -4) + b"xxxx") == []
+    assert osc.decode(hdr + struct.pack(">i", 1000) + osc.encode("/go")) == []
+    deep = osc.encode("/go")
+    for _ in range(2000):
+        deep = hdr + struct.pack(">i", len(deep)) + deep
+    assert osc.decode(deep) == []
+    blob = osc._pad(b"/b") + osc._pad(b",bi") + struct.pack(">i", -8)
+    assert osc.decode(blob) == [("/b", [])]
     # MSC exactly as ETC's support article spells it: device 1, GO cue 1, list 2
     assert midi.to_hex(midi.msc(1, "go", "1", "2")) == "F0 7F 01 02 01 01 31 00 32 F7"
     assert midi.parse_msc(midi.msc(1, "go", "12.5", "3")) == (1, "go", "12.5", "3")

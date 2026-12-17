@@ -25,7 +25,6 @@ import math
 import os
 import struct
 import sys
-import tempfile
 import time
 import zlib
 
@@ -257,7 +256,10 @@ def _curve(x: float) -> float:
 
 def _black_png() -> str:
     """A small black image, shown to hold a black screen between cues."""
-    path = os.path.join(tempfile.gettempdir(), "opencue-black.png")
+    # In the app's own cache folder, not the shared temp folder, where another
+    # user of the computer could put a picture of their own under this name.
+    from opencue.media import cache_dir
+    path = str(cache_dir() / "opencue-black.png")
     if not os.path.exists(path):
         w = h = 16
 
