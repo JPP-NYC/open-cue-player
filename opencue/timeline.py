@@ -28,7 +28,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from opencue.waveform import C_MARKER, wave_pixmap
+from opencue import theme
+from opencue.waveform import wave_pixmap
 
 LABEL_W = 170
 RULER_H = 22
@@ -37,17 +38,7 @@ LANE_GAP = 4
 SNAP_PX = 8                           # how close (pixels) a dragged cue must come to snap
 EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
 
-C_BG = QColor("#15171c")
-C_LANE = QColor("#1c1f26")
-C_AUDIO = QColor("#2f6fb3")
-C_VIDEO = QColor("#7b5fb3")
-C_EVENT = QColor("#e0a33a")
-C_SEL = QColor("#f5c542")
-C_TEXT = QColor("#e6e9ef")
-C_DIM = QColor("#8a93a3")
-C_PLAY = QColor("#ff4d4d")
-C_CURSOR = QColor("#3ddc84")          # start point for ▶ Play (green, like the waveform)
-C_WAVE = QColor(214, 234, 255, 150)   # waveform drawn inside a bar
+# Colors come from the look (theme.py): tl_bg, tl_lane, tl_audio, tl_video, tl_event, tl_sel…
 GRAB = 6                              # px either side of the red line that grab it
 
 
@@ -335,23 +326,24 @@ class GroupTimeline(QWidget):
         if ln.peaks is None or ln.src is None or self.lane_h < 36:
             return None
         dur, start, end = ln.src
-        key = (id(ln.peaks), dur, start, end, int(r.width()), int(r.height()), ln.normalize)
+        key = (id(ln.peaks), dur, start, end, int(r.width()), int(r.height()), ln.normalize,
+               theme.version())
         hit = self._wave_cache.get(ln.cue_id)
         if hit is not None and hit[0] == key:
             return hit[1]
         if r.width() > 20000:                 # zoomed in very far: not worth a picture
             return None
         pm = wave_pixmap(ln.peaks, dur, start, end, int(r.width()), int(r.height()),
-                         C_WAVE, ln.normalize)
+                         theme.col("tl_wave"), ln.normalize)
         self._wave_cache[ln.cue_id] = (key, pm)
         return pm
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), C_BG)
+        p.fillRect(self.rect(), theme.col("tl_bg"))
         if not self.lanes:
-            p.setPen(C_DIM)
+            p.setPen(theme.col("dim"))
             p.drawText(self.visibleRegion().boundingRect(), Qt.AlignCenter, self.empty_text)
             return
         small = QFont(self.font())
@@ -361,7 +353,7 @@ class GroupTimeline(QWidget):
 
         # ruler
         p.setFont(small)
-        p.setPen(C_DIM)
+        p.setPen(theme.col("dim"))
         step = self._ruler_step()
         t = 0.0
         while self._x(t) <= self.width() - 4:
@@ -376,12 +368,12 @@ class GroupTimeline(QWidget):
         for i, ln in enumerate(self.lanes):
             r = self._bar(i, ln)
             lane = QRectF(0, r.top(), self.width(), self.lane_h)
-            p.fillRect(lane, C_LANE)
+            p.fillRect(lane, theme.col("tl_lane"))
             # delay line from GO (playlist: from the end of the cue above) to the cue
             gap = ln.delay - ln.base
             mid = r.center().y()
             if gap > 0.001:
-                p.setPen(QPen(C_DIM, 1, Qt.DashLine))
+                p.setPen(QPen(theme.col("dim"), 1, Qt.DashLine))
                 x0 = self._x(ln.base)
                 left = r.center().x() if ln.is_event else r.left()
                 p.drawLine(QPointF(x0, mid), QPointF(left - (7 if ln.is_event else 0), mid))
@@ -391,22 +383,22 @@ class GroupTimeline(QWidget):
             sel = ln.cue_id == self.selected
             if ln.is_event:                       # a moment: a diamond where it fires
                 x = r.center().x()
-                p.setPen(QPen(C_EVENT, 1, Qt.DotLine))
+                p.setPen(QPen(theme.col("tl_event"), 1, Qt.DotLine))
                 p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-                p.setPen(QPen(C_SEL, 2) if sel else QPen(C_BG, 1))
-                p.setBrush(C_EVENT)
+                p.setPen(QPen(theme.col("tl_sel"), 2) if sel else QPen(theme.col("tl_bg"), 1))
+                p.setBrush(theme.col("tl_event"))
                 d = min(8.0, self.lane_h / 2 - 2)
                 p.drawPolygon(QPolygonF([QPointF(x, mid - d), QPointF(x + d, mid),
                                          QPointF(x, mid + d), QPointF(x - d, mid)]))
                 p.setFont(small)
-                p.setPen(C_TEXT)
+                p.setPen(theme.col("text"))
                 what = "fires (MIDI)" if ln.kind == "midi" else "fires (network)"
                 p.drawText(QRectF(x + d + 4, r.top(), 160, self.lane_h),
                            Qt.AlignLeft | Qt.AlignVCenter, what)
                 continue
             # the bar
-            col = C_AUDIO if ln.kind == "audio" else C_VIDEO
-            p.setPen(QPen(C_SEL, 2) if sel else Qt.NoPen)
+            col = theme.col("tl_audio") if ln.kind == "audio" else theme.col("tl_video")
+            p.setPen(QPen(theme.col("tl_sel"), 2) if sel else Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(r, 4, 4)
             pm = self._wave_for(ln, r)
@@ -429,17 +421,18 @@ class GroupTimeline(QWidget):
                 if ln.length is not None and not (0 <= off <= ln.length):
                     continue
                 x = self._x(ln.delay + off)
-                p.setPen(QPen(C_MARKER, 1.5))
+                p.setPen(QPen(theme.col("marker"), 1.5))
                 p.drawLine(QPointF(x, r.top() + 1), QPointF(x, r.bottom() - 1))
                 if name and self.lane_h >= 36:
                     p.setFont(small)
+                    p.setPen(theme.col("tl_marker_text"))
                     p.drawText(QRectF(x + 3, r.top() + 1, 120, 14), Qt.AlignLeft | Qt.AlignVCenter,
                                name)
             if ln.length is None:                       # still image: runs until stopped
-                p.setPen(QPen(C_TEXT, 1, Qt.DotLine))
+                p.setPen(QPen(theme.col("text"), 1, Qt.DotLine))
                 p.drawLine(QPointF(r.right(), r.center().y()), QPointF(self.width() - 6, r.center().y()))
             p.setFont(small)
-            p.setPen(C_TEXT)
+            p.setPen(theme.col("tl_bar_text"))
             text = f"{ln.length:.1f} s" if ln.length is not None else "until stopped"
             if self.lane_h >= 36 and ln.length is not None:
                 hold = max(0.0, ln.length - ln.fade_in - ln.fade_out)
@@ -457,33 +450,33 @@ class GroupTimeline(QWidget):
                        p.fontMetrics().elidedText(text, Qt.ElideRight, int(r.width()) - 8))
 
         # the names column, drawn last so it stays readable over scrolled bars
-        p.fillRect(QRectF(lx, 0, LABEL_W - 4, self.height()), C_BG)
+        p.fillRect(QRectF(lx, 0, LABEL_W - 4, self.height()), theme.col("tl_bg"))
         p.setFont(small)
-        p.setPen(C_DIM)
+        p.setPen(theme.col("dim"))
         p.drawText(QRectF(lx + 8, 2, LABEL_W - 12, 18), Qt.AlignLeft | Qt.AlignVCenter, "GO →")
         p.setFont(self.font())
         for i, ln in enumerate(self.lanes):
             top = RULER_H + i * (self.lane_h + LANE_GAP)
-            p.fillRect(QRectF(lx, top, LABEL_W - 4, self.lane_h), C_LANE)
-            p.setPen(C_SEL if ln.cue_id == self.selected else C_TEXT)
+            p.fillRect(QRectF(lx, top, LABEL_W - 4, self.lane_h), theme.col("tl_lane"))
+            p.setPen(theme.col("tl_sel") if ln.cue_id == self.selected else theme.col("text"))
             p.drawText(QRectF(lx + 8, top, LABEL_W - 14, self.lane_h), Qt.AlignLeft | Qt.AlignVCenter,
                        p.fontMetrics().elidedText(ln.label, Qt.ElideRight, LABEL_W - 14))
 
         edge = lx + LABEL_W - 6                    # lines hidden behind the names column
         if self._snap_t is not None and self._drag is not None and self._x(self._snap_t) >= edge:
             x = self._x(self._snap_t)
-            p.setPen(QPen(C_MARKER, 1, Qt.DashLine))
+            p.setPen(QPen(theme.col("marker"), 1, Qt.DashLine))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
         if self.cursor is not None and self._x(self.cursor) >= edge:
             x = self._x(self.cursor)
-            p.setPen(QPen(C_CURSOR, 2))
+            p.setPen(QPen(theme.col("cursor"), 2))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
         play = self._seek if self._seek is not None else self.play_pos
         if play is not None and play >= 0 and self._x(play) >= edge:
             x = self._x(play)
-            p.setPen(QPen(C_PLAY, 2))
+            p.setPen(QPen(theme.col("playhead"), 2))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
-            p.setBrush(C_PLAY)                    # a handle on the ruler to grab
+            p.setBrush(theme.col("playhead"))                    # a handle on the ruler to grab
             p.setPen(Qt.NoPen)
             p.drawPolygon(QPolygonF([QPointF(x - 5, RULER_H - 9), QPointF(x + 5, RULER_H - 9),
                                      QPointF(x, RULER_H - 2)]))

@@ -524,6 +524,24 @@ def test_markers_and_pin_saved():
     print("ok  Markers and pin: saved in the show, cleaned up, named in Undo")
 
 
+def test_looks_complete():
+    from PySide6.QtGui import QColor
+    from opencue import theme
+    keys = set(theme.THEMES["dark"])
+    for look, colors in theme.THEMES.items():
+        assert set(colors) == keys, (look, keys ^ set(colors))
+        for role, value in colors.items():
+            if value:
+                assert QColor(value.split("/")[0]).isValid(), (look, role, value)
+    assert set(theme.LOOKS) == set(theme.THEMES)
+    fonts = {f.name for f in theme.FONT_DIR.glob("*.ttf")}
+    assert {"AtkinsonHyperlegible-Regular.ttf", "AtkinsonHyperlegible-Bold.ttf",
+            "AtkinsonHyperlegibleMono-Regular.ttf"} <= fonts, fonts
+    assert (theme.FONT_DIR / "OFL.txt").is_file()
+    assert theme.valid("nope") == "dark" and theme.valid_scale(160) == 150
+    print("ok  Looks: every look has every color, the High contrast fonts are there")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

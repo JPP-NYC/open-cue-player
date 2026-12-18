@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.14
+# Open Cue Player — prototype 0.15
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,7 +12,33 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## What's new in 0.14: markers, the playing strip, the Timeline window
+## What's new in 0.15: three looks, and a clearer top of the window
+
+- **Three looks**, picked in **View ▸ Look**, in File ▸ Settings, or with the
+  buttons at the right of the menu bar. The change is instant, even during
+  the show, and it's remembered.
+  - **Dark**: the usual look, tidied up. A cue that plays is blue, a cue that
+    fades out is orange, and the cue on standby is amber: colors that people
+    with color blindness can tell apart.
+  - **Booth**: nothing bright on the screen, so the operator's eyes stay used
+    to the dark. Amber text, dim GO and STOP.
+  - **High contrast**: black and white, thick borders, and Atkinson
+    Hyperlegible, a font made for people with low vision.
+- **Text size**: 100 % to 200 % (View ▸ Text Size, or **Ctrl+=** and
+  **Ctrl+-**). Everything grows, not just the cue list.
+- **NOW PLAYING and STANDBY**: the top of the window is now two boxes.
+  - **NOW PLAYING** (blue): the cue that is sounding, with the time left in
+    big numbers and its waveform as the progress bar, then the other cues
+    playing.
+  - **STANDBY** (amber): the cue GO fires next, its notes, and a line with
+    its type, output, length and fades.
+  - GO and STOP show their keys (Space, Esc). The tool buttons moved under
+    the two boxes.
+- **States in words, not only colors.** The Status column says
+  "▶ Playing", "↘ Fading out", "→ Standby", "○ Ready" or "⚠" and the problem,
+  so no one has to rely on telling colors apart. Playing rows are in bold.
+
+## What came in 0.14: markers, the playing strip, the Timeline window
 
 - **Markers on the waveform**
   ([issue #9](https://github.com/JPP-NYC/open-cue-player/issues/9)).
@@ -27,8 +53,8 @@ Linux is the most tested; the Mac and Windows versions are new (see
     cue's bar in group timelines.
 - **The playing strip**
   ([issue #10](https://github.com/JPP-NYC/open-cue-player/issues/10)).
-  Under NEXT, a slim waveform of the cue that is playing, with its red
-  playhead, its markers and the time left. After GO the cue list moves on,
+  At the top of the window (in the NOW PLAYING box since 0.15), a waveform of
+  the cue that is playing, with its playhead, its markers and the time left. After GO the cue list moves on,
   but the strip stays on the earliest cue still playing. Tick **Pin at top**
   in a cue's panel to keep that cue on the strip until it ends, whatever
   starts after it.
@@ -222,7 +248,7 @@ Linux is the most tested; the Mac and Windows versions are new (see
   unlocking, and it stays on if the app is restarted.
 - **Notes, colors and flags.**
   - **Notes** box at the bottom of the cue panel. The notes of the cue on
-    stand-by show under NEXT, and a ✎ in the list marks cues with notes
+    standby show in the STANDBY box, and a ✎ in the list marks cues with notes
     (hover the name to read them).
   - **Color** picker next to the name (or right-click ▸ Color, for several
     cues at once): a color strip at the start of the row.
@@ -476,6 +502,8 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Keep a black screen up between video cues:** off by default (the video
   window closes). Turn it on when a projector is in the room.
 - **Show video in a window:** for testing on one monitor.
+- **Look and Text size:** Dark, Booth or High contrast, and 100 % to 200 %.
+  Also in the View menu, which works in Show Mode too.
 
 ## Limits of this prototype
 
@@ -512,7 +540,7 @@ self-test lists what the player found:
 
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
-`tests.test_video_editor`, `tests.test_markers_timeline`, and
+`tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`, and
 `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
@@ -525,6 +553,10 @@ GPL-3.0 (GNU General Public License, version 3). Anyone may use, study,
 change and share Open Cue Player for free. Anyone who hands out a changed
 version must share its source code under the same license. The full text is
 in the `LICENSE` file.
+
+The High contrast look uses the Atkinson Hyperlegible fonts (Braille
+Institute of America), which come with the app under the SIL Open Font
+License 1.1: see `opencue/fonts/OFL.txt`.
 
 ## Trademarks
 
