@@ -12,12 +12,12 @@ from pathlib import Path
 
 from PySide6.QtCore import (QEvent, QModelIndex, QObject, QSettings, QSize, QStandardPaths,
                             Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeySequence, QPainter
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSplitter,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QKeySequenceEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
     QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
@@ -35,6 +35,7 @@ from opencue.model import (SHOW_EXT, Cue, Show, clean_markers, group_length, kin
 from opencue.timeline import GroupTimeline, Lane
 from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
+from opencue import theme
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
@@ -75,19 +76,20 @@ _SWATCHES: dict = {}
 
 def color_swatch(color: str):
     """A small colored square for menus and the color picker."""
-    if color not in _SWATCHES:
+    key = (color, theme.version())
+    if key not in _SWATCHES:
         from PySide6.QtGui import QIcon, QPixmap
         pm = QPixmap(14, 14)
         hexc = CUE_COLORS.get(color, ("", None))[1]
         pm.fill(QColor(hexc) if hexc else Qt.GlobalColor.transparent)
         if not hexc:
             p = QPainter(pm)
-            p.setPen(QColor("#8a93a3"))
+            p.setPen(theme.col("dim"))
             p.drawRect(0, 0, 13, 13)
             p.drawLine(2, 11, 11, 2)
             p.end()
-        _SWATCHES[color] = QIcon(pm)
-    return _SWATCHES[color]
+        _SWATCHES[key] = QIcon(pm)
+    return _SWATCHES[key]
 
 
 def control_auto_name(cue, show=None) -> str:
@@ -109,15 +111,16 @@ _TOOL_ICONS: dict = {}
 
 def tool_icon(name: str):
     """Small line icons for the tool row under GO / STOP."""
-    if name in _TOOL_ICONS:
-        return _TOOL_ICONS[name]
+    key = (name, theme.version())
+    if key in _TOOL_ICONS:
+        return _TOOL_ICONS[key]
     from PySide6.QtCore import QPointF, QRectF
     from PySide6.QtGui import QIcon, QPen, QPixmap, QPolygonF
     pm = QPixmap(22, 22)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    fg = QColor("#d7dce4")
+    fg = theme.col("icon")
     pen = QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -128,7 +131,7 @@ def tool_icon(name: str):
         p.drawEllipse(QPointF(17, 17), 2.6, 2.0)
         p.drawLine(QPointF(19.4, 17), QPointF(19.4, 9))
     elif name == "stop":                    # red square
-        p.setPen(QPen(QColor("#ef5350"), 2.2))
+        p.setPen(QPen(theme.col("icon_stop"), 2.2))
         p.drawRoundedRect(QRectF(5, 5, 12, 12), 2, 2)
     elif name == "fade":                    # a level line ramping down
         p.drawPolyline(QPolygonF([QPointF(3, 6), QPointF(8, 6), QPointF(15, 15), QPointF(19, 15)]))
@@ -207,7 +210,7 @@ def tool_icon(name: str):
     elif name == "check":                   # clipboard with a tick
         p.drawRoundedRect(QRectF(4.5, 4, 13, 15.5), 1.5, 1.5)
         p.drawLine(QPointF(8.5, 3), QPointF(13.5, 3))
-        p.setPen(QPen(QColor("#7ee08a"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(theme.col("ok"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPolyline(QPolygonF([QPointF(7.5, 12), QPointF(10, 14.5), QPointF(14.5, 9)]))
     elif name == "settings":                # gear
         import math
@@ -218,11 +221,11 @@ def tool_icon(name: str):
             cx, cy = 11 + 7.2 * math.cos(a), 11 + 7.2 * math.sin(a)
             p.drawEllipse(QPointF(cx, cy), 2.1, 2.1)
         p.drawEllipse(QPointF(11, 11), 6.4, 6.4)
-        p.setBrush(QColor("#23262d"))
+        p.setBrush(theme.col("window"))
         p.drawEllipse(QPointF(11, 11), 2.6, 2.6)
     p.end()
-    _TOOL_ICONS[name] = QIcon(pm)
-    return _TOOL_ICONS[name]
+    _TOOL_ICONS[key] = QIcon(pm)
+    return _TOOL_ICONS[key]
 
 
 # GO key choices: setting value -> (label, Qt keys, mpv key names)
@@ -243,8 +246,9 @@ _THEN_ICONS: dict = {}
 
 def then_icon(mode: str):
     """● just this cue,  ↓ start the next when done,  ⇊ start the next together."""
-    if mode in _THEN_ICONS:
-        return _THEN_ICONS[mode]
+    key = (mode, theme.version())
+    if key in _THEN_ICONS:
+        return _THEN_ICONS[key]
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QIcon, QPen, QPixmap, QPolygonF
     size = 20
@@ -254,10 +258,10 @@ def then_icon(mode: str):
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     if mode == "none":
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#43a047"))
+        p.setBrush(theme.col("then_none"))
         p.drawEllipse(QPointF(10, 10), 5.5, 5.5)
     else:
-        col = QColor("#f5c542") if mode == "follow" else QColor("#5aa9e6")
+        col = theme.col("then_follow") if mode == "follow" else theme.col("then_cont")
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(col)
 
@@ -273,8 +277,8 @@ def then_icon(mode: str):
             arrow(2, 11, shaft=False)
             arrow(10, 19, shaft=False)
     p.end()
-    _THEN_ICONS[mode] = QIcon(pm)
-    return _THEN_ICONS[mode]
+    _THEN_ICONS[key] = QIcon(pm)
+    return _THEN_ICONS[key]
 
 
 def screen_choices() -> list[tuple[str, int]]:
@@ -284,11 +288,21 @@ def screen_choices() -> list[tuple[str, int]]:
         out.append((f"Screen {i + 1}: {sc.name()} ({g.width()}×{g.height()})", i))
     return out
 
-ROW_PLAYING = QColor("#1e5631")
-ROW_STOPPING = QColor("#5a4a12")
-ROW_AUDITION = QColor("#3b2a55")      # playing to the audition output (headphones)
-TXT_ERROR = QColor("#ff6b6b")
-TXT_DIM = QColor("#8a93a3")
+# status text kinds (colors come from the look: theme.py)
+TXT_ERROR = "error"
+TXT_DIM = "dim"
+
+
+def set_role(widget, role: str) -> None:
+    """Color a label by its role in the look (dim, faint, error, warn, ok); "" = normal text."""
+    widget.setProperty("role", role)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
+def tint(role: str, text: str) -> str:
+    """Rich text in one of the look's colors."""
+    return f"<span style='color:{theme.hx(role)}'>{text}</span>"
 
 
 def data_dir() -> Path:
@@ -359,6 +373,10 @@ class Settings:
                         lambda s, v: s.q.setValue("audio/audition", v))
     show_mode = property(lambda s: s._get("show/show_mode", False, bool),
                          lambda s, v: s.q.setValue("show/show_mode", v))
+    look = property(lambda s: theme.valid(s._get("look/theme", "dark", str)),
+                    lambda s, v: s.q.setValue("look/theme", v))
+    text_scale = property(lambda s: theme.valid_scale(s._get("look/text_scale", 100, int)),
+                          lambda s, v: s.q.setValue("look/text_scale", int(v)))
 
     @property
     def go_key(self) -> str:
@@ -377,8 +395,20 @@ class Settings:
                         lambda s, v: s.q.setValue("audio/channels", v))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
-    video_windowed = property(lambda s: s._get("video/windowed", len(QApplication.screens()) < 2, bool),
-                              lambda s, v: s.q.setValue("video/windowed", v))
+    @property
+    def video_windowed(self) -> bool:
+        """Video in a window (for testing). Automatic until the user ticks or unticks it
+        in Settings: a window with one monitor, full screen as soon as there are two.
+        (Before 0.15 the box was saved with every OK, so an old "on" from a time with one
+        monitor stuck after a projector was plugged in: those old values are ignored.)"""
+        if self._get("video/windowed_chosen", False, bool):
+            return self._get("video/windowed", False, bool)
+        return len(QApplication.screens()) < 2
+
+    @video_windowed.setter
+    def video_windowed(self, v):
+        self.q.setValue("video/windowed", bool(v))
+        self.q.setValue("video/windowed_chosen", True)
     video_screen = property(lambda s: s._get("video/screen", 1 if len(QApplication.screens()) > 1 else 0, int),
                             lambda s, v: s.q.setValue("video/screen", v))
 
@@ -557,12 +587,19 @@ class CueTree(QTreeWidget):
         h = self.header()
         h.setStretchLastSection(True)
         h.setSectionResizeMode(C_NAME, QHeaderView.ResizeMode.Stretch)
-        for col, w in ((C_PLAYHEAD, 28), (C_NUM, 50), (C_THEN, 100), (C_TYPE, 60), (C_OUT, 70), (C_LEN, 70),
-                       (C_FI, 70), (C_FO, 70), (C_LEVEL, 70), (C_STATUS, 170)):
-            self.setColumnWidth(col, w)
-        f = self.font()
-        f.setPointSizeF(f.pointSizeF() + 1.5)
-        self.setFont(f)
+        self.restyle()
+
+    COL_WIDTHS = ((C_PLAYHEAD, 28), (C_NUM, 50), (C_THEN, 84), (C_TYPE, 62), (C_OUT, 64), (C_LEN, 70),
+                  (C_FI, 68), (C_FO, 74), (C_LEVEL, 64), (C_STATUS, 200))
+
+    def restyle(self):
+        """The look's text size: a bigger font, wider columns."""
+        self.setFont(theme.font(1.5))
+        if getattr(self, "_widths_at", None) != theme.scale():
+            self._widths_at = theme.scale()
+            grow = 0.4 + 0.6 * theme.scale() / 100     # short numbers: less room than the words
+            for col, w in self.COL_WIDTHS:
+                self.setColumnWidth(col, theme.px(w) if col == C_STATUS else int(w * grow))
 
     @staticmethod
     def is_group_item(item) -> bool:
@@ -666,7 +703,7 @@ class JumpDialog(QDialog):
         self.field.setPlaceholderText("cue number or part of a name")
         self.field.setMinimumWidth(240)
         self.info = QLabel("")
-        self.info.setStyleSheet("color:#8a93a3;")
+        set_role(self.info, "dim")
         self.standby_btn = QPushButton("Stand by  (Enter)")
         self.play_btn = QPushButton("▶ Play now  (Shift+Enter)")
         lay = QVBoxLayout(self)
@@ -711,7 +748,12 @@ class Meter(QWidget):
 
     def set_channels(self, n: int):
         self.levels = [0.0] * n
-        self.setFixedSize(4 + n * (self.BAR + self.GAP), 96)
+        self.restyle()
+
+    def restyle(self):
+        n = len(self.levels)
+        self.setFixedWidth(theme.px(12) + n * theme.px(self.BAR + self.GAP))
+        self.setMinimumHeight(theme.px(84))
         self.update()
 
     def set_levels(self, peaks):
@@ -724,34 +766,65 @@ class Meter(QWidget):
         self.update()
 
     def paintEvent(self, _e):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPen
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#101216"))
-        f = p.font()
-        f.setPointSizeF(6.5)
-        p.setFont(f)
-        top, bottom = 2, self.height() - 12
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bw = theme.line()
+        p.setPen(QPen(theme.col("border"), bw))
+        p.setBrush(theme.col("m_bg"))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(bw / 2, bw / 2, -bw / 2, -bw / 2), 8, 8)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setFont(theme.font(size=7))
+        fh = p.fontMetrics().height()
+        bar, gap = theme.px(self.BAR), theme.px(self.GAP)
+        top, bottom = theme.px(10), self.height() - fh - theme.px(8)
         for i, lv in enumerate(self.levels):
-            x = 2 + i * (self.BAR + self.GAP)
+            x = theme.px(6) + i * (bar + gap)
+            p.fillRect(x, top, bar, bottom - top, theme.col("m_track"))
             h = int((bottom - top) * lv)
-            col = QColor("#43a047") if lv < 0.85 else (QColor("#fdd835") if lv < 0.98 else QColor("#e53935"))
-            p.fillRect(x, bottom - h, self.BAR, h, col)
-            p.setPen(QColor("#8a93a3"))
-            p.drawText(x - 2, bottom + 1, self.BAR + 4, 11, Qt.AlignmentFlag.AlignCenter, str(i + 1))
+            col = theme.col("m_ok" if lv < 0.85 else "m_hot" if lv < 0.98 else "m_clip")
+            p.fillRect(x, bottom - h, bar, h, col)
+            p.setPen(theme.col("dim"))
+            p.drawText(x - 3, bottom + 2, bar + 6, fh, Qt.AlignmentFlag.AlignCenter, str(i + 1))
 
 
-def big_button(text, color, tip):
-    b = QPushButton(text)
-    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)          # Space must never "click" a button
-    b.setMinimumSize(130, 84)
-    b.setToolTip(tip)
-    f = b.font()
-    f.setPointSize(22)
-    f.setBold(True)
-    b.setFont(f)
-    b.setStyleSheet(
-        f"QPushButton {{ background:{color}; color:white; border-radius:8px; }}"
-        f"QPushButton:pressed {{ background:#222; }}")
-    return b
+class BigButton(QPushButton):
+    """GO and STOP: the word, big, with its key underneath. Colors: theme.py (goBtn, stopBtn)."""
+
+    def __init__(self, text: str, name: str, tip: str, width: int):
+        super().__init__()
+        self.setObjectName(name)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)          # Space must never "click" a button
+        self.setToolTip(tip)
+        self.setAccessibleName(text)
+        self.base_width = width
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(0)
+        self.word = QLabel(text)
+        self.key = QLabel("")
+        for lab in (self.word, self.key):
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        lay.addStretch()
+        lay.addWidget(self.word)
+        lay.addWidget(self.key)
+        lay.addStretch()
+        self.key.hide()
+        self.restyle()
+
+    def set_key(self, key: str) -> None:
+        self.key.setText(key)
+        self.key.setVisible(bool(key))
+
+    def restyle(self) -> None:
+        self.word.setFont(theme.font(size=24, bold=True))
+        self.key.setFont(theme.font(-0.5))
+        grow = 0.5 + theme.scale() / 200              # half as fast as the text
+        self.setFixedWidth(int(self.base_width * grow))
+        self.setMinimumHeight(theme.px(84))
 
 
 class Inspector(QFrame):
@@ -781,15 +854,14 @@ class Inspector(QFrame):
         self.flag_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.flag_btn.setToolTip("Flag this cue to come back to it later\n"
                                  "(Show ▸ Check Show lists the flagged cues)")
-        self.flag_btn.setStyleSheet("QToolButton { font-size: 15px; padding: 0 6px; }"
-                                    "QToolButton:checked { color: #ffb74d; background: #4a3a1a; }")
+        self.flag_btn.setObjectName("flagBtn")
         self.notes = QPlainTextEdit()
         self.notes.setPlaceholderText("Notes for this cue: what to watch for, who calls it… "
-                                      "(shown under NEXT when this cue is on stand-by)")
+                                      "(shown in the STANDBY box when this cue is next)")
         self.notes.setMaximumHeight(52)
         self.notes.setTabChangesFocus(True)
         self.file_label = QLabel()
-        self.file_label.setStyleSheet("color:#8a93a3")
+        set_role(self.file_label, "dim")
         self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.replace_btn = QPushButton("Replace file…")
 
@@ -856,14 +928,14 @@ class Inspector(QFrame):
             "                (with ↓: when this cue ends by itself; until then GO\n"
             "                 still fires the next cue in the list)")
         self.goto_info = QLabel("")
-        self.goto_info.setStyleSheet("color:#8a93a3;")
+        set_role(self.goto_info, "dim")
         self.stop_target = QLineEdit()
         self.stop_target.setPlaceholderText("everything")
         self.stop_target.setFixedWidth(90)
         self.stop_target.setToolTip("Leave empty to stop everything that is playing,\n"
                                     "or type a cue number to stop just that cue (or group).")
         self.stop_info = QLabel("")
-        self.stop_info.setStyleSheet("color:#8a93a3;")
+        set_role(self.stop_info, "dim")
         self.stop_row = QWidget()
         sr = QHBoxLayout(self.stop_row)
         sr.setContentsMargins(0, 0, 0, 0)
@@ -967,7 +1039,7 @@ class Inspector(QFrame):
                                "Alt if you like).\nThat key then fires this cue, wherever the GO "
                                "marker is.")
         self.midi_trig = QLabel("—")
-        self.midi_trig.setStyleSheet("color:#8a93a3;")
+        set_role(self.midi_trig, "dim")
         self.learn_btn = QPushButton("Learn")
         self.learn_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.learn_btn.setToolTip("Click, then play the note / press the pad or button on your MIDI "
@@ -1011,7 +1083,7 @@ class Inspector(QFrame):
         self.shuffle_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.shuffle_box.setToolTip("Play the cues in a random order (a new order each time round)")
         self.group_info = QLabel("")
-        self.group_info.setStyleSheet("color:#8a93a3;")
+        set_role(self.group_info, "dim")
         self.group_row = QWidget()
         gr = QHBoxLayout(self.group_row)
         gr.setContentsMargins(0, 0, 0, 0)
@@ -1034,6 +1106,24 @@ class Inspector(QFrame):
         self.route_all = QPushButton("Use for all audio cues")
 
         self.wave = WaveformView()
+        self.zoom_out_btn = QToolButton()
+        self.zoom_out_btn.setText("−")
+        self.zoom_out_btn.setToolTip("Zoom out (Ctrl+wheel on the waveform)")
+        self.zoom_in_btn = QToolButton()
+        self.zoom_in_btn.setText("+")
+        self.zoom_in_btn.setToolTip("Zoom in, around the green point (Ctrl+wheel: around the mouse).\n"
+                                    "When zoomed in, the wheel moves along the file.")
+        self.zoom_fit_btn = QToolButton()
+        self.zoom_fit_btn.setText("Fit")
+        self.zoom_fit_btn.setToolTip("Show the whole file")
+        self.zoom_label = QLabel("Whole file")
+        set_role(self.zoom_label, "dim")
+        for b in (self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.zoom_out_btn.clicked.connect(lambda: self.wave.zoom_by(1 / 1.6))
+        self.zoom_in_btn.clicked.connect(lambda: self.wave.zoom_by(1.6))
+        self.zoom_fit_btn.clicked.connect(self.wave.fit)
+        self.wave.viewChanged.connect(self._view_changed)
         self.timeline = GroupTimeline()
         tl_scroll = QScrollArea()
         tl_scroll.setWidgetResizable(True)
@@ -1042,10 +1132,10 @@ class Inspector(QFrame):
         self.preview = QLabel()
         self.preview.setFixedSize(256, 144)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setStyleSheet("background:#0b0c0f; color:#8a93a3; border-radius:3px;")
+        self.preview.setObjectName("preview")
         self.preview.setToolTip("The frame at the green point (or at the start marker)")
         self.preview_caption = QLabel("")
-        self.preview_caption.setStyleSheet("color:#8a93a3;")
+        set_role(self.preview_caption, "dim")
         self.preview_caption.setWordWrap(True)
         self.preview_caption.setFixedWidth(256)
         self.preview_box = QWidget()
@@ -1102,7 +1192,12 @@ class Inspector(QFrame):
         cf.addWidget(self.color)
         cf.addWidget(self.flag_btn)
         g.addLayout(cf, 0, 6)
-        g.addWidget(self.file_label, 1, 0, 1, 6)
+        fr = QHBoxLayout()
+        fr.setSpacing(4)
+        fr.addWidget(self.file_label, 1)
+        for w_ in (self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn, self.zoom_label):
+            fr.addWidget(w_)
+        g.addLayout(fr, 1, 0, 1, 6)
         g.addWidget(self.replace_btn, 1, 6)
         g.addWidget(self.stop_row, 1, 0, 1, 7)
         g.addWidget(self.send_row, 1, 0, 1, 7)
@@ -1169,7 +1264,8 @@ class Inspector(QFrame):
                            self.route_all, self.lbl_start, self.start, self.lbl_end, self.end,
                            self.reset_btn, self.lbl_fi, self.fade_in, self.lbl_fo,
                            self.fade_out, self.lbl_delay, self.delay, self.marker_btn,
-                           self.pin_box]
+                           self.pin_box, self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn,
+                           self.zoom_label]
 
         self.group_mode.activated.connect(self._group_opts_changed)
         self.net_dev.activated.connect(self._net_dev_changed)
@@ -1312,12 +1408,12 @@ class Inspector(QFrame):
             self.midi_hex.setVisible(m == "hex")
         what, err = self.main._send_preview(c)
         if err:
-            self.send_info.setText(f"<span style='color:#ff8a80'>{err}</span>")
+            self.send_info.setText(tint("error", err))
         else:
             where = ""
             if c.kind == "midi":
                 where = "" if self.main.settings.midi_out else \
-                    "  <span style='color:#ffb74d'>(no MIDI output chosen yet: File ▸ Settings)</span>"
+                    "  " + tint("warn", "(no MIDI output chosen yet: File ▸ Settings)")
             elif (dev := self._device()) is not None:
                 where = f"  ({dev.get('host')}:{dev.get('port')})"
             self.send_info.setText(f"Sends <b>{what}</b>{where}")
@@ -1434,11 +1530,11 @@ class Inspector(QFrame):
         if c.is_fade:
             lvl = "silence" if c.fade_level <= -60 else f"{c.fade_level:g} dB"
             if not t:
-                self.stop_info.setText("<span style='color:#ff8a80'>Type the number of the cue to fade</span>")
+                self.stop_info.setText(tint("error", "Type the number of the cue to fade"))
                 return
             target = self.main.find_cue(t, numbers_only=True)
             if target is None or not (target.has_media or target.is_group):
-                self.stop_info.setText(f"<span style='color:#ff8a80'>No cue {t} to fade</span>")
+                self.stop_info.setText(tint("error", f"No cue {t} to fade"))
             else:
                 self.stop_info.setText(f"→ {target.number}  {target.name}: to {lvl} over {c.fade_out:g} s")
             return
@@ -1447,7 +1543,7 @@ class Inspector(QFrame):
             return
         target = self.main.find_cue(t, numbers_only=True)
         if target is None:
-            self.stop_info.setText(f"<span style='color:#ff8a80'>No cue {t}</span>")
+            self.stop_info.setText(tint("error", f"No cue {t}"))
         else:
             self.stop_info.setText(f"→ {target.number}  {target.name}  ({fade})")
 
@@ -1480,8 +1576,8 @@ class Inspector(QFrame):
             return
         target = self.main.find_cue(t, numbers_only=True)
         if target is None:
-            self.goto_info.setText(f"<span style='color:#ff8a80'>No cue {t}: "
-                                   "the show would continue with the next cue</span>")
+            self.goto_info.setText(tint("error", f"No cue {t}: "
+                                        "the show would continue with the next cue"))
         elif self.cue is not None and target is self.cue:
             self.goto_info.setText("→ this cue again (with ↓ it loops until stopped)")
         else:
@@ -1833,6 +1929,23 @@ class Inspector(QFrame):
 
     # ---------------------------------------------------------------- load
 
+    def _view_changed(self, v0: float, v1: float):
+        z = self.wave.zoom
+        if z <= 1.001:
+            self.zoom_label.setText("Whole file")
+        else:
+            self.zoom_label.setText(f"×{z:.1f}   {fmt_time(v0).split('.')[0]}–{fmt_time(v1).split('.')[0]}")
+
+    def restyle(self):
+        """A new look: redraw the icons in the color and Then menus, and the pictures."""
+        for i in range(self.color.count()):
+            self.color.setItemIcon(i, color_swatch(self.color.itemData(i)))
+        for i in range(self.then_combo.count()):
+            self.then_combo.setItemIcon(i, then_icon(self.then_combo.itemData(i)))
+        self.flag_btn.setFont(theme.font(3))
+        self.wave.update()
+        self.timeline.update()
+
     def set_cue(self, cue: Cue | None):
         self._set_cue(cue)
         self._loading = True
@@ -1996,7 +2109,7 @@ class Inspector(QFrame):
         if cue.kind == "audio":
             if state == "ready":
                 a = mm.audio[cue.path]
-                self.wave.set_audio(a.peaks, a.duration)
+                self.wave.set_audio(a.peaks, a.duration, a.wave, a.data, a.rate)
                 self._push_wave()
             elif state == "error":
                 self.wave.clear(f"Can't use this file: {mm.errors.get(cue.path, '')}")
@@ -2103,6 +2216,27 @@ class SettingsDialog(QDialog):
         self.s = settings
         form = QFormLayout(self)
 
+        self.look = QComboBox()
+        for key, label in theme.LOOKS.items():
+            self.look.addItem(label, key)
+        self.look.setCurrentIndex(max(0, self.look.findData(settings.look)))
+        self.look.setToolTip("Dark: the usual look.\n"
+                             "Booth: nothing bright on screen, for a dark booth.\n"
+                             "High contrast: black and white, thick borders, an easy-to-read font.\n"
+                             "Also in the View menu (and at the right of the menu bar).")
+        self.text_size = QComboBox()
+        for pct in theme.TEXT_SIZES:
+            self.text_size.addItem(f"{pct} %", pct)
+        self.text_size.setCurrentIndex(max(0, self.text_size.findData(settings.text_scale)))
+        self.text_size.setToolTip("Makes all the text bigger: View ▸ Bigger Text (Ctrl+=) or "
+                                  "Smaller Text (Ctrl+-) do the same")
+        look_row = QHBoxLayout()
+        look_row.addWidget(self.look, 1)
+        look_row.addSpacing(12)
+        look_row.addWidget(QLabel("Text size"))
+        look_row.addWidget(self.text_size)
+        form.addRow("Look", look_row)
+
         self.device = QComboBox()
         self.device.addItem("System default", "")
         sd = get_sd()
@@ -2203,8 +2337,12 @@ class SettingsDialog(QDialog):
                                     "(with a projector, so the audience never sees the desktop)")
         self.keep_black.setChecked(settings.video_keep_black)
         form.addRow("Video", self.keep_black)
-        self.windowed = QCheckBox("Show video in a window instead of full screen (for testing)")
+        self.windowed = QCheckBox("Show video in a window instead of full screen (for testing;\n"
+                                  "the Screen picked for each cue is used only in full screen)")
         self.windowed.setChecked(settings.video_windowed)
+        self.windowed.setToolTip("Off by itself as soon as a second screen is connected, on with a\n"
+                                 "single monitor (so the video doesn't cover the cue list), until\n"
+                                 "you change it here.")
         form.addRow("", self.windowed)
 
         self.cache_btn = QPushButton("Clear decoded-audio cache")
@@ -2280,7 +2418,7 @@ class SettingsDialog(QDialog):
                       f"Show Control ▸ OSC): OSC TX on, TX IP {ip}, TX port = the port above.")
         hint.setTextFormat(Qt.TextFormat.RichText)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8a93a3;")
+        set_role(hint, "dim")
         form.addRow("", hint)
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -2309,6 +2447,9 @@ class SettingsDialog(QDialog):
     def apply(self) -> tuple[bool, bool]:
         """Save; return (audio_changed, rate_changed)."""
         s = self.s
+        look = (self.look.currentData(), self.text_size.currentData())
+        self.look_changed = (s.look, s.text_scale) != look
+        s.look, s.text_scale = look
         old = (s.audio_device, s.rate, s.blocksize, s.channels)
         self.audition_changed = s.audition != (self.audition.currentData() or "")
         s.audio_device = self.device.currentData()
@@ -2322,7 +2463,8 @@ class SettingsDialog(QDialog):
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
         s.video_keep_black = self.keep_black.isChecked()
-        s.video_windowed = self.windowed.isChecked()
+        if self.windowed.isChecked() != s.video_windowed:    # only a real change is kept
+            s.video_windowed = self.windowed.isChecked()
         before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
         s.midi_in = self.midi_in.currentData() or ""
         s.midi_out = self.midi_out.currentData() or ""
@@ -2368,7 +2510,7 @@ class NetworkDialog(QDialog):
             "<b>Eos</b>: Setup ▸ System ▸ Show Control ▸ OSC: OSC RX on, and the RX port here (often 8000). "
             "<b>X32 / M32</b>: port 10023. <b>Wing</b>: port 2223, with a show open on the console.")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#8a93a3;")
+        set_role(tip, "dim")
         v.addWidget(tip)
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
@@ -2473,7 +2615,7 @@ class NetworkDialog(QDialog):
             return
         d = self._row(r)
         if not d["host"]:
-            self.result.setText("<span style='color:#ff8a80'>Type its IP address first.</span>")
+            self.result.setText(tint("error", "Type its IP address first."))
             return
         msgs = showcontrol.test_message(d)
         if not msgs:
@@ -2483,22 +2625,22 @@ class NetworkDialog(QDialog):
             reply = osc.send(d["host"], d["port"], msgs,
                              wait_reply=1.0 if d["type"] in ("x32", "wing") else 0.0)
         except OSError as e:
-            self.result.setText(f"<span style='color:#ff8a80'>Can't send: {e.strerror or e}</span>")
+            self.result.setText(tint("error", f"Can't send: {e.strerror or e}"))
             return
         if d["type"] == "eos":
             self.result.setText("Sent /eos/ping. Eos only answers to its own OSC TX address; "
                                 "check its diagnostics tab to see it arrive.")
         elif reply:
-            self.result.setText(f"<span style='color:#7ee08a'>✓ {d['name']} answered.</span>")
+            self.result.setText(tint("ok", f"✓ {d['name']} answered."))
         else:
-            self.result.setText("<span style='color:#ff8a80'>No answer: check the IP address, the "
-                                "port, and that this computer is on the same network.</span>")
+            self.result.setText(tint("error", "No answer: check the IP address, the "
+                                     "port, and that this computer is on the same network."))
 
     def _ok(self):
         for r in range(self.table.rowCount()):
             host = self.table.item(r, 2).text().strip()
             if host and not re.fullmatch(r"[A-Za-z0-9.\-:]+", host):
-                self.result.setText(f"<span style='color:#ff8a80'>“{host}” isn't an IP address.</span>")
+                self.result.setText(tint("error", f"“{host}” isn't an IP address."))
                 return
         self.accept()
 
@@ -2536,7 +2678,7 @@ class CheckDialog(QDialog):
         v.addWidget(self.list, 1)
         hint = QLabel("Double-click a line to select that cue.  ✖ will go wrong in the show  ·  "
                       "⚠ worth checking  ·  ⚑ flagged by you")
-        hint.setStyleSheet("color:#8a93a3;")
+        set_role(hint, "dim")
         v.addWidget(hint)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         again = bb.addButton("Check Again", QDialogButtonBox.ButtonRole.ActionRole)
@@ -2551,7 +2693,7 @@ class CheckDialog(QDialog):
         for p in probs:
             err = p.severity == "error"
             it = QTreeWidgetItem(["✖" if err else "⚠", p.where, p.text])
-            it.setForeground(0, QBrush(QColor("#ff6b6b" if err else "#ffb74d")))
+            it.setForeground(0, QBrush(theme.col("error" if err else "warn")))
             it.setToolTip(2, p.text)
             it.setData(0, ROLE_ID, p.cue_id)
             self.list.addTopLevelItem(it)
@@ -2559,24 +2701,24 @@ class CheckDialog(QDialog):
             note = c.notes.strip().splitlines()[0] if c.notes.strip() else ""
             it = QTreeWidgetItem(["⚑", f"{c.number}  {c.name}".strip(),
                                   "Flagged" + (f": {note}" if note else "")])
-            it.setForeground(0, QBrush(QColor("#ffb74d")))
+            it.setForeground(0, QBrush(theme.col("warn")))
             it.setData(0, ROLE_ID, c.id)
             self.list.addTopLevelItem(it)
         errs = sum(p.severity == "error" for p in probs)
         warns = len(probs) - errs
         if not probs:
-            text, color = "✓ No problems found.", "#7ee08a"
+            text, color = "✓ No problems found.", "ok"
         else:
             parts = []
             if errs:
                 parts.append(f"{errs} problem{'s' if errs > 1 else ''} that will go wrong in the show")
             if warns:
                 parts.append(f"{warns} thing{'s' if warns > 1 else ''} worth checking")
-            text, color = ", ".join(parts) + ".", "#ff6b6b" if errs else "#ffb74d"
+            text, color = ", ".join(parts) + ".", "error" if errs else "warn"
         if flagged:
             text += f"   {len(flagged)} flagged cue{'s' if len(flagged) > 1 else ''}."
         self.summary.setText(text)
-        self.summary.setStyleSheet(f"color:{color};")
+        set_role(self.summary, color)
 
     def _go(self, item, _col=0):
         cid = item.data(0, ROLE_ID)
@@ -2644,9 +2786,12 @@ class MainWindow(QMainWindow):
         self.video.cueEnded.connect(self._video_closed)
         self.video.blackChanged.connect(lambda on: self.black_act.setChecked(on))
 
+        if theme.version() == 0:                 # started without app.apply_look (a script)
+            theme.apply(QApplication.instance(), settings.look, settings.text_scale)
         self._build_ui()
         self._build_menus()
         self._build_tools()
+        self._restyle()
         self._apply_go_key()
         self._update_banner()
         self._apply_show_mode()
@@ -2748,7 +2893,8 @@ class MainWindow(QMainWindow):
         label = GO_KEYS[self.settings.go_key][0].split(" (")[0]
         self.go_btn.setToolTip(f"Fire the next cue ({label}).\n"
                                f"Shift+click or Shift+{label}: fade out what's playing and GO.")
-        self.next_caption.setText(f"NEXT  ({label} = GO  ·  Shift+{label} = Fade & GO)")
+        self.next_caption.setText(f"{label} = GO  ·  Shift+{label} = Fade & GO")
+        self.go_btn.set_key(label)
         self.go_act.setText(f"GO\t{label}")
         self.fade_go_act.setText(f"Fade && GO\tShift+{label}")
         self._configure_video()
@@ -2766,59 +2912,85 @@ class MainWindow(QMainWindow):
 
         self.banner = QLabel()
         self.banner.setWordWrap(True)
-        self.banner.setStyleSheet("background:#7f1d1d; color:white; padding:6px; border-radius:4px;")
+        self.banner.setObjectName("banner")
         self.banner.hide()
         v.addWidget(self.banner)
 
         top = QHBoxLayout()
-        self.go_btn = big_button("GO", "#2e7d32", "Fire the next cue")
-        self.stop_btn = big_button("STOP", "#b71c1c", "Stop everything with a fade (Esc). Press Esc twice to stop instantly.")
+        top.setSpacing(10)
+        self.go_btn = BigButton("GO", "goBtn", "Fire the next cue", 190)
+        self.stop_btn = BigButton("STOP", "stopBtn", "Stop everything with a fade (Esc). "
+                                  "Press Esc twice to stop instantly.", 140)
+        self.stop_btn.set_key("Esc")
         self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
-        left = QVBoxLayout()
-        left.setSpacing(6)
-        gs = QHBoxLayout()
-        gs.addWidget(self.go_btn)
-        gs.addWidget(self.stop_btn)
-        left.addLayout(gs)
-        self.tools_row = QHBoxLayout()          # filled in by _build_tools()
-        self.tools_row.setSpacing(2)
-        left.addLayout(self.tools_row)
-        top.addLayout(left)
+        top.addWidget(self.go_btn)
+        top.addWidget(self.stop_btn)
 
-        info = QVBoxLayout()
-        nl = QLabel("NEXT")
-        self.next_caption = nl
-        nl.setStyleSheet("color:#8a93a3; font-weight:bold;")
-        self.next_label = QLabel("—")
-        f = self.next_label.font()
-        f.setPointSize(20)
-        f.setBold(True)
-        self.next_label.setFont(f)
+        # NOW PLAYING: the cue still sounding (the playing strip), then the others
+        self.now_box = QFrame()
+        self.now_box.setObjectName("nowBox")
+        nb = QVBoxLayout(self.now_box)
+        nb.setContentsMargins(14, 8, 14, 10)
+        nb.setSpacing(4)
+        self.now_caption = QLabel("▶  NOW PLAYING")
+        self.now_caption.setObjectName("nowCap")
+        self.playing_strip = PlayingStrip()
         self.running_label = QLabel("")
-        self.running_label.setStyleSheet("color:#7ee08a;")
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        mono.setPointSize(self.font().pointSize() + 1)
-        self.running_label.setFont(mono)
+        self.running_label.setObjectName("nowOthers")
+        self.running_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.running_label.hide()
+        nb.addWidget(self.now_caption)
+        nb.addWidget(self.playing_strip)
+        nb.addWidget(self.running_label)
+        nb.addStretch()
+
+        # STANDBY: what GO fires next
+        self.sb_box = QFrame()
+        self.sb_box.setObjectName("sbBox")
+        sbl = QVBoxLayout(self.sb_box)
+        sbl.setContentsMargins(14, 8, 14, 10)
+        sbl.setSpacing(3)
+        head = QHBoxLayout()
+        self.sb_caption = QLabel("→  STANDBY")
+        self.sb_caption.setObjectName("sbCap")
+        self.next_caption = QLabel("")
+        self.next_caption.setObjectName("sbHint")
+        self.next_caption.setWordWrap(True)          # narrow window or big text: two lines
+        self.next_caption.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.sb_caption, 0, Qt.AlignmentFlag.AlignTop)
+        head.addSpacing(12)
+        head.addWidget(self.next_caption, 1)
+        self.next_label = QLabel("—")
+        self.next_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.next_notes = QLabel("")
         self.next_notes.setWordWrap(True)
-        self.next_notes.setStyleSheet("color:#e8c97a; font-style:italic;")
-        self.next_notes.setToolTip("The notes of the cue on stand-by")
+        self.next_notes.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.next_notes.setToolTip("The notes of the cue on standby")
         self.next_notes.hide()
-        self.playing_strip = PlayingStrip()
-        info.addWidget(nl)
-        info.addWidget(self.next_label)
-        info.addWidget(self.next_notes)
-        info.addWidget(self.playing_strip)
-        info.addWidget(self.running_label)
-        info.addStretch()
-        top.addLayout(info, 1)
+        self.next_details = QLabel("")
+        self.next_details.setObjectName("sbDetails")
+        self.next_details.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sbl.addLayout(head)
+        sbl.addWidget(self.next_label)
+        sbl.addWidget(self.next_notes)
+        sbl.addWidget(self.next_details)
+        sbl.addStretch()
 
+        for box in (self.now_box, self.sb_box):       # always half and half
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            box.setMinimumWidth(240)
+        top.addWidget(self.now_box, 1)
+        top.addWidget(self.sb_box, 1)
         self.meter = Meter()
         self.meter.set_channels(self.engine.channels)
         top.addWidget(self.meter)
         v.addLayout(top)
+
+        self.tools_row = QHBoxLayout()          # filled in by _build_tools()
+        self.tools_row.setSpacing(4)
+        self.tools_row.setContentsMargins(0, 4, 0, 2)
+        v.addLayout(self.tools_row)
 
         self.tree = CueTree()
         self.tree.currentItemChanged.connect(self._current_changed)
@@ -2911,9 +3083,117 @@ class MainWindow(QMainWindow):
         self.a_lock = act(m, "Show Mode (Lock Editing)", self.toggle_show_mode, "Ctrl+L")
         self.a_lock.setCheckable(True)
 
+        m = mb.addMenu("&View")
+        lm = m.addMenu("Look")
+        self.look_acts, self.size_acts = {}, {}
+        group = QActionGroup(self)
+        for key, label in theme.LOOKS.items():
+            a = act(lm, label, lambda _=False, k=key: self.set_look(k))
+            a.setCheckable(True)
+            group.addAction(a)
+            self.look_acts[key] = a
+        sm = m.addMenu("Text Size")
+        group = QActionGroup(self)
+        for pct in theme.TEXT_SIZES:
+            a = act(sm, f"{pct} %", lambda _=False, v=pct: self.set_look(pct=v))
+            a.setCheckable(True)
+            group.addAction(a)
+            self.size_acts[pct] = a
+        a = act(m, "Bigger Text", lambda: self.step_text(1), "Ctrl+=")
+        a.setShortcuts([QKeySequence("Ctrl+="), QKeySequence("Ctrl++")])
+        act(m, "Smaller Text", lambda: self.step_text(-1), "Ctrl+-")
+        if sys.platform != "darwin":                  # the Mac menu bar has no room for it
+            mb.setCornerWidget(self._look_bar(), Qt.Corner.TopRightCorner)
+
         m = mb.addMenu("&Help")
         act(m, "Keyboard Shortcuts", self.show_shortcuts, "F1")
         act(m, "About", self.about)
+
+    def _look_bar(self) -> QWidget:
+        """Look and text size, at the right of the menu bar: quick to change mid-show
+        (house lights down: Booth). None of it takes the keyboard (Space is GO)."""
+        bar = QWidget(self.menuBar())
+        self.look_bar = bar
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(0, 2, 8, 2)
+        h.setSpacing(4)
+        lab = QLabel("Look")
+        set_role(lab, "dim")
+        h.addWidget(lab)
+        self.look_btns = {}
+        for key, label in theme.LOOKS.items():
+            b = QToolButton()
+            b.setText(label)
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setToolTip(f"{label} look  (View ▸ Look)")
+            b.clicked.connect(lambda _=False, k=key: self.set_look(k))
+            h.addWidget(b)
+            self.look_btns[key] = b
+        h.addSpacing(10)
+        lab = QLabel("Text")
+        set_role(lab, "dim")
+        h.addWidget(lab)
+        self.size_btn = QToolButton()
+        self.size_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.size_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.size_btn.setToolTip("Text size  (Ctrl+= bigger, Ctrl+- smaller)")
+        menu = QMenu(self.size_btn)
+        for pct in theme.TEXT_SIZES:
+            menu.addAction(f"{pct} %", lambda v=pct: self.set_look(pct=v))
+        self.size_btn.setMenu(menu)
+        h.addWidget(self.size_btn)
+        return bar
+
+    def set_look(self, look: str | None = None, pct: int | None = None):
+        """Switch the look and/or the text size, right away (it's saved for next time)."""
+        look = theme.valid(look or self.settings.look)
+        pct = theme.valid_scale(pct if pct is not None else self.settings.text_scale)
+        self.settings.look, self.settings.text_scale = look, pct
+        theme.apply(QApplication.instance(), look, pct)
+        self._restyle()
+        self.flash(f"Look: {theme.name_of(look)}, text {pct} %")
+
+    def step_text(self, step: int):
+        sizes = list(theme.TEXT_SIZES)
+        i = sizes.index(theme.scale()) if theme.scale() in sizes else 0
+        self.set_look(pct=sizes[max(0, min(len(sizes) - 1, i + step))])
+
+    def _restyle(self):
+        """After a change of look or text size: the fonts set by hand, the icons,
+        the colors of the rows and the pictures."""
+        for key, a in self.look_acts.items():
+            a.setChecked(key == theme.current())
+        for pct, a in self.size_acts.items():
+            a.setChecked(pct == theme.scale())
+        for key, b in getattr(self, "look_btns", {}).items():
+            b.setChecked(key == theme.current())
+        if hasattr(self, "size_btn"):
+            self.size_btn.setText(f"{theme.scale()} %")
+        self.go_btn.restyle()
+        self.stop_btn.restyle()
+        cap = theme.font(-1, bold=True)
+        cap.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 110)
+        self.now_caption.setFont(cap)
+        self.sb_caption.setFont(cap)
+        self.next_caption.setFont(theme.font(-1, bold=True))
+        self.next_label.setFont(theme.font(size=19, bold=True))
+        self.next_notes.setFont(theme.font(0.5))
+        self.next_details.setFont(theme.font(-1, mono=True))
+        self.running_label.setFont(theme.font(-0.5))
+        self.playing_strip.restyle()
+        self.meter.restyle()
+        self.tree.restyle()
+        for icon, b in self.tool_buttons.items():
+            b.defaultAction().setIcon(tool_icon(icon))
+            b.setIconSize(QSize(theme.px(20), theme.px(20)))
+            b.setFixedSize(theme.px(34), theme.px(32))
+        self.inspector.restyle()
+        for cue in self.show_.all_cues():
+            self._refresh_row(cue)
+        if self.timeline_win is not None:
+            self.timeline_win.restyle()
+        self.update()
 
     def _build_tools(self):
         """The row of small buttons under GO / STOP: everyday cue work (no Delete, on purpose)."""
@@ -2952,9 +3232,9 @@ class MainWindow(QMainWindow):
             action.setIcon(tool_icon(icon))
             b = QToolButton()
             b.setDefaultAction(action)
-            b.setAutoRaise(True)
-            b.setIconSize(QSize(20, 20))
-            b.setFixedSize(30, 28)
+            b.setProperty("tool", True)
+            b.setIconSize(QSize(theme.px(20), theme.px(20)))
+            b.setFixedSize(theme.px(34), theme.px(32))
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)        # Space must never "click" a tool
             keys = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
             action.setToolTip(f"{tip}  ({keys})" if keys else tip)
@@ -2962,14 +3242,14 @@ class MainWindow(QMainWindow):
             self.tool_buttons[icon] = b
         self.tools_row.addSpacing(8)
         self.problem_badge = QPushButton("")
+        self.problem_badge.setObjectName("problemBadge")
         self.problem_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.problem_badge.setCursor(Qt.CursorShape.PointingHandCursor)
         self.problem_badge.clicked.connect(self.open_check)
         self.problem_badge.hide()
         self.tools_row.addWidget(self.problem_badge)
         self.mode_chip = QLabel("🔒 SHOW MODE")
-        self.mode_chip.setStyleSheet("background:#e65100; color:white; font-weight:bold;"
-                                     "padding:2px 8px; border-radius:4px;")
+        self.mode_chip.setObjectName("modeChip")
         self.mode_chip.setToolTip("Editing is locked. GO, STOP and ▶ Play work as usual.\n"
                                   "Ctrl+L (or the padlock) unlocks it.")
         self.mode_chip.hide()
@@ -2980,7 +3260,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- helpers
 
     def flash(self, msg: str, error: bool = False, ms: int = 6000):
-        self.statusBar().setStyleSheet("color:#ff8a80;" if error else "")
+        sb = self.statusBar()
+        if sb.property("error") != error:
+            sb.setProperty("error", error)
+            sb.style().unpolish(sb)
+            sb.style().polish(sb)
         self.statusBar().showMessage(msg, ms)
 
     def take_focus(self):
@@ -3222,6 +3506,8 @@ class MainWindow(QMainWindow):
     def _refresh_row(self, cue: Cue):
         self._refresh_row_body(cue)
         self._decorate_row(cue)
+        if self._standby() is cue:
+            self._update_next_details()
 
     def _decorate_row(self, cue: Cue):
         """Color strip (first column), ⚑ flag and ✎ notes mark on the name."""
@@ -3267,9 +3553,7 @@ class MainWindow(QMainWindow):
                     text, color = "Set which cue it fades", TXT_ERROR
                 elif tc is None or not (tc.has_media or tc.is_group):
                     text, color = f"No cue {target} to fade", TXT_ERROR
-                item.setText(C_STATUS, text)
-                item.setForeground(C_STATUS, QBrush(color))
-                item.setToolTip(C_STATUS, text)
+                self._set_status(item, text, color)
             return
         if cue.is_send:
             item.setText(C_TYPE, "Network" if cue.kind == "network" else "MIDI")
@@ -3291,9 +3575,7 @@ class MainWindow(QMainWindow):
                     when = time.strftime("%H:%M:%S", time.localtime(sent[0]))
                     text = (f"Sent {when} ✓  {what}" if sent[1] else f"Not sent {when}: {sent[2]}")
                     color = TXT_DIM if sent[1] else TXT_ERROR
-                item.setText(C_STATUS, text)
-                item.setForeground(C_STATUS, QBrush(color))
-                item.setToolTip(C_STATUS, text)
+                self._set_status(item, text, color)
             return
         if cue.is_stop:
             target = cue.stop_target.strip()
@@ -3311,9 +3593,7 @@ class MainWindow(QMainWindow):
                 color = TXT_DIM
                 if target and self.find_cue(target, numbers_only=True) is None:
                     text, color = f"No cue {target} to stop", TXT_ERROR
-                item.setText(C_STATUS, text)
-                item.setForeground(C_STATUS, QBrush(color))
-                item.setToolTip(C_STATUS, text)
+                self._set_status(item, text, color)
             return
         if cue.is_group:
             pl = cue.is_playlist
@@ -3349,9 +3629,7 @@ class MainWindow(QMainWindow):
                     text, color = f"{n} cue{'s' if n > 1 else ''}, one after another{how}", TXT_DIM
                 else:
                     text, color = f"{n} cue{'s' if n > 1 else ''}, all start on GO", TXT_DIM
-                item.setText(C_STATUS, text)
-                item.setForeground(C_STATUS, QBrush(color))
-                item.setToolTip(C_STATUS, text)
+                self._set_status(item, text, color)
             return
         dur = self.media.duration(cue)
         is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
@@ -3368,18 +3646,30 @@ class MainWindow(QMainWindow):
         if cue.id not in self._running:
             state = self.media.state(cue)
             if cue.kind == "video" and not self.video.available:
-                text, color = "Video not available", TXT_ERROR
+                text, color = "⚠ Video not available", TXT_ERROR
             elif state == "error":
-                text, color = self.media.errors.get(cue.path, "Error"), TXT_ERROR
+                text, color = "⚠ " + self.media.errors.get(cue.path, "Error"), TXT_ERROR
             elif state == "loading":
                 text, color = "Loading…", TXT_DIM
             elif state == "ready":
-                text, color = (f"Ready · starts +{cue.delay:g} s" if cue.delay else "Ready"), TXT_DIM
+                text = "→ Standby" if item is self._standby_item() else "○ Ready"
+                text += f" · starts +{cue.delay:g} s" if cue.delay else ""
+                color = TXT_DIM
             else:
                 text, color = "", TXT_DIM
-            item.setText(C_STATUS, text)
-            item.setForeground(C_STATUS, QBrush(color))
-            item.setToolTip(C_STATUS, text)
+            self._set_status(item, text, color)
+
+    def _set_status(self, item, text: str, kind: str):
+        """The Status cell of a cue that isn't playing: its words, colored by `kind`
+        (TXT_DIM, TXT_ERROR…). High contrast also puts errors on a red cell."""
+        item.setText(C_STATUS, text)
+        item.setToolTip(C_STATUS, text)
+        if kind == TXT_ERROR and theme.hx("error_cell_bg"):
+            item.setForeground(C_STATUS, QBrush(theme.col("error_cell_fg")))
+            item.setBackground(C_STATUS, QBrush(theme.col("error_cell_bg")))
+        else:
+            item.setForeground(C_STATUS, QBrush(theme.col(kind)))
+            item.setBackground(C_STATUS, QBrush())
 
     def _refresh_then(self, cue: Cue, item):
         """The ● / ↓ / ⇊ icon after the name (main-list cues only)."""
@@ -3523,23 +3813,27 @@ class MainWindow(QMainWindow):
 
     def _current_changed(self, cur, _prev):
         standby = self._standby_item()
+        was = getattr(self, "_standby_shown", None)
         for cue in self.show_.all_cues():
             it = self.items.get(cue.id)
             if it is not None:
                 it.setText(C_PLAYHEAD, "▶" if it is standby else "")
+                if (it is standby or cue.id == was) and cue.id not in self._running:
+                    self._refresh_row_body(cue)          # "→ Standby" moves with the marker
+        self._standby_shown = standby.data(0, ROLE_ID) if standby is not None else None
         cue = self._selected()
         self.inspector.set_cue(cue)
         sb = self._standby()
         if sb is None:
             self.next_label.setText("— end of cue list —")
-            self.next_label.setStyleSheet("color:#8a93a3;")
+            set_role(self.next_label, "dim")
         else:
             label = f"{sb.number}  {sb.name}".strip()
             if sb.is_group:
                 kind = "playlist" if sb.is_playlist else "group"
                 label += f"   ({kind} of {len(sb.children)})"
             self.next_label.setText(label)
-            self.next_label.setStyleSheet("")
+            set_role(self.next_label, "")
         self._update_next_notes()
         self._tl_follow(cue)
 
@@ -3550,6 +3844,20 @@ class MainWindow(QMainWindow):
             text = text[:280].rstrip() + "…"
         self.next_notes.setText(text)
         self.next_notes.setVisible(bool(text))
+        self._update_next_details()
+
+    def _update_next_details(self):
+        """The line under the STANDBY name: type · output · length · fades."""
+        item = self._standby_item()
+        if item is None:
+            self.next_details.setText("")
+            return
+        parts = [item.text(C_TYPE), item.text(C_OUT), item.text(C_LEN).replace(" ⟳", "")]
+        if item.text(C_FI):
+            parts.append("fade in " + item.text(C_FI))
+        if item.text(C_FO):
+            parts.append("fade out " + item.text(C_FO))
+        self.next_details.setText("  ·  ".join(x for x in parts if x))
 
     def _media_changed(self, path: str):
         self.check_timer.start()
@@ -3758,8 +4066,9 @@ class MainWindow(QMainWindow):
             return
         errs = sum(p.severity == "error" for p in self.problems)
         b.setText(f"⚠ {len(self.problems)}")
-        b.setStyleSheet(f"QPushButton {{ background:{'#b71c1c' if errs else '#8a6d00'}; color:white;"
-                        "font-weight:bold; border-radius:4px; padding:2px 8px; }")
+        b.setProperty("sev", "error" if errs else "warn")
+        b.style().unpolish(b)
+        b.style().polish(b)
         lines = [f"{p.where}: {p.text}" for p in self.problems[:8]]
         if len(self.problems) > 8:
             lines.append(f"… and {len(self.problems) - 8} more")
@@ -4216,7 +4525,7 @@ class MainWindow(QMainWindow):
         if not text.strip():
             return ""
         if cue is None:
-            return f"<span style='color:#ff8a80'>No cue “{text.strip()}”</span>"
+            return tint("error", f"No cue “{text.strip()}”")
         g = self.show_.parent_of(cue.id)
         where = f" (in group {g.number})" if g is not None else ""
         return f"→ {cue.number}  {cue.name}{where}"
@@ -4937,6 +5246,11 @@ class MainWindow(QMainWindow):
             self._screen_warned = True
             self.flash(f"Screen {cue.screen + 1} is not connected, so the video plays in a window.",
                        error=True, ms=10000)
+        elif (self.settings.video_windowed and not audition and len(QApplication.screens()) > 1
+              and not self._screen_warned):
+            self._screen_warned = True
+            self.flash("Video plays in a window (testing: File ▸ Settings ▸ Video), so the "
+                       "Screen picked for the cue isn't used. Untick it for full screen.", ms=12000)
 
         screen = -1 if audition else cue.screen      # audition: a small preview window
 
@@ -5078,15 +5392,15 @@ class MainWindow(QMainWindow):
 
     def _status_text(self, el, length, stopping, cue=None) -> str:
         if el < 0:
-            return f"Waiting {-el:.1f} s"
+            return f"◷ Waiting {-el:.1f} s"
         if cue is not None and cue.is_stop:
             return "Stopping…" if length and length > 0.06 else "Stopped"
         if cue is not None and cue.is_fade:
             return f"Fading… {max(0.0, (length or 0) - el):.1f} s" if length and length > 0.06 else "Faded"
         if cue is not None and cue.is_send:
             return "Sent" if self._sent.get(cue.id, (0, True))[1] else "Not sent"
-        rem = f"  −{fmt_time(length - el).split('.')[0]}" if length else ""
-        return ("Fading out " if stopping else "▶ ") + fmt_time(el).split(".")[0] + rem
+        rem = f" / −{fmt_time(length - el).split('.')[0]}" if length else ""
+        return ("↘ Fading out " if stopping else "▶ Playing ") + fmt_time(el).split(".")[0] + rem
 
     def _tick(self):
         st = self._statuses()
@@ -5104,11 +5418,14 @@ class MainWindow(QMainWindow):
                 text = (self._playlist_text(cue, st) if cue.is_playlist else None) or \
                     self._status_text(el, length, stopping, cue)
                 item.setText(C_STATUS, ("🎧 " if aud else "") + text)
-                item.setForeground(C_STATUS, QBrush(QColor("white")))
                 waiting = el < 0
-                bg = QBrush(QColor("#2a3240") if waiting else ROW_STOPPING if stopping
-                            else ROW_AUDITION if aud else ROW_PLAYING)
+                state = "wait" if waiting else "fade" if stopping else "aud" if aud else "play"
+                bg, fg = QBrush(theme.col(state + "_bg")), QBrush(theme.col(state + "_fg"))
+                bold = self.tree.font()
+                bold.setBold(True)
                 for c in range(len(COLS)):
+                    item.setForeground(c, fg)
+                    item.setFont(c, bold)
                     if c == C_PLAYHEAD and cue.color:
                         continue                            # keep the color strip
                     item.setBackground(c, bg)
@@ -5121,11 +5438,14 @@ class MainWindow(QMainWindow):
                         what = f"{fmt_time(length - el).split('.')[0]} left"
                     else:
                         what = fmt_time(el).split('.')[0]
-                    mark = "🎧" if aud else "▶"
-                    lines.append(f"{mark} {cue.number:>4} {cue.name[:28]:<28} {what}")
+                    mark = "🎧" if aud else "◷" if waiting else "↘" if stopping else "▶"
+                    if cid != self.playing_strip.cue_id:        # the strip shows that one
+                        lines.append(f"{mark} {cue.number}  {cue.name[:40]}  ·  {what}")
             else:
                 for c in range(len(COLS)):
                     item.setBackground(c, QBrush())
+                    item.setForeground(c, QBrush())
+                    item.setData(c, Qt.ItemDataRole.FontRole, None)
         stopped = self._running - now_running
         self._running = now_running
         for cid in stopped:
@@ -5134,7 +5454,10 @@ class MainWindow(QMainWindow):
                 self._refresh_row(cue)
         self._check_finished(st)
         self._auditioning -= stopped                 # after _check_finished: it needs to know
-        self.running_label.setText("\n".join(lines[:4]) + (f"\n… and {len(lines) - 4} more" if len(lines) > 4 else ""))
+        others = "\n".join(lines[:3]) + (f"\n… and {len(lines) - 3} more" if len(lines) > 3 else "")
+        if others != self.running_label.text():
+            self.running_label.setText(others)
+            self.running_label.setVisible(bool(others))
         self.meter.set_levels(self.engine.peak)
         sel = self._selected()
         self.inspector.wave.set_play_pos(
@@ -5512,6 +5835,8 @@ class MainWindow(QMainWindow):
             self._setup_control()
         self._screen_warned = False
         self._apply_go_key()
+        if dlg.look_changed:
+            self.set_look()
         self.inspector.set_cue(self._selected())
 
     def show_shortcuts(self):
@@ -5540,6 +5865,7 @@ class MainWindow(QMainWindow):
             "Ctrl+K — Check Show (missing files, bad cue numbers…)\n"
             "Ctrl+L — Show Mode: lock editing for the show, on/off\n"
             "Ctrl+Shift+T — Timeline window: a group's cues side by side, big\n"
+            "Ctrl+= / Ctrl+- — bigger / smaller text (View ▸ Look: Dark, Booth, High contrast)\n"
             "M — add a marker to the selected cue (at the playhead while it plays,\n"
             "      otherwise at the green point)\n\n"
             "The GO key and Esc also work when a video window has focus.\n"

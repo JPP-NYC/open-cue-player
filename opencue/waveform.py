@@ -13,21 +13,18 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
+
+from opencue import theme
 
 MIN_LEN = 0.05      # shortest allowed cue, seconds
 HIT = 8             # pixels, how close the mouse must be to grab a handle
+MIN_VIEW = 0.2      # zoomed all the way in: this many seconds across the waveform
+RAW_LIMIT = 1_500_000   # zoomed in to fewer samples than this: draw from the samples themselves
 
-C_BG = QColor("#15171c")
-C_WAVE = QColor("#5aa9e6")
-C_WAVE_OFF = QColor("#3a4250")
-C_MARK = QColor("#f5c542")
-C_FADE = QColor("#ffffff")
-C_PLAY = QColor("#ff4d4d")
-C_CURSOR = QColor("#7ee08a")
-C_RULER = QColor("#8a93a3")
-C_MARKER = QColor("#f07ad8")        # markers: pink, apart from trims (yellow) and the green point
+# Colors come from the look (theme.py): wave, wave_off, trim (yellow handles), fade_line,
+# playhead (red), cursor (the green point), ruler, marker (pink, apart from the trims).
 
 
 def column_peaks(peaks: np.ndarray, duration: float, t0: float, t1: float, cols: int,
@@ -88,6 +85,7 @@ class WaveformView(QWidget):
     markersChanged = Signal(list)   # a marker was dragged: all markers [{"t", "name"}]
     markerEdit = Signal(int)        # double-click on a marker: edit its time / name
     menuRequested = Signal(float, int, QPoint)   # right-click: time, marker index (-1), where
+    viewChanged = Signal(float, float)   # zoom / scroll: the seconds shown, first and last
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -95,6 +93,12 @@ class WaveformView(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
         self.peaks: np.ndarray | None = None
+        self.wave: np.ndarray | None = None   # stereo detail (bins, 2, [min, max, rms]): media.py
+        self.data = None                      # the decoded samples (for close zoom)
+        self.rate = 0
+        self.mono = False                     # both channels the same: one lane
+        self.v0 = self.v1 = 0.0               # zoom: the seconds shown (0, 0 = the whole file)
+        self._cols = None                     # (key, columns) for the stereo drawing
         self.loaded = False                   # something to edit (audio or video)
         self.locked = False                   # Show Mode: clicks set the green point, no marker drags
         self.thumbs: list = []                # video: QImage per thumbnail
@@ -116,25 +120,35 @@ class WaveformView(QWidget):
         self.setToolTip("Click to set where ▶ Play starts listening. Double-click to play from there.\n"
                         "Drag the yellow markers to trim, the white squares to set fades.\n"
                         "Pink lines are your markers: click one to listen from it, drag it to move it,\n"
-                        "double-click it to name it. Right-click to add or delete markers (M adds one).")
+                        "double-click it to name it. Right-click to add or delete markers (M adds one).\n"
+                        "Ctrl+wheel zooms; the wheel moves along when zoomed in.")
 
     # ------------------------------------------------------------ data in
 
     def clear(self, message: str) -> None:
         self.peaks = None
+        self.wave = self.data = None
         self.thumbs = []
         self.loaded = False
         self.duration = 0.0
         self.message = message
         self.play_pos = None
+        self._reset_view()
         self.update()
 
-    def set_audio(self, peaks: np.ndarray, duration: float) -> None:
+    def set_audio(self, peaks: np.ndarray, duration: float, wave=None, data=None, rate: int = 0) -> None:
+        """An audio cue. `wave` (media.compute_wave) draws left and right with their
+        loudness; without it, the simple outline from `peaks`."""
+        same = wave is not None and wave is self.wave and duration == self.duration
         self.peaks = peaks
+        self.wave, self.data, self.rate = wave, data, rate
+        self.mono = bool(wave is not None and np.array_equal(wave[:, 0], wave[:, 1]))
         self.thumbs = []
         self.normalize = False
         self.loaded = True
         self.duration = duration
+        if not same:
+            self._reset_view()
         self.update()
 
     def set_video(self, thumbs: list, times: list, peaks, duration: float) -> None:
@@ -143,10 +157,14 @@ class WaveformView(QWidget):
         self.thumb_times = [tt for tt, t in zip(times, thumbs) if t is not None and not t.isNull()]
         if self.thumbs:
             self.thumb_aspect = self.thumbs[0].width() / max(1, self.thumbs[0].height())
+        same = duration == self.duration and peaks is self.peaks
         self.peaks = peaks
+        self.wave = self.data = None
         self.normalize = True
         self.loaded = True
         self.duration = duration
+        if not same:
+            self._reset_view()
         self.update()
 
     def set_trims(self, start: float, end: float, fade_in: float, fade_out: float) -> None:
@@ -158,7 +176,83 @@ class WaveformView(QWidget):
     def set_play_pos(self, t: float | None) -> None:
         if t != self.play_pos:
             self.play_pos = t
+            if t is not None and self.zoom > 1.001:          # zoomed in: keep the playhead in sight
+                v0, v1 = self._view()
+                at = self.start + t
+                if not v0 <= at <= v1:
+                    span = v1 - v0
+                    self.set_view(at - 0.05 * span, at + 0.95 * span)
             self.update()
+
+    # ------------------------------------------------------------ zoom
+
+    def _reset_view(self) -> None:
+        changed = (self.v0, self.v1) != (0.0, 0.0)
+        self.v0 = self.v1 = 0.0
+        self._cols = None
+        if changed:
+            self.viewChanged.emit(0.0, self.duration)
+
+    def _view(self) -> tuple[float, float]:
+        """The seconds of the file shown, first and last."""
+        if self.duration and self.v1 > self.v0:
+            return self.v0, self.v1
+        return 0.0, self.duration
+
+    @property
+    def zoom(self) -> float:
+        v0, v1 = self._view()
+        return self.duration / (v1 - v0) if v1 > v0 else 1.0
+
+    def set_view(self, v0: float, v1: float) -> None:
+        if not self.duration:
+            return
+        span = min(self.duration, max(MIN_VIEW, v1 - v0))
+        v0 = min(max(0.0, v0), self.duration - span)
+        if span >= self.duration - 1e-6:
+            v0, v1 = 0.0, 0.0                    # the whole file
+        else:
+            v1 = v0 + span
+        if (v0, v1) != (self.v0, self.v1):
+            self.v0, self.v1 = v0, v1
+            self.update()
+            self.viewChanged.emit(*self._view())
+
+    def zoom_by(self, factor: float, at: float | None = None) -> None:
+        """Zoom in (factor > 1) or out, keeping the moment `at` where it is on screen
+        (default: the green point or the playhead if in sight, else the middle)."""
+        if not self.loaded or not self.duration:
+            return
+        v0, v1 = self._view()
+        if at is None:
+            at = (v0 + v1) / 2
+            for t in (self.cursor, None if self.play_pos is None else self.start + self.play_pos):
+                if t is not None and v0 <= t <= v1:
+                    at = t
+        frac = (at - v0) / (v1 - v0) if v1 > v0 else 0.5
+        span = (v1 - v0) / factor
+        self.set_view(at - frac * span, at - frac * span + span)
+
+    def fit(self) -> None:
+        self.set_view(0.0, self.duration)
+
+    def wheelEvent(self, e):
+        if not self.loaded or not self.duration:
+            e.ignore()
+            return
+        d = e.angleDelta().y() or e.angleDelta().x()
+        if e.modifiers() & Qt.ControlModifier:
+            if d:
+                self.zoom_by(1.25 if d > 0 else 0.8, self._t(e.position().x()))
+            e.accept()
+            return
+        if self.zoom > 1.001 and d:
+            v0, v1 = self._view()
+            shift = -d / 120 * (v1 - v0) * 0.15
+            self.set_view(v0 + shift, v1 + shift)
+            e.accept()
+            return
+        e.ignore()
 
     def set_cursor(self, t: float | None) -> None:
         self.cursor = t
@@ -186,18 +280,28 @@ class WaveformView(QWidget):
 
     # ----------------------------------------------------------- geometry
 
+    def _stereo(self) -> bool:
+        return self.wave is not None and not self.thumbs
+
+    def _gutter(self) -> int:
+        """Room on the left for L / R and the 1.0 / 0 / −1.0 scale."""
+        return theme.px(40) if self._stereo() else 0
+
     def _area(self) -> QRectF:
-        return QRectF(8, 22, max(10, self.width() - 16), max(10, self.height() - 34))
+        g = self._gutter()
+        return QRectF(8 + g, 22, max(10, self.width() - 16 - g), max(10, self.height() - 34))
 
     def _x(self, t: float) -> float:
         a = self._area()
-        return a.left() + (t / self.duration) * a.width() if self.duration else a.left()
+        v0, v1 = self._view()
+        return a.left() + ((t - v0) / (v1 - v0)) * a.width() if v1 > v0 else a.left()
 
     def _t(self, x: float) -> float:
         a = self._area()
-        if not self.duration:
+        v0, v1 = self._view()
+        if v1 <= v0:
             return 0.0
-        return min(self.duration, max(0.0, (x - a.left()) / a.width() * self.duration))
+        return min(self.duration, max(0.0, v0 + (x - a.left()) / a.width() * (v1 - v0)))
 
     def _handles(self) -> dict[str, QPointF]:
         a = self._area()
@@ -331,26 +435,32 @@ class WaveformView(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), C_BG)
+        p.fillRect(self.rect(), theme.col("wave_bg"))
         a = self._area()
         if not self.loaded or not self.duration:
-            p.setPen(C_RULER)
+            p.setPen(theme.col("ruler"))
             p.drawText(self.rect(), Qt.AlignCenter, self.message)
             return
 
         # ruler
-        p.setPen(C_RULER)
+        p.setPen(theme.col("ruler"))
         f = QFont(self.font())
         f.setPointSizeF(max(7.0, f.pointSizeF() - 1.5))
         p.setFont(f)
         step = self._ruler_step()
-        t = 0.0
-        while t <= self.duration + 1e-6:
+        v0, v1 = self._view()
+        p.save()
+        p.setClipRect(QRectF(a.left() - 1, 0, a.width() + 10, a.top()))
+        t = math.floor(v0 / step) * step
+        while t <= v1 + 1e-6:
             x = self._x(t)
             p.drawLine(QPointF(x, 14), QPointF(x, 20))
             label = f"{t:.2f}".rstrip("0").rstrip(".") + "s" if step < 1 else fmt_time(t).split(".")[0]
             p.drawText(QPointF(x + 3, 12), label)
             t += step
+        p.restore()
+        p.save()                     # what's off to the sides when zoomed in stays hidden
+        p.setClipRect(QRectF(a.left() - 7, 0, a.width() + 14, self.height()))
 
         wave_area = a
         if self.thumbs or (self.loaded and self.peaks is None):
@@ -358,13 +468,17 @@ class WaveformView(QWidget):
             strip = QRectF(a.left(), a.top(), a.width(), a.height() * (0.72 if self.peaks is not None else 1.0))
             self._paint_strip(p, strip)
             wave_area = QRectF(a.left(), strip.bottom() + 2, a.width(), a.bottom() - strip.bottom() - 2)
-        if self.peaks is not None and wave_area.height() > 4:
+        if self._stereo() and wave_area.height() > 8:
+            self._paint_stereo(p, wave_area)
+        elif self.peaks is not None and wave_area.height() > 4:
             self._paint_wave(p, wave_area)
 
         # dim outside the trims
         dim = QColor(0, 0, 0, 175 if self.thumbs else 120)
-        p.fillRect(QRectF(a.left(), a.top(), self._x(self.start) - a.left(), a.height()), dim)
-        p.fillRect(QRectF(self._x(self.end), a.top(), a.right() - self._x(self.end), a.height()), dim)
+        xs = min(a.right(), max(a.left(), self._x(self.start)))
+        xe = min(a.right(), max(a.left(), self._x(self.end)))
+        p.fillRect(QRectF(a.left(), a.top(), xs - a.left(), a.height()), dim)
+        p.fillRect(QRectF(xe, a.top(), a.right() - xe, a.height()), dim)
 
         # fade envelope
         top, bottom = a.top() + 4, a.bottom()
@@ -382,21 +496,21 @@ class WaveformView(QWidget):
                 env.lineTo(xfo + (xe - xfo) * (k / 20), bottom - (bottom - top) * u * u)
         else:
             env.lineTo(xe, top)
-        p.setPen(QPen(C_FADE, 1.5))
+        p.setPen(QPen(theme.col("fade_line"), 1.5))
         p.drawPath(env)
 
         # markers and handles
         h = self._handles()
-        p.setPen(QPen(C_MARK, 2))
+        p.setPen(QPen(theme.col("trim"), 2))
         for name in ("start", "end"):
             x = h[name].x()
             p.drawLine(QPointF(x, a.top()), QPointF(x, a.bottom()))
             tri = QPolygonF([QPointF(x - 6, a.bottom() + 9), QPointF(x + 6, a.bottom() + 9),
                              QPointF(x, a.bottom())])
-            p.setBrush(C_MARK)
+            p.setBrush(theme.col("trim"))
             p.drawPolygon(tri)
-        p.setBrush(C_FADE)
-        p.setPen(QPen(C_BG, 1))
+        p.setBrush(theme.col("fade_line"))
+        p.setPen(QPen(theme.col("wave_bg"), 1))
         for name in ("fade_in", "fade_out"):
             c = h[name]
             p.drawRect(QRectF(c.x() - 5, c.y() - 5, 10, 10))
@@ -406,19 +520,20 @@ class WaveformView(QWidget):
         # listening point
         if self.cursor is not None:
             x = self._x(self.cursor)
-            pen = QPen(C_CURSOR, 1.5, Qt.DashLine)
+            pen = QPen(theme.col("cursor"), 1.5, Qt.DashLine)
             p.setPen(pen)
             p.drawLine(QPointF(x, a.top()), QPointF(x, a.bottom()))
             p.setPen(Qt.NoPen)
-            p.setBrush(C_CURSOR)
+            p.setBrush(theme.col("cursor"))
             p.drawPolygon(QPolygonF([QPointF(x - 6, a.top() - 8), QPointF(x + 6, a.top() - 8),
                                      QPointF(x, a.top())]))
 
         # playhead
         if self.play_pos is not None:
             x = self._x(min(self.duration, self.start + self.play_pos))
-            p.setPen(QPen(C_PLAY, 2))
+            p.setPen(QPen(theme.col("playhead"), 2))
             p.drawLine(QPointF(x, a.top() - 4), QPointF(x, a.bottom()))
+        p.restore()
 
     def _paint_markers(self, p: QPainter, a: QRectF, font: QFont):
         """Pink lines with a tag at the top: the marker's number, or its name."""
@@ -429,7 +544,7 @@ class WaveformView(QWidget):
         nums = self.marker_numbers()
         for i, m in enumerate(self.markers):
             x = self._x(m["t"])
-            p.setPen(QPen(C_MARKER, 1.5))
+            p.setPen(QPen(theme.col("marker"), 1.5))
             p.drawLine(QPointF(x, a.top() + 12), QPointF(x, a.bottom()))
             text = m.get("name") or str(nums.get(i, i + 1))
             text = fm.elidedText(text, Qt.ElideRight, 120)
@@ -437,16 +552,17 @@ class WaveformView(QWidget):
             if tag.right() > a.right():                     # near the end: tag on the left
                 tag.moveRight(x)
             p.setPen(Qt.NoPen)
-            p.setBrush(C_MARKER)
+            p.setBrush(theme.col("marker"))
             p.drawRoundedRect(tag, 2, 2)
-            p.setPen(QColor("#1a0f18"))
+            p.setPen(theme.col("marker_text"))
             p.drawText(tag, Qt.AlignCenter, text)
 
     def _paint_wave(self, p: QPainter, a: QRectF):
         """One bar per pixel column."""
         w = int(a.width())
         n = len(self.peaks)
-        idx = (np.arange(w + 1) * n / max(1, w)).astype(int)
+        v0, v1 = self._view()
+        idx = ((v0 + np.arange(w + 1) / max(1, w) * (v1 - v0)) / self.duration * n).astype(int)
         mid = a.center().y()
         half = a.height() / 2 - 2
         scale = 1.0
@@ -457,21 +573,21 @@ class WaveformView(QWidget):
         for col in range(w):
             lo, hi = idx[col], max(idx[col] + 1, idx[col + 1])
             v = float(self.peaks[lo:hi].max()) * scale if lo < n else 0.0
-            x = a.left() + col
-            t = (col / w) * self.duration
+            x = math.floor(a.left()) + col + 0.5        # on the pixel: crisp, the full color
+            t = v0 + (col / w) * (v1 - v0)
             h = max(0.5, min(1.0, v) * half)
             (on if self.start <= t <= self.end else off).append(
                 QLineF(x, mid - h, x, mid + h))
-        p.setPen(C_WAVE)
+        p.setPen(theme.col("wave"))
         p.drawLines(on)
-        p.setPen(C_WAVE_OFF)
+        p.setPen(theme.col("wave_off"))
         p.drawLines(off)
 
     def _paint_strip(self, p: QPainter, a: QRectF):
         """Frames of the video side by side, each showing the moment under it."""
-        p.fillRect(a, QColor("#0b0c0f"))
+        p.fillRect(a, theme.col("film_bg"))
         if not self.thumbs:
-            p.setPen(C_RULER)
+            p.setPen(theme.col("ruler"))
             p.drawText(a, Qt.AlignCenter, "Reading the video's frames…")
             return
         tile_w = max(24.0, a.height() * self.thumb_aspect)
@@ -480,8 +596,9 @@ class WaveformView(QWidget):
         times = self.thumb_times
         p.save()
         p.setClipRect(a)
+        v0, v1 = self._view()
         for k in range(n_tiles):
-            t = (k + 0.5) / n_tiles * self.duration
+            t = v0 + (k + 0.5) / n_tiles * (v1 - v0)
             i = min(range(len(times)), key=lambda j: abs(times[j] - t))
             img = self.thumbs[i]
             target = QRectF(a.left() + k * tile_w, a.top(), tile_w, a.height())
@@ -501,22 +618,129 @@ class WaveformView(QWidget):
 
     def _ruler_step(self) -> float:
         px = max(1.0, self._area().width())
-        target = self.duration * 80 / px          # about one label per 80 px
-        for s in (0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600):
+        v0, v1 = self._view()
+        target = (v1 - v0) * 80 / px              # about one label per 80 px
+        for s in (0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600):
             if s >= target:
                 return float(s)
         return float(math.ceil(target / 600) * 600)
 
+    # ------------------------------------------------------------ the stereo picture
+
+    def _columns(self, w: int) -> np.ndarray:
+        """Per channel and pixel column: lowest, highest and RMS. Shape (2, 3, w).
+        From the 10 ms slices, or from the samples themselves when zoomed in close."""
+        v0, v1 = self._view()
+        key = (id(self.wave), v0, v1, w)
+        if self._cols is not None and self._cols[0] == key:
+            return self._cols[1]
+        out = np.zeros((2, 3, w), dtype=np.float32)
+        if self.data is not None and self.rate and (v1 - v0) * self.rate <= RAW_LIMIT:
+            n = len(self.data)
+            f0 = min(n, int(v0 * self.rate))
+            f1 = min(n, max(f0 + 1, int(math.ceil(v1 * self.rate))))
+            src = np.asarray(self.data[f0:f1], dtype=np.float32)
+            edges = (np.arange(w + 1) / w * len(src)).astype(np.int64)
+            if len(src):
+                starts = np.minimum(edges[:-1], len(src) - 1)
+                out[:, 0] = np.minimum.reduceat(src, starts, axis=0).T
+                out[:, 1] = np.maximum.reduceat(src, starts, axis=0).T
+                sq = np.add.reduceat(src.astype(np.float64) ** 2, starts, axis=0)
+                count = np.maximum(1, np.diff(np.append(starts, len(src))))[:, None]
+                out[:, 2] = np.sqrt(sq / count).T
+        else:
+            wv = self.wave
+            n = len(wv)
+            idx = ((v0 + np.arange(w + 1) / w * (v1 - v0)) / self.duration * n).astype(np.int64)
+            starts = np.clip(idx[:-1], 0, n - 1)
+            end = int(min(n, max(starts[-1] + 1, idx[-1])))
+            seg = wv[:end]
+            out[:, 0] = np.minimum.reduceat(seg[:, :, 0], starts, axis=0).T
+            out[:, 1] = np.maximum.reduceat(seg[:, :, 1], starts, axis=0).T
+            sq = np.add.reduceat(seg[:, :, 2].astype(np.float64) ** 2, starts, axis=0)
+            count = np.maximum(1, np.diff(np.append(starts, end)))[:, None]
+            out[:, 2] = np.sqrt(sq / count).T
+        self._cols = (key, out)
+        return out
+
+    def _paint_stereo(self, p: QPainter, a: QRectF):
+        """Left above right (one lane for a mono file), like an audio editor: the
+        peaks in the darker color, the RMS (what you hear) lighter inside, a center
+        line, and the 1.0 / 0 / −1.0 scale on the left."""
+        w = int(a.width())
+        if w < 2:
+            return
+        cols = self._columns(w)
+        lanes = 1 if self.mono else 2
+        gap = 3.0
+        lane_h = (a.height() - gap * (lanes - 1)) / lanes
+        v0, v1 = self._view()
+        ts = v0 + (np.arange(w) + 0.5) / w * (v1 - v0)
+        inside = (ts >= self.start) & (ts <= self.end)
+        x0 = math.floor(a.left()) + 0.5
+        peak_on, core_on = theme.col("wave_peak"), theme.col("wave_core")
+        peak_off = theme.col("wave_off")
+        core_off = QColor(peak_off).lighter(135)
+        small = QFont(self.font())
+        small.setPointSizeF(max(6.5, small.pointSizeF() - 2))
+        p.setFont(small)
+        fm = p.fontMetrics()
+        for lane in range(lanes):
+            top = a.top() + lane * (lane_h + gap)
+            mid, half = top + lane_h / 2, lane_h / 2 - 1
+            p.setPen(QPen(theme.col("wave_mid"), 1))
+            p.drawLine(QPointF(a.left(), mid), QPointF(a.right(), mid))
+            mn = np.clip(cols[lane, 0], -1, 1)
+            mx = np.clip(cols[lane, 1], -1, 1)
+            rms = np.minimum(cols[lane, 2], 1)
+            y_top, y_bot = mid - mx * half, mid - mn * half
+            r_top = np.maximum(y_top, mid - rms * half)
+            r_bot = np.minimum(y_bot, mid + rms * half)
+            for on, peak_c, core_c in ((True, peak_on, core_on), (False, peak_off, core_off)):
+                sel = np.nonzero(inside == on)[0]
+                if not len(sel):
+                    continue
+                p.setPen(peak_c)
+                p.drawLines([QLineF(x0 + c, y_top[c], x0 + c, max(y_top[c] + 0.5, y_bot[c])) for c in sel])
+                p.setPen(core_c)
+                p.drawLines([QLineF(x0 + c, r_top[c], x0 + c, r_bot[c]) for c in sel if r_bot[c] > r_top[c]])
+            # the scale, and which side (in the margin, outside the zoomed picture)
+            p.save()
+            p.setClipping(False)
+            g = self._gutter()
+            if lane:
+                p.setPen(QPen(theme.col("border"), 1))
+                p.drawLine(QPointF(a.left() - g, top - gap / 2), QPointF(a.right(), top - gap / 2))
+            p.setPen(theme.col("ruler"))
+            right = a.left() - 4
+            marks = [(0.0, mid)]
+            if lane_h >= fm.height() * 3.2:              # room for the ends of the scale too
+                marks += [(1.0, top + fm.ascent() / 2 + 1), (-1.0, top + lane_h - fm.ascent() / 2 - 1)]
+            for v, y in marks:
+                text = "0" if v == 0 else f"{v:.1f}".replace("-", "−")
+                p.drawText(QRectF(right - g + 14, y - fm.height() / 2, g - 14, fm.height()),
+                           Qt.AlignRight | Qt.AlignVCenter, text)
+            if lanes == 2:
+                bold = QFont(small)
+                bold.setBold(True)
+                p.setFont(bold)
+                p.setPen(theme.col("text"))
+                p.drawText(QRectF(a.left() - g - 2, mid - fm.height() / 2, 14, fm.height()),
+                           Qt.AlignLeft | Qt.AlignVCenter, "L" if lane == 0 else "R")
+            p.restore()
+            p.setFont(small)
+
 
 class PlayingStrip(QWidget):
-    """A slim, read-only waveform of a cue that is playing, with its red playhead
-    and the time left. The cue list moves on after GO; this keeps the cue that is
-    still sounding in sight (the earliest one, or a pinned one)."""
+    """The cue that is playing, in the NOW PLAYING box: its number and name, the
+    time left (big), and its waveform as the progress bar (played part bright, the
+    rest dim, a playhead line, pink ticks for markers). The cue list moves on after
+    GO; this keeps the cue that is still sounding in sight (the earliest one, or a
+    pinned one)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(42)
-        self.setMinimumWidth(220)
+        self.setMinimumWidth(200)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setToolTip("The cue that is playing: the earliest one still sounding, or a cue\n"
                         "with \"Pin at top\" ticked. Pink ticks are its markers.")
@@ -535,6 +759,18 @@ class PlayingStrip(QWidget):
         self.more = 0
         self._pix: QPixmap | None = None
         self._pix_key = None
+        self.restyle()
+
+    def restyle(self) -> None:
+        """Fonts and height for the look's text size."""
+        self._title_font = theme.font(3.5, bold=True)
+        self._time_font = theme.font(6, bold=True, mono=True)
+        self._tag_font = theme.font(-1)
+        self._head_h = max(QFontMetrics(self._title_font).height(), QFontMetrics(self._time_font).height())
+        self._wave_h = theme.px(22)
+        self.setFixedHeight(self._head_h + theme.px(6) + self._wave_h)
+        self._pix_key = None
+        self.update()
 
     def show_cue(self, cue_id: str, label: str, peaks, duration: float | None, start: float,
                  end: float | None, markers: list, normalize: bool = False,
@@ -561,61 +797,84 @@ class PlayingStrip(QWidget):
         self.update()
 
     def _wave_area(self) -> QRectF:
-        return QRectF(6, 18, max(10, self.width() - 12), self.height() - 21)
+        return QRectF(0, self._head_h + theme.px(6), max(10, self.width()), self._wave_h)
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#1b1e25"))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
-        f = QFont(self.font())
-        f.setPointSizeF(max(7.0, f.pointSizeF() - 1.0))
-        p.setFont(f)
-        if self.cue_id is None:
-            p.setPen(QColor("#5c6370"))
-            p.drawText(QRectF(self.rect()).adjusted(8, 0, -8, 0), Qt.AlignLeft | Qt.AlignVCenter,
-                       "Nothing playing")
-            return
-        # top line: what plays, and how long is left
-        if self.length:
-            left = max(0.0, self.length - self.elapsed)
-            right = ("fading  " if self.stopping else "") + fmt_time(left).split(".")[0] + " left"
-        else:
-            right = ("fading  " if self.stopping else "") + fmt_time(self.elapsed).split(".")[0]
-        if self.more:
-            right += f"   +{self.more} more"
-        fm = p.fontMetrics()
-        rw = fm.horizontalAdvance(right) + 4
-        p.setPen(QColor("#e6e9ef"))
-        text = "▶ " + self.label + ("   · pinned" if self.pinned else "")
-        p.drawText(QRectF(8, 1, self.width() - rw - 20, 16), Qt.AlignLeft | Qt.AlignVCenter,
-                   fm.elidedText(text, Qt.ElideRight, int(self.width() - rw - 20)))
-        p.setPen(QColor("#ffb74d") if self.stopping else QColor("#7ee08a"))
-        p.drawText(QRectF(self.width() - rw - 8, 1, rw, 16), Qt.AlignRight | Qt.AlignVCenter, right)
-
         a = self._wave_area()
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.col("now_track"))
+        p.drawRoundedRect(a, 4, 4)
+        head = QRectF(0, 0, self.width(), self._head_h)
+        if self.cue_id is None:
+            p.setFont(self._title_font)
+            p.setPen(theme.col("now_num"))
+            p.drawText(head, Qt.AlignLeft | Qt.AlignVCenter, "Nothing playing")
+            return
+
+        # the time left, big, on the right (orange while it fades out)
+        if self.length:
+            t = "−" + fmt_time(max(0.0, self.length - self.elapsed)).split(".")[0]
+        else:
+            t = fmt_time(self.elapsed).split(".")[0]
+        p.setFont(self._time_font)
+        tw = p.fontMetrics().horizontalAdvance(t) + 4
+        p.setPen(theme.col("now_fading" if self.stopping else "now_cap"))
+        p.drawText(QRectF(self.width() - tw, 0, tw, self._head_h), Qt.AlignRight | Qt.AlignVCenter, t)
+
+        # number and name on the left, then "fading" / "pinned"
+        num, _sp, name = self.label.partition("  ")
+        if not name:
+            num, name = "", self.label
+        p.setFont(self._title_font)
+        fm = p.fontMetrics()
+        x, room = 0.0, self.width() - tw - 12
+        if num:
+            p.setPen(theme.col("now_num"))
+            p.drawText(QRectF(0, 0, room, self._head_h), Qt.AlignLeft | Qt.AlignVCenter, num)
+            x = fm.horizontalAdvance(num + "  ")
+        tags = [w for w, on in (("fading", self.stopping), ("pinned", self.pinned)) if on]
+        tag = ("  · " + " · ".join(tags)) if tags else ""
+        tag_w = QFontMetrics(self._tag_font).horizontalAdvance(tag) if tag else 0
+        name_w = max(0, int(room - x - tag_w))
+        shown = fm.elidedText(name, Qt.ElideRight, name_w)
+        p.setPen(theme.col("now_text"))
+        p.drawText(QRectF(x, 0, name_w, self._head_h), Qt.AlignLeft | Qt.AlignVCenter, shown)
+        if tag:
+            p.setFont(self._tag_font)
+            p.setPen(theme.col("now_fading" if self.stopping else "now_num"))
+            p.drawText(QRectF(x + fm.horizontalAdvance(shown), 0, tag_w + 4, self._head_h),
+                       Qt.AlignLeft | Qt.AlignVCenter, tag)
+
+        # the waveform: what has played is bright, what is left is dim
         end = self.end if self.end is not None else self.duration
+        frac = min(1.0, max(0.0, self.elapsed / self.length)) if self.length else 0.0
+        px_ = a.left() + frac * a.width()
         if self.peaks is not None and self.duration and end > self.start:
-            key = (self._shown, int(a.width()), int(a.height()))
+            key = (self._shown, int(a.width()), int(a.height()), theme.version())
             if key != self._pix_key:
                 self._pix = wave_pixmap(self.peaks, self.duration, self.start, end,
-                                        int(a.width()), int(a.height()), C_WAVE, self.normalize)
+                                        int(a.width()), int(a.height()), theme.col("now_fill"),
+                                        self.normalize)
                 self._pix_key = key
+            p.save()
+            p.setClipRect(QRectF(a.left(), a.top(), px_ - a.left(), a.height()))
             p.drawPixmap(a.topLeft(), self._pix)
-        else:
-            p.setBrush(QColor("#2f6fb3"))
-            p.drawRoundedRect(a.adjusted(0, a.height() / 3, 0, -a.height() / 3), 2, 2)
+            p.setClipRect(QRectF(px_, a.top(), a.right() - px_, a.height()))
+            p.setOpacity(0.4)
+            p.drawPixmap(a.topLeft(), self._pix)
+            p.restore()
+        elif self.length:                       # no picture (a video with no sound): a plain bar
+            p.setBrush(theme.col("now_fill"))
+            p.drawRoundedRect(QRectF(a.left(), a.top(), px_ - a.left(), a.height()), 4, 4)
+        span = end - self.start if end > self.start else 0.0
+        if span:
+            p.setPen(QPen(theme.col("marker"), 1.5))
+            for t_ in self.markers:
+                if self.start <= t_ <= end:
+                    mx = a.left() + (t_ - self.start) / span * a.width()
+                    p.drawLine(QPointF(mx, a.top()), QPointF(mx, a.bottom()))
         if self.length:
-            frac = min(1.0, max(0.0, self.elapsed / self.length))
-            x = a.left() + frac * a.width()
-            p.fillRect(QRectF(a.left(), a.top(), x - a.left(), a.height()), QColor(21, 23, 28, 150))
-            span = end - self.start if end > self.start else 0.0
-            if span:
-                p.setPen(QPen(C_MARKER, 1.5))
-                for t in self.markers:
-                    if self.start <= t <= end:
-                        mx = a.left() + (t - self.start) / span * a.width()
-                        p.drawLine(QPointF(mx, a.top()), QPointF(mx, a.bottom()))
-            p.setPen(QPen(C_PLAY, 2))
-            p.drawLine(QPointF(x, a.top() - 2), QPointF(x, a.bottom() + 1))
+            p.setPen(QPen(theme.col("now_play"), 2))
+            p.drawLine(QPointF(px_, a.top() - 2), QPointF(px_, a.bottom() + 2))

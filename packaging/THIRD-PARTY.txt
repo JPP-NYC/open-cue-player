@@ -17,6 +17,8 @@ soxr / python-soxr      LGPL v2.1          https://github.com/dofuuz/python-soxr
 NumPy                   BSD                https://github.com/numpy/numpy
 RtMidi / python-rtmidi  MIT                https://github.com/SpotlightKid/python-rtmidi
 python-mpv              GPL v2+ / LGPL     https://github.com/jaseg/python-mpv
+Atkinson Hyperlegible   SIL OFL 1.1        https://github.com/googlefonts/atkinson-hyperlegible
+  and its Mono version  (opencue/fonts/OFL.txt)  https://github.com/googlefonts/atkinson-hyperlegible-next-mono
 
 The exact versions are listed by "OpenCuePlayer --self-test" and in the
 build log of each release on GitHub (Actions tab).

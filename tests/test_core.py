@@ -524,6 +524,51 @@ def test_markers_and_pin_saved():
     print("ok  Markers and pin: saved in the show, cleaned up, named in Undo")
 
 
+def test_stereo_waveform():
+    rate = 48000
+    t = np.arange(rate * 3) / rate
+    left = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    w = media.compute_wave(np.stack([left, np.zeros_like(left)], 1), rate)
+    assert w.shape == (media.WAVE_MIN, 2, 3)                 # short file: the minimum detail
+    assert abs(w[:, 0, 0].min() + 0.5) < 1e-3 and abs(w[:, 0, 1].max() - 0.5) < 1e-3
+    assert abs(float(np.median(w[:, 0, 2])) - 0.5 / np.sqrt(2)) < 0.01     # RMS of a sine
+    assert not w[:, 1].any()                                  # right: silence
+    assert media.compute_wave(np.zeros((5, 2), np.float32), rate).shape == (5, 2, 3)
+    long = media.compute_wave(np.zeros((rate * 60, 2), np.float32), rate)
+    assert len(long) == 60 * media.WAVE_PER_SEC
+    # saved next to the decode, and made again if missing (caches from before 0.15)
+    p = str(TMP / "stereo.wav")
+    sf.write(p, np.stack([left, left * 0.25], 1), rate)
+    a = media.load_audio(p, rate)
+    assert a.wave is not None and a.wave.shape[1:] == (2, 3)
+    assert abs(float(a.wave[:, 1, 1].max()) - 0.125) < 2e-3
+    files = list(media.cache_dir().glob("*.wave.npy"))
+    assert files
+    for f in files:
+        f.unlink()
+    again = media.load_audio(p, rate)
+    assert np.array_equal(again.wave, a.wave) and list(media.cache_dir().glob("*.wave.npy"))
+    print("ok  Stereo waveform: min / max / RMS per channel, cached, made again for old caches")
+
+
+def test_looks_complete():
+    from PySide6.QtGui import QColor
+    from opencue import theme
+    keys = set(theme.THEMES["dark"])
+    for look, colors in theme.THEMES.items():
+        assert set(colors) == keys, (look, keys ^ set(colors))
+        for role, value in colors.items():
+            if value:
+                assert QColor(value.split("/")[0]).isValid(), (look, role, value)
+    assert set(theme.LOOKS) == set(theme.THEMES)
+    fonts = {f.name for f in theme.FONT_DIR.glob("*.ttf")}
+    assert {"AtkinsonHyperlegible-Regular.ttf", "AtkinsonHyperlegible-Bold.ttf",
+            "AtkinsonHyperlegibleMono-Regular.ttf"} <= fonts, fonts
+    assert (theme.FONT_DIR / "OFL.txt").is_file()
+    assert theme.valid("nope") == "dark" and theme.valid_scale(160) == 150
+    print("ok  Looks: every look has every color, the High contrast fonts are there")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

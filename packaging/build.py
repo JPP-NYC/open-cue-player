@@ -89,6 +89,7 @@ def main() -> int:
            "--distpath", str(dist), "--workpath", str(work), "--specpath", str(work),
            "--collect-submodules", "opencue",
            "--add-data", f"{ROOT / 'LICENSE'}{os.pathsep}.",
+           "--add-data", f"{ROOT / 'opencue' / 'fonts'}{os.pathsep}opencue/fonts",
            "--add-data", f"{HERE / 'THIRD-PARTY.txt'}{os.pathsep}."]
     import importlib.util
     if importlib.util.find_spec("rtmidi"):          # MIDI on Mac and Windows

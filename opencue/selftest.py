@@ -86,6 +86,13 @@ def run(argv) -> int:
             return _first_line([path, "-version"])[:60]
         return fn
 
+    def fonts():
+        from opencue.theme import FONT_DIR
+        found = sorted(f.name for f in FONT_DIR.glob("*.ttf"))
+        if not found:
+            raise RuntimeError(f"no fonts in {FONT_DIR}")
+        return f"{len(found)} Atkinson Hyperlegible files (High contrast look)"
+
     def midi():
         import rtmidi
         return f"python-rtmidi {rtmidi.version.version}"
@@ -100,6 +107,7 @@ def run(argv) -> int:
         check("screens", _screens, required=False)
     check("ffmpeg", tool("ffmpeg"))
     check("ffprobe", tool("ffprobe"), required=False)
+    check("fonts", fonts, required=False)
     if sys.platform.startswith("linux"):
         lines.append("ok    MIDI: ALSA devices, built in")
     else:

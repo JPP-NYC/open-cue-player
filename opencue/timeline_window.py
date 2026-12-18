@@ -21,6 +21,7 @@ from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolButton,
                                QVBoxLayout, QWidget)
 
+from opencue import theme
 from opencue.timeline import GroupTimeline
 
 ZOOMS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0)
@@ -36,12 +37,9 @@ class TimelineWindow(QWidget):
         self.resize(1100, 460)
 
         self.title = QLabel("")
-        f = self.title.font()
-        f.setPointSizeF(f.pointSizeF() + 3)
-        f.setBold(True)
-        self.title.setFont(f)
+        self.title.setFont(theme.font(3, bold=True))
         self.info = QLabel("")
-        self.info.setStyleSheet("color:#8a93a3;")
+        self.info.setProperty("role", "dim")
         self.info.setWordWrap(True)
 
         def tool(text, tip, slot):
@@ -55,7 +53,7 @@ class TimelineWindow(QWidget):
         self.zoom_in = tool("+", "Zoom in (Ctrl+wheel)", lambda: self.step_zoom(1))
         self.zoom_fit = tool("Fit", "Show the whole group", lambda: self.set_zoom(1.0))
         self.zoom_label = QLabel("100 %")
-        self.zoom_label.setStyleSheet("color:#8a93a3;")
+        self.zoom_label.setProperty("role", "dim")
         self.zoom_label.setMinimumWidth(48)
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.setToolTip("Play the group from the green point (click the timeline to set it),\n"
@@ -87,7 +85,7 @@ class TimelineWindow(QWidget):
                            "Click a cue to edit it in the main window. "
                            "Markers are added in the cue's waveform (M).")
         self.hint.setWordWrap(True)
-        self.hint.setStyleSheet("color:#6b7280;")
+        self.hint.setProperty("role", "faint")
 
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 8, 10, 8)
@@ -110,6 +108,11 @@ class TimelineWindow(QWidget):
         self.refresh()
 
     # ------------------------------------------------------------ what it shows
+
+    def restyle(self) -> None:
+        """A new look or text size."""
+        self.title.setFont(theme.font(3, bold=True))
+        self.timeline.update()
 
     def group(self):
         g = self.main.show_.find(self.group_id) if self.group_id else None
