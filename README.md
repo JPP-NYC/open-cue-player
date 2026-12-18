@@ -1,10 +1,10 @@
-# Open Cue Player — prototype 0.13.2
+# Open Cue Player — prototype 0.14
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
 the next cue, Esc stops everything. Audio and video cues, fades,
-drag-to-trim on the waveform, group cues, auto-follow, and a picker for each
-cue's output or screen.
+drag-to-trim on the waveform, markers, group cues with a Timeline window,
+auto-follow, and a picker for each cue's output or screen.
 
 Runs on Linux, macOS and Windows. Downloads for every version are on the
 [Releases page](https://github.com/JPP-NYC/open-cue-player/releases/latest):
@@ -12,7 +12,44 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## What's new in 0.13.2: Fade & GO
+## What's new in 0.14: markers, the playing strip, the Timeline window
+
+- **Markers on the waveform**
+  ([issue #9](https://github.com/JPP-NYC/open-cue-player/issues/9)).
+  Pink lines that mark spots in a file: a hit, a cue line, where the lights go.
+  - Add one with **M** (or the ◆ Marker button): while the cue plays it goes
+    where the red playhead is, so you can tap M on the beat; otherwise it goes
+    at the green point. Or right-click the waveform ▸ Add marker here.
+  - Drag a marker to move it. Double-click it to type its exact time and give
+    it a name. Right-click it to delete it, or to delete all the markers.
+  - Click a marker to listen from it (it sets the green point).
+  - Markers are saved with the show, undo like any edit, and show on the
+    cue's bar in group timelines.
+- **The playing strip**
+  ([issue #10](https://github.com/JPP-NYC/open-cue-player/issues/10)).
+  Under NEXT, a slim waveform of the cue that is playing, with its red
+  playhead, its markers and the time left. After GO the cue list moves on,
+  but the strip stays on the earliest cue still playing. Tick **Pin at top**
+  in a cue's panel to keep that cue on the strip until it ends, whatever
+  starts after it.
+- **Timeline window** (Show ▸ Timeline Window, Ctrl+Shift+T, or the button in
+  a group's panel). A group's cues side by side in a big window you can put on
+  another screen:
+  - each cue is a full clip, with its waveform, its fade-in, hold and
+    fade-out, and its markers;
+  - every cue starts at its own time after GO, at the left edge of its bar:
+    the order of the rows changes nothing;
+  - Network and MIDI cues are diamonds where they fire, so light cues can be
+    lined up with the music;
+  - a dragged cue snaps to the other cues' starts and ends, to their markers
+    and to the green point (Shift = fine steps, no snapping);
+  - zoom with − / + / Fit or Ctrl+wheel; Space and Esc work in this window too.
+  - It follows the cue list: select a group, or a cue in one, and it shows that
+    group. Select a cue outside any group and it keeps the last group.
+  The small timeline in a group's panel also draws Network and MIDI cues as
+  moments now (they used to look like clips that never ended).
+
+## What came in 0.13.2: Fade & GO
 
 - **Shift+Space = Fade & GO.** Everything that's playing fades out while
   the cue at the GO marker starts: a crossfade in one key. The fade takes
@@ -394,9 +431,14 @@ networks if you use OSC.
   - Drag the **white squares** to set the fade-in and fade-out.
   - **Click** the waveform to set the green **listening point**, then ▶ Play
     to hear your edit from there. Double-click plays straight away.
+  - **M** adds a pink **marker** (at the playhead while it plays, otherwise at
+    the green point). Drag it to move it, double-click it to name it,
+    right-click to delete it.
   - Or type exact values in the boxes. Your original files are never changed.
 - **Try a cue without moving the GO marker:** ▶ Play (Ctrl+P). Set an
   audition output in Settings to hear it on headphones only.
+- **Groups:** Show ▸ Timeline Window (Ctrl+Shift+T) shows a group's cues
+  side by side, big. Drag a cue to change when it starts after GO.
 - **Before the show:** Show ▸ Check Show (Ctrl+K), then Show Mode (Ctrl+L).
 - **Output / Screen:** the picker in the cue panel. "Use for all audio cues"
   (or "all video cues") applies it to every cue of that kind, and to new ones.
@@ -470,7 +512,8 @@ self-test lists what the player found:
 
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
-`tests.test_video_editor`, and `tests.test_video <a bright video file>`.
+`tests.test_video_editor`, `tests.test_markers_timeline`, and
+`tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 The Mac and Windows builds are made by `.github/workflows/build.yml`

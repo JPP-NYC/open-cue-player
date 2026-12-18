@@ -70,6 +70,9 @@ class Cue:
     params: dict = field(default_factory=dict)   # network / MIDI cue: what it sends
     hotkey: str = ""               # a key that fires this cue, e.g. "F5" or "Shift+A"
     midi_trigger: str = ""         # a MIDI message that fires it, e.g. "note:1:60"
+    markers: list = field(default_factory=list)  # audio / video: spots in the file,
+                                   # [{"t": seconds in the file, "name": ""}], in time order
+    pin: bool = False              # while it plays, the strip at the top stays on this cue
     children: list = field(default_factory=list)   # group: the cues inside it
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -114,6 +117,29 @@ class Cue:
         if end is None:
             return None
         return max(0.0, end - self.start)
+
+    def marker_times(self) -> list[float]:
+        """The markers' times in the file, earliest first (bad entries left out)."""
+        out = []
+        for m in self.markers:
+            try:
+                out.append(float(m["t"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return sorted(out)
+
+
+def clean_markers(markers) -> list[dict]:
+    """Markers as saved: {"t", "name"} dicts in time order, times rounded to the ms."""
+    out = []
+    for m in markers or []:
+        try:
+            t = round(max(0.0, float(m["t"])), 3)
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({"t": t, "name": str(m.get("name", "") or "")})
+    out.sort(key=lambda m: m["t"])
+    return out
 
 
 def playlist_passes(group: Cue) -> int | None:
@@ -332,6 +358,7 @@ class Show:
                     path = (base / path).resolve()
                 d["path"] = str(path)
             cue = Cue(**d)
+            cue.markers = clean_markers(cue.markers) if isinstance(cue.markers, list) else []
             cue.children = [decode(k, True) for k in kids] if cue.is_group else []
             return cue
         cues = [decode(d, False) for d in data.get("cues", [])]

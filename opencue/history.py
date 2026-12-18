@@ -21,6 +21,7 @@ FIELD_NAMES = {
     "shuffle": "shuffle", "stop_target": "target", "path": "file", "kind": "type",
     "notes": "notes", "fade_level": "fade level", "color": "color", "flagged": "flag",
     "params": "message", "hotkey": "hotkey", "midi_trigger": "MIDI trigger",
+    "markers": "markers", "pin": "pin",
 }
 
 

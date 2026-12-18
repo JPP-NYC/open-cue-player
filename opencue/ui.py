@@ -29,11 +29,13 @@ from opencue.engine import AudioEngine, get_sd
 from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
-from opencue.model import (SHOW_EXT, Cue, Show, group_length, kind_for_path, playlist_passes,
-                           make_show_file, output_choices, output_label, parse_output)
-from opencue.timeline import GroupTimeline
+from opencue.model import (SHOW_EXT, Cue, Show, clean_markers, group_length, kind_for_path,
+                           playlist_passes, make_show_file, output_choices, output_label,
+                           parse_output)
+from opencue.timeline import GroupTimeline, Lane
+from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
-from opencue.waveform import MIN_LEN, WaveformView, fmt_time
+from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
@@ -1023,6 +1025,7 @@ class Inspector(QFrame):
         gr.addWidget(self.shuffle_box)
         gr.addWidget(self.group_info, 1)
         self.group_row.hide()
+        self._group_row_layout = gr
 
         self.route_label = QLabel("Output")
         self.route = QComboBox()
@@ -1066,7 +1069,21 @@ class Inspector(QFrame):
         self.play_btn.setToolTip("Plays this cue without moving the GO position.\n"
                                  "Starts from the green listening point if you clicked the waveform.")
         self.stop_btn = QPushButton("■  Stop it")
-        for b in (self.play_btn, self.stop_btn, self.replace_btn, self.reset_btn, self.route_all):
+        self.marker_btn = QPushButton("◆  Marker")
+        self.marker_btn.setToolTip("Add a marker (M): where the red playhead is while the cue plays\n"
+                                   "(tap it on the beat), otherwise at the green point.\n"
+                                   "Right-click the waveform for more: add here, rename, delete.")
+        self.pin_box = QCheckBox("Pin at top")
+        self.pin_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.pin_box.setToolTip("While this cue plays, the waveform strip at the top of the window\n"
+                                "stays on it until it ends, even when other cues start after it.\n"
+                                "(Without a pin, the strip shows the earliest cue still playing.)")
+        self.timeline_btn = QPushButton("Timeline window…")
+        self.timeline_btn.setToolTip("Open this group in a big, resizable timeline: waveforms,\n"
+                                     "markers, zoom, and cues that snap together (Ctrl+Shift+T)")
+        self.timeline_btn.clicked.connect(lambda: self.main.open_timeline())
+        for b in (self.play_btn, self.stop_btn, self.replace_btn, self.reset_btn, self.route_all,
+                  self.marker_btn, self.timeline_btn):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         for s in (self.start, self.end, self.fade_in, self.fade_out, self.delay):
@@ -1119,8 +1136,11 @@ class Inspector(QFrame):
         dl.addWidget(self.lbl_delay)
         dl.addWidget(self.delay)
         g.addLayout(dl, 4, 4)
+        self._group_row_layout.addWidget(self.timeline_btn)
         btns = QHBoxLayout()
         btns.addStretch()
+        btns.addWidget(self.pin_box)
+        btns.addWidget(self.marker_btn)
         btns.addWidget(self.play_btn)
         btns.addWidget(self.stop_btn)
         g.addLayout(btns, 3, 5, 1, 2)
@@ -1148,7 +1168,8 @@ class Inspector(QFrame):
         self.media_only = [self.file_label, self.replace_btn, self.route_label, self.route,
                            self.route_all, self.lbl_start, self.start, self.lbl_end, self.end,
                            self.reset_btn, self.lbl_fi, self.fade_in, self.lbl_fo,
-                           self.fade_out, self.lbl_delay, self.delay]
+                           self.fade_out, self.lbl_delay, self.delay, self.marker_btn,
+                           self.pin_box]
 
         self.group_mode.activated.connect(self._group_opts_changed)
         self.net_dev.activated.connect(self._net_dev_changed)
@@ -1189,6 +1210,11 @@ class Inspector(QFrame):
         self.timeline.playFrom.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
         self.wave.trimsChanged.connect(self._wave_edited)
+        self.wave.markersChanged.connect(self._markers_dragged)
+        self.wave.markerEdit.connect(self.edit_marker)
+        self.wave.menuRequested.connect(self._wave_menu)
+        self.marker_btn.clicked.connect(lambda: self.add_marker())
+        self.pin_box.clicked.connect(self._pin_changed)
         self.wave.cursorMoved.connect(self._cursor_moved)
         self.wave.playFrom.connect(
             lambda t: self.cue and self.main.fire(self.cue, from_pos=t, audition=True))
@@ -1487,15 +1513,14 @@ class Inspector(QFrame):
         self.edited.emit(self.cue, False)
 
     def _timeline_delay(self, cue_id, value):
-        child = self.main.show_.find(cue_id)
-        if child is None:
-            return
-        g = self.main.show_.parent_of(cue_id)
-        if g is not None and g.is_playlist:          # the bar's start -> the gap before it
-            base = next((ln.base for ln in self.timeline.lanes if ln.cue_id == cue_id), 0.0)
-            value = round(max(0.0, value - base), 3)
-        child.delay = value
-        self.edited.emit(child, False)
+        self.main.set_lane_delay(cue_id, value, self.timeline.lanes)
+
+    def reflect_delay(self, cue: Cue):
+        """Show a delay changed elsewhere (a timeline drag) without reloading the panel."""
+        was = self._loading
+        self._loading = True
+        self.delay.setValue(cue.delay)
+        self._loading = was
 
     def _group_opts_enable(self):
         c = self.cue
@@ -1538,24 +1563,137 @@ class Inspector(QFrame):
 
     def refresh_timeline(self):
         """Redraw the group's lanes from its cues. A playlist's cues sit end to end."""
-        from opencue.timeline import Lane
         g = self.cue
         if g is None or not g.is_group:
             return
-        lanes = []
-        t = 0.0
-        for k, ch in enumerate(g.children, 1):
-            dur = self.main.media.duration(ch)
-            length = ch.play_length(dur)
-            label = f"{ch.number}  {ch.name}".strip()
-            if g.is_playlist:
-                lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
-                                  ch.fade_in, ch.fade_out, base=t))
-                t += ch.delay + (length if length is not None else 3.0)
+        self.timeline.set_lanes(self.main.group_lanes(g))
+
+    # ------------------------------------------------------------ markers
+
+    def _marker_cue(self, quiet: bool = False) -> Cue | None:
+        c = self.cue
+        if c is None or not c.has_media or not self.duration or not self.wave.loaded:
+            if not quiet:
+                self.main.flash("Markers go on audio and video cues: select one first.", error=True)
+            return None
+        return c
+
+    def _store_markers(self, c: Cue, markers: list, what: str = ""):
+        c.markers = clean_markers(markers)
+        if c is self.cue:
+            self.wave.set_markers(c.markers)
+        self.edited.emit(c, False)
+        if what:
+            self.main.flash(what)
+
+    def add_marker(self, t: float | None = None) -> bool:
+        """A new marker at t; by default at the playhead while the cue plays (so M can be
+        tapped on the beat), otherwise at the green point."""
+        if self.main._edit_blocked():
+            return False
+        c = self._marker_cue()
+        if c is None:
+            return False
+        if t is None:
+            if self.wave.play_pos is not None:
+                t = c.start + self.wave.play_pos
+            elif self.wave.cursor is not None:
+                t = self.wave.cursor
             else:
-                lanes.append(Lane(ch.id, label, ch.kind, ch.delay, length,
-                                  ch.fade_in, ch.fade_out))
-        self.timeline.set_lanes(lanes)
+                self.main.flash("Click the waveform where the marker goes (or play the cue), "
+                                "then press M.", error=True)
+                return False
+        t = round(min(max(0.0, t), self.duration), 3)
+        if any(abs(m["t"] - t) < 0.01 for m in c.markers):
+            self.main.flash(f"There is already a marker at {fmt_time(t)}.")
+            return False
+        markers = c.markers + [{"t": t, "name": ""}]
+        n = sorted(m["t"] for m in markers).index(t) + 1
+        self._store_markers(c, markers, f"Marker {n} at {fmt_time(t)}. "
+                                        "Double-click it to name it; drag it to move it.")
+        return True
+
+    def edit_marker(self, index: int):
+        """Type a marker's exact time and its name."""
+        c = self._marker_cue()
+        if c is None or not (0 <= index < len(self.wave.markers)) or self.main._edit_blocked():
+            return
+        m = self.wave.markers[index]
+        num = self.wave.marker_numbers().get(index, index + 1)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Marker {num}")
+        form = QFormLayout(dlg)
+        when = QDoubleSpinBox()
+        when.setRange(0.0, float(self.duration))
+        when.setDecimals(3)
+        when.setSingleStep(0.1)
+        when.setSuffix(" s")
+        when.setValue(float(m["t"]))
+        when.setToolTip("Seconds from the start of the file")
+        name = QLineEdit(m.get("name", ""))
+        name.setPlaceholderText(f"{num} (a name, e.g. \"Lights: blackout\")")
+        form.addRow("Time in the file", when)
+        form.addRow("Name", name)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        name.setFocus()
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        markers = [dict(x) for x in self.wave.markers]
+        markers[index] = {"t": round(when.value(), 3), "name": name.text().strip()}
+        self._store_markers(c, markers)
+
+    def delete_marker(self, index: int):
+        c = self._marker_cue()
+        if c is None or not (0 <= index < len(self.wave.markers)) or self.main._edit_blocked():
+            return
+        num = self.wave.marker_numbers().get(index, index + 1)
+        markers = [dict(x) for k, x in enumerate(self.wave.markers) if k != index]
+        self._store_markers(c, markers, f"Marker {num} deleted (Ctrl+Z brings it back).")
+
+    def delete_all_markers(self):
+        c = self._marker_cue()
+        if c is None or not c.markers or self.main._edit_blocked():
+            return
+        n = len(c.markers)
+        self._store_markers(c, [], f"{n} marker{'s' if n > 1 else ''} deleted (Ctrl+Z brings them back).")
+
+    def _markers_dragged(self, markers: list):
+        c = self.cue
+        if c is None or not c.has_media:
+            return
+        c.markers = clean_markers(markers)
+        self.edited.emit(c, False)
+
+    def _wave_menu(self, t: float, index: int, where):
+        c = self.cue
+        if c is None or not c.has_media:
+            return
+        m = QMenu(self)
+        if index >= 0 and not self.main.show_mode:
+            num = self.wave.marker_numbers().get(index, index + 1)
+            label = self.wave.markers[index].get("name") or str(num)
+            m.addAction(f"Rename / move marker “{label}”…", lambda: self.edit_marker(index))
+            m.addAction(f"Delete marker “{label}”", lambda: self.delete_marker(index))
+            m.addSeparator()
+        mt = self.wave.markers[index]["t"] if index >= 0 else t
+        m.addAction(f"Play from {fmt_time(mt)}",
+                    lambda: (self.wave.set_cursor(mt),
+                             self.main.fire(c, from_pos=mt, audition=True)))
+        if not self.main.show_mode:
+            m.addAction(f"Add marker here ({fmt_time(t)})", lambda: self.add_marker(t))
+            a = m.addAction("Delete all markers", self.delete_all_markers)
+            a.setEnabled(bool(c.markers))
+        m.exec(where)
+
+    def _pin_changed(self, on):
+        c = self.cue
+        if self._loading or c is None or not c.has_media:
+            return
+        c.pin = bool(on)
+        self.edited.emit(c, False)
 
     def _cursor_moved(self, t):
         """Clicked the waveform / filmstrip: if this cue is playing, jump there now."""
@@ -1713,7 +1851,7 @@ class Inspector(QFrame):
                 self.group_mode, self.loop_box, self.loop_count, self.shuffle_box,
                 self.hotkey, self.learn_btn, self.unlearn_btn, *self._send_widgets,
                 self.route,
-                self.route_all, self.replace_btn]
+                self.route_all, self.replace_btn, self.marker_btn, self.pin_box]
 
     def apply_lock(self):
         """Show Mode: look but don't touch. ▶ Play / Stop, the flag and the
@@ -1784,6 +1922,8 @@ class Inspector(QFrame):
             f"Raises or lowers every cue in the {'playlist' if is_pl else 'group'} together"
             if is_group else "")
         self.fill_triggers()
+        self.wave.set_markers(cue.markers if cue is not None and cue.has_media else [])
+        self.pin_box.setChecked(bool(cue is not None and cue.pin))
         if cue is None:
             self.number.clear()
             self.name.clear()
@@ -2462,6 +2602,8 @@ class MainWindow(QMainWindow):
         self._followed: dict[str, float] = {}        # ↓ scheduled: no new ↓ for this cue before…
         self._auto_fired: set[str] = set()           # started by ↓ or ⇊, not by GO itself
         self._auditioning: set[str] = set()          # cue ids playing to the audition output
+        self._strip_seen: dict[str, float] = {}      # playing cue id -> when it started (strip)
+        self.timeline_win: TimelineWindow | None = None
         self.aud_engine: AudioEngine | None = None   # audition on another sound device
         self.show_mode = settings.show_mode           # editing locked during the show
         self.midi_in = None                           # midi.Input / midi.Output, when chosen
@@ -2664,9 +2806,11 @@ class MainWindow(QMainWindow):
         self.next_notes.setStyleSheet("color:#e8c97a; font-style:italic;")
         self.next_notes.setToolTip("The notes of the cue on stand-by")
         self.next_notes.hide()
+        self.playing_strip = PlayingStrip()
         info.addWidget(nl)
         info.addWidget(self.next_label)
         info.addWidget(self.next_notes)
+        info.addWidget(self.playing_strip)
         info.addWidget(self.running_label)
         info.addStretch()
         top.addLayout(info, 1)
@@ -2712,7 +2856,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&File")
         act(m, "New Show", self.new_show, "Ctrl+N")
         act(m, "Open Show…", lambda: self.open_show(), "Ctrl+O")
-        act(m, "Save", self.save, "Ctrl+S")
+        self.a_save = act(m, "Save", self.save, "Ctrl+S")
         act(m, "Save As…", self.save_as, "Ctrl+Shift+S")
         m.addSeparator()
         act(m, "Import QLab Workspace…", lambda: self.import_qlab())
@@ -2736,6 +2880,9 @@ class MainWindow(QMainWindow):
         self.a_midicue = act(m, "Add MIDI Cue", self.add_midi_cue, "Ctrl+Shift+M")
         self.a_delete = act(m, "Delete Cue", self.delete_cue, "Delete")
         m.addSeparator()
+        self.a_marker = act(m, "Add Marker (at the playhead or the green point)",
+                            lambda: self.inspector.add_marker(), "M")
+        m.addSeparator()
         self.a_up = act(m, "Move Up", lambda: self.move_cue(-1), "Ctrl+Up")
         self.a_down = act(m, "Move Down", lambda: self.move_cue(1), "Ctrl+Down")
         m.addSeparator()
@@ -2751,6 +2898,7 @@ class MainWindow(QMainWindow):
         act(m, "Stop All (fade)\tEsc", self.stop_all)
         act(m, "Stop All Instantly\tEsc Esc", self.panic)
         self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
+        self.a_timeline = act(m, "Timeline Window…", lambda: self.open_timeline(), "Ctrl+Shift+T")
         m.addSeparator()
         self.a_play = act(m, "Play Selected Cue",
                           lambda: self._selected() and self.fire(self._selected(), audition=True), "Ctrl+P")
@@ -2863,6 +3011,99 @@ class MainWindow(QMainWindow):
             self.tree.setCurrentItem(item)
             self.tree.scrollToItem(item)
 
+    # ------------------------------------------------------------ group timelines
+
+    def group_lanes(self, g: Cue, waves: bool = False) -> list:
+        """The lanes of a group's timeline. A playlist's cues sit end to end.
+        `waves`: also hand over each cue's waveform (the Timeline window draws it)."""
+        lanes = []
+        t = 0.0
+        for k, ch in enumerate(g.children, 1):
+            dur = self.media.duration(ch)
+            length = ch.play_length(dur)
+            marks, peaks, src, norm = [], None, None, False
+            if ch.has_media:
+                end = ch.effective_end(dur)
+                marks = [(m["t"] - ch.start, m.get("name", "")) for m in ch.markers
+                         if m["t"] >= ch.start and (end is None or m["t"] <= end)]
+                if waves and dur:
+                    if ch.kind == "audio":
+                        a = self.media.audio.get(ch.path)
+                        peaks = a.peaks if a else None
+                    elif not ch.path.lower().endswith(tuple(STILL_EXTS)):
+                        vis = self.media.visuals.get(ch.path)
+                        if vis is None:
+                            self.media.request_visual(ch)
+                        peaks, norm = (vis.peaks if vis else None), True
+                    src = (dur, ch.start, end)
+            if g.is_playlist:
+                lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
+                                  ch.fade_in, ch.fade_out, base=t, markers=marks, peaks=peaks,
+                                  src=src, normalize=norm))
+                t += ch.delay + (length if length is not None else 3.0)
+            else:
+                lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
+                                  length, ch.fade_in, ch.fade_out, markers=marks, peaks=peaks,
+                                  src=src, normalize=norm))
+        return lanes
+
+    def set_lane_delay(self, cue_id: str, value: float, lanes: list):
+        """A bar was dragged in a timeline: its start -> the cue's delay
+        (in a playlist, the gap after the cue above)."""
+        child = self.show_.find(cue_id)
+        if child is None or self.show_mode:
+            return
+        g = self.show_.parent_of(cue_id)
+        if g is not None and g.is_playlist:
+            base = next((ln.base for ln in lanes if ln.cue_id == cue_id), 0.0)
+            value = round(max(0.0, value - base), 3)
+        child.delay = value
+        if self.inspector.cue is child:
+            self.inspector.reflect_delay(child)
+        self._cue_edited(child, False)
+
+    def _group_of(self, cue: Cue | None) -> Cue | None:
+        if cue is None:
+            return None
+        return cue if cue.is_group else self.show_.parent_of(cue.id)
+
+    def open_timeline(self):
+        """Show ▸ Timeline Window: the selected group (or the selected cue's group), big."""
+        g = self._group_of(self._selected())
+        if g is None and (self.timeline_win is None or self.timeline_win.group() is None):
+            self.flash("Select a group (or a cue in a group) first: the Timeline window shows "
+                       "a group's cues side by side.", error=True)
+            return
+        if self.timeline_win is None:
+            self.timeline_win = TimelineWindow(self)
+        if g is not None:
+            self.timeline_win.show_group(g)
+        self.timeline_win.show()
+        self.timeline_win.raise_()
+        self.timeline_win.activateWindow()
+
+    def _tl_visible(self) -> bool:
+        return self.timeline_win is not None and self.timeline_win.isVisible()
+
+    def _tl_refresh(self):
+        if self._tl_visible():
+            self.timeline_win.refresh()
+
+    def _tl_follow(self, cue: Cue | None):
+        """The Timeline window follows the cue list (and keeps its group otherwise)."""
+        if not self._tl_visible():
+            return
+        g = self._group_of(cue)
+        if g is not None:
+            self.timeline_win.show_group(g)
+        else:
+            self.timeline_win.refresh()
+
+    def keys_here(self) -> bool:
+        """GO and Esc work in this window and in the Timeline window."""
+        aw = QApplication.activeWindow()
+        return aw is self or (self.timeline_win is not None and aw is self.timeline_win)
+
     def _typing(self) -> bool:
         return isinstance(QApplication.focusWidget(), TEXT_INPUTS)
 
@@ -2946,6 +3187,7 @@ class MainWindow(QMainWindow):
         sel_id = sel.data(0, ROLE_ID) if sel is not None else None
         self.show_ = Show.from_snapshot(state, self.show_.file)
         self._populate(select_id=sel_id)
+        self._tl_refresh()
         self._update_undo_actions()
         self.autosave_timer.start()
 
@@ -3237,6 +3479,7 @@ class MainWindow(QMainWindow):
             self._refresh_row(g)
             if self.inspector.cue is g:
                 self.inspector.refresh_timeline()
+        self._tl_refresh()
 
     def _populate(self, select_id: str | None = None):
         self._init_show_defaults()
@@ -3298,6 +3541,7 @@ class MainWindow(QMainWindow):
             self.next_label.setText(label)
             self.next_label.setStyleSheet("")
         self._update_next_notes()
+        self._tl_follow(cue)
 
     def _update_next_notes(self):
         sb = self._standby()
@@ -3320,6 +3564,7 @@ class MainWindow(QMainWindow):
         sel = self._selected()
         if sel is not None and sel.kind == "video" and sel.path == path:
             self.inspector.set_cue(sel)
+        self._tl_refresh()
 
     def _cue_edited(self, cue: Cue, level_only: bool):
         self._refresh_with_group(cue)
@@ -3479,7 +3724,7 @@ class MainWindow(QMainWindow):
         for a in (self.a_add, self.a_stopcue, self.a_fadecue, self.a_netcue, self.a_midicue,
                   self.a_delete, self.a_up, self.a_down, self.a_group, self.a_ungroup,
                   self.a_playlist, self.a_renumber, self.a_settings, self.a_findmedia,
-                  self.a_netdev):
+                  self.a_netdev, self.a_marker):
             a.setEnabled(not on)
         self.a_lock.setChecked(on)
         self.a_lock.setText("Leave Show Mode (Unlock Editing)" if on else "Show Mode (Lock Editing)")
@@ -3490,6 +3735,7 @@ class MainWindow(QMainWindow):
         self._update_undo_actions()
         self._update_title()
         self.inspector.set_cue(self._selected())
+        self._tl_refresh()
 
     # ------------------------------------------------------------ check show
 
@@ -4895,8 +5141,41 @@ class MainWindow(QMainWindow):
             st[sel.id][0] if sel and sel.id in st and sel.has_media and st[sel.id][0] >= 0 else None)
         if sel is not None and sel.is_group:
             self.inspector.timeline.set_play_pos(self._group_pos(sel, st))
+        self._update_strip(st)
+        if self._tl_visible():
+            g = self.timeline_win.group()
+            self.timeline_win.set_play_pos(self._group_pos(g, st) if g is not None else None)
         if self.engine.underruns > 20 and not self.banner.isVisible():
             self._update_banner()
+
+    def _update_strip(self, st: dict):
+        """The playing strip at the top: a pinned cue that plays, else the earliest
+        cue still playing (show cues before ▶ Play auditions)."""
+        now = time.monotonic()
+        for cid in [c for c in self._strip_seen if c not in st]:
+            del self._strip_seen[cid]
+        playing = []
+        for c in self.show_.all_cues():
+            if not c.has_media or c.id not in st or st[c.id][0] < 0:
+                continue
+            self._strip_seen.setdefault(c.id, now - st[c.id][0])
+            playing.append(c)
+        if not playing:
+            self.playing_strip.clear()
+            return
+        c = min(playing, key=lambda x: (not x.pin, x.id in self._auditioning, self._strip_seen[x.id]))
+        dur = self.media.duration(c)
+        peaks, norm = None, False
+        if c.kind == "audio":
+            a = self.media.audio.get(c.path)
+            peaks = a.peaks if a else None
+        else:
+            vis = self.media.visuals.get(c.path)
+            peaks, norm = (vis.peaks if vis else None), True
+        self.playing_strip.show_cue(c.id, f"{c.number}  {c.name}".strip(), peaks, dur, c.start,
+                                    c.effective_end(dur), c.marker_times(), norm, c.pin)
+        el, length, stopping = st[c.id]
+        self.playing_strip.set_progress(el, length, stopping, len(playing) - 1)
 
     FOLLOW_LOOKAHEAD = 0.35     # seconds: schedule ↓ this early so the next cue starts on time
 
@@ -5259,7 +5538,10 @@ class MainWindow(QMainWindow):
             "Ctrl+Shift+M — add a MIDI cue\n"
             "A cue's own hotkey (set in its panel) fires that cue\n"
             "Ctrl+K — Check Show (missing files, bad cue numbers…)\n"
-            "Ctrl+L — Show Mode: lock editing for the show, on/off\n\n"
+            "Ctrl+L — Show Mode: lock editing for the show, on/off\n"
+            "Ctrl+Shift+T — Timeline window: a group's cues side by side, big\n"
+            "M — add a marker to the selected cue (at the playhead while it plays,\n"
+            "      otherwise at the green point)\n\n"
             "The GO key and Esc also work when a video window has focus.\n"
             "Change the GO key in File ▸ Settings.\n\n"
             "Then (the icon after a cue's name, click it to change):\n"
@@ -5269,7 +5551,9 @@ class MainWindow(QMainWindow):
             "          if the cue is playing, it jumps there)\n"
             "  double-click — play from that point\n"
             "  drag the yellow markers — trim start and end\n"
-            "  drag the white squares — set the fades"))
+            "  drag the white squares — set the fades\n"
+            "  pink lines are your markers: click one to listen from it, drag it to move it,\n"
+            "  double-click it to name it; right-click to add or delete markers"))
 
     def about(self):
         QMessageBox.about(self, APP_NAME, (
@@ -5296,6 +5580,8 @@ class MainWindow(QMainWindow):
                 self.show_.write()
             except OSError:
                 pass
+        if self.timeline_win is not None:
+            self.timeline_win.close()
         self.ui_timer.stop()
         self._close_control()
         self.engine.stop()
@@ -5331,7 +5617,7 @@ class KeyFilter(QObject):
             return self._hotkey(ev)
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return False                       # dialogs and menus keep their keys
-        if not self.w.isActiveWindow():
+        if not self.w.keys_here():
             return False
         if ev.isAutoRepeat():
             return True                        # holding the key never fires twice
@@ -5363,7 +5649,7 @@ class KeyFilter(QObject):
             return False
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return False
-        if not self.w.isActiveWindow():
+        if not self.w.keys_here():
             return False
         fw = QApplication.focusWidget()
         if isinstance(fw, self.TYPING) or isinstance(fw, QKeySequenceEdit) or \

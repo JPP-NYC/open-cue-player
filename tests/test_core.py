@@ -3,6 +3,7 @@
 Run from the project folder:   python -m tests.test_core
 """
 
+import json
 import os
 import shutil
 import sys
@@ -20,7 +21,7 @@ os.environ["XDG_CACHE_HOME"] = str(TMP / "cache")
 
 from opencue import media                                   # noqa: E402
 from opencue.engine import AudioEngine, db_to_gain           # noqa: E402
-from opencue.model import Cue, Show, group_length, make_show_file  # noqa: E402
+from opencue.model import SHOW_EXT, Cue, Show, group_length, make_show_file  # noqa: E402
 
 RATE = 48000
 
@@ -494,6 +495,33 @@ def test_screen_numbers_for_mpv():
         assert isinstance(mons, list) and all(r > x and b > y for x, y, r, b in mons), mons
         note = f" ({len(mons)} monitor(s) here)"
     print(f"ok  Screen numbers: the menu's screens are matched to mpv's on Windows{note}")
+
+
+def test_markers_and_pin_saved():
+    from opencue.history import describe
+    from opencue.model import clean_markers
+    a = Cue(kind="audio", path=str(TMP / "m.wav"), number="1", name="Song",
+            markers=[{"t": 6, "name": "Out"}, {"t": "2.5"}, {"name": "no time"}, {"t": -1}],
+            pin=True)
+    a.markers = clean_markers(a.markers)
+    assert a.markers == [{"t": 0.0, "name": ""}, {"t": 2.5, "name": ""}, {"t": 6.0, "name": "Out"}]
+    assert a.marker_times() == [0.0, 2.5, 6.0]
+    show = Show(cues=[a])
+    before = show.snapshot()
+    f = TMP / "Markers" / ("Markers" + SHOW_EXT)
+    show.write(str(f))
+    back = Show.read(str(f))
+    assert back.cues[0].markers == a.markers and back.cues[0].pin is True
+    # an older show (no markers, no pin) still opens; bad markers are dropped
+    data = json.loads(show.to_json(None))
+    del data["cues"][0]["markers"], data["cues"][0]["pin"]
+    old = Show.from_data(data, Path("/"), None)
+    assert old.cues[0].markers == [] and old.cues[0].pin is False
+    data["cues"][0]["markers"] = "junk"
+    assert Show.from_data(data, Path("/"), None).cues[0].markers == []
+    a.markers = a.markers[1:]
+    assert describe(before, show.snapshot()) == "edit cue 1 (markers)"
+    print("ok  Markers and pin: saved in the show, cleaned up, named in Undo")
 
 
 if __name__ == "__main__":
