@@ -1,7 +1,8 @@
-# Open Cue Player — prototype 0.13.1
+# Open Cue Player — prototype 0.13.2
 
 A simple, free cue player for theater, cabaret and schools.
-Space fires the next cue, Esc stops everything. Audio and video cues, fades,
+Space fires the next cue, Shift+Space fades out what's playing and fires
+the next cue, Esc stops everything. Audio and video cues, fades,
 drag-to-trim on the waveform, group cues, auto-follow, and a picker for each
 cue's output or screen.
 
@@ -10,6 +11,16 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## What's new in 0.13.2: Fade & GO
+
+- **Shift+Space = Fade & GO.** Everything that's playing fades out while
+  the cue at the GO marker starts: a crossfade in one key. The fade takes
+  2 s by default (File ▸ Settings ▸ Fade & GO fade), separate from Esc.
+  Shift+click on the GO button does the same, and so does Shift with the
+  other GO keys (Enter, Page Down). It's in the Show menu too.
+- Like Esc, the cues that fade out don't start their ↓ next cue when they
+  end, and cues still waiting in their delay are cancelled.
 
 ## Fixed in 0.13.1
 
@@ -374,6 +385,8 @@ networks if you use OSC.
 - **Add cues:** drag audio or video files (or a whole folder) into the cue list.
 - **GO:** press **Space**. The cue marked ▶ plays and the marker moves down.
   Click any cue (or use the arrow keys) to choose what plays next.
+- **Fade & GO:** **Shift+Space** fades out everything playing (2 s by
+  default) while the cue marked ▶ starts.
 - **Stop:** **Esc** fades everything out (1 s by default).
   **Esc twice** stops instantly.
 - **Edit a cue:** select it and use the panel at the bottom.
@@ -415,6 +428,8 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Outputs to use:** how many outputs of your interface the cues can pick
   from. Keep 2 with "System default".
 - **Buffer size:** 512 is a good start. If you hear crackles, use 1024.
+- **Fade & GO fade:** how long Shift+Space takes to fade out what's
+  playing (2 s).
 - **Double-GO protection:** a second Space within 0.3 s is ignored.
 - **Keep a black screen up between video cues:** off by default (the video
   window closes). Turn it on when a projector is in the room.

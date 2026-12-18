@@ -331,6 +331,8 @@ class Settings:
                     lambda s, v: s.q.setValue("audio/rate", v))
     stop_fade = property(lambda s: s._get("show/stop_fade", 1.0, float),
                          lambda s, v: s.q.setValue("show/stop_fade", v))
+    fade_go = property(lambda s: s._get("show/fade_go", 2.0, float),
+                       lambda s, v: s.q.setValue("show/fade_go", v))
     double_go = property(lambda s: s._get("show/double_go", 0.3, float),
                          lambda s, v: s.q.setValue("show/double_go", v))
     midi_in = property(lambda s: s._get("control/midi_in", "", str),
@@ -2028,6 +2030,15 @@ class SettingsDialog(QDialog):
         self.stop_fade.setValue(settings.stop_fade)
         form.addRow("Stop All (Esc) fade", self.stop_fade)
 
+        self.fade_go = QDoubleSpinBox()
+        self.fade_go.setRange(0, 10)
+        self.fade_go.setSingleStep(0.5)
+        self.fade_go.setSuffix(" s")
+        self.fade_go.setValue(settings.fade_go)
+        self.fade_go.setToolTip("Shift + the GO key (or Shift+click GO): everything playing fades out\n"
+                                "over this time while the next cue starts.")
+        form.addRow("Fade && GO (Shift+GO) fade", self.fade_go)
+
         self.double_go = QDoubleSpinBox()
         self.double_go.setRange(0, 2)
         self.double_go.setSingleStep(0.1)
@@ -2166,6 +2177,7 @@ class SettingsDialog(QDialog):
         s.channels = self.channels.currentData()
         s.audition = self.audition.currentData() or ""
         s.stop_fade = self.stop_fade.value()
+        s.fade_go = self.fade_go.value()
         s.double_go = self.double_go.value()
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
@@ -2483,7 +2495,8 @@ class MainWindow(QMainWindow):
         self.engine = self._make_engine(start=False)    # opened once the window is up
         self.video = VideoOutput(self)
         self._configure_video()
-        self.video.keyPressed.connect(lambda k: self.go() if k == "go" else self.stop_all())
+        self.video.keyPressed.connect(
+            lambda k: self.go() if k == "go" else self.fade_go() if k == "fadego" else self.stop_all())
         self.video.wantFocus.connect(self.take_focus)
         self.video.error.connect(lambda m: self.flash(m, error=True))
         self.video.cueEnded.connect(self._video_closed)
@@ -2591,9 +2604,11 @@ class MainWindow(QMainWindow):
 
     def _apply_go_key(self):
         label = GO_KEYS[self.settings.go_key][0].split(" (")[0]
-        self.go_btn.setToolTip(f"Fire the next cue ({label})")
-        self.next_caption.setText(f"NEXT  ({label})")
+        self.go_btn.setToolTip(f"Fire the next cue ({label}).\n"
+                               f"Shift+click or Shift+{label}: fade out what's playing and GO.")
+        self.next_caption.setText(f"NEXT  ({label} = GO  ·  Shift+{label} = Fade & GO)")
         self.go_act.setText(f"GO\t{label}")
+        self.fade_go_act.setText(f"Fade && GO\tShift+{label}")
         self._configure_video()
 
     def _init_show_defaults(self):
@@ -2616,7 +2631,7 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
         self.go_btn = big_button("GO", "#2e7d32", "Fire the next cue")
         self.stop_btn = big_button("STOP", "#b71c1c", "Stop everything with a fade (Esc). Press Esc twice to stop instantly.")
-        self.go_btn.clicked.connect(self.go)
+        self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
         left = QVBoxLayout()
         left.setSpacing(6)
@@ -2732,6 +2747,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("&Show")
         self.go_act = act(m, "GO", self.go)
+        self.fade_go_act = act(m, "Fade && GO", self.fade_go)
         act(m, "Stop All (fade)\tEsc", self.stop_all)
         act(m, "Stop All Instantly\tEsc Esc", self.panic)
         self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
@@ -3826,6 +3842,25 @@ class MainWindow(QMainWindow):
         last, _ = self._fire_from_list(item)
         self._advance_from(last)
 
+    def fade_go(self):
+        """Shift + GO key: everything playing fades out (the Fade & GO time in
+        Settings) while the cue at the GO marker starts, a crossfade."""
+        if time.monotonic() - self.last_go < self.settings.double_go:
+            return
+        if self._standby_item() is not None:
+            fade = self.settings.fade_go
+            if self._running:
+                self.flash(f"Fade & GO: what was playing fades out over {fade:.1f} s.")
+            self._stop_everything(fade)
+        self.go()
+
+    def _go_clicked(self):
+        """The GO button: Shift+click is Fade & GO."""
+        if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.fade_go()
+        else:
+            self.go()
+
     def _next_item(self, item, warn: bool = True):
         """The main-list row that comes after this one: its "Go to cue" target
         if it has one, otherwise the next row (None at the end of the list)."""
@@ -4726,6 +4761,18 @@ class MainWindow(QMainWindow):
             return
         self.last_esc = now
         fade = self.settings.stop_fade
+        self._stop_everything(fade)
+        if self._running:
+            self.flash(f"Stopping everything ({fade:.1f} s fade). Press Esc again to stop instantly.")
+
+    def panic(self):
+        self._stop_everything(0.0)
+        self.last_esc = 0.0
+        self.flash("Stopped instantly.")
+
+    def _stop_everything(self, fade: float):
+        """Stop every cue (audio, video, playlists, cues still waiting to start)
+        with this fade. Nothing stopped here triggers its ↓ auto-follow."""
         self._stop_requested.update(self._top_running)
         self._armed.clear()
         self._cancel_pending()
@@ -4734,20 +4781,6 @@ class MainWindow(QMainWindow):
         for eng in self._engines():
             eng.stop_all(fade)
         self.video.stop(fade)
-        if self._running:
-            self.flash(f"Stopping everything ({fade:.1f} s fade). Press Esc again to stop instantly.")
-
-    def panic(self):
-        self._stop_requested.update(self._top_running)
-        self._armed.clear()
-        self._cancel_pending()
-        self._stop_runs.clear()
-        self._playlists.clear()
-        for eng in self._engines():
-            eng.stop_all(0.0)
-        self.video.stop(0.0)
-        self.last_esc = 0.0
-        self.flash("Stopped instantly.")
 
     def _video_closed(self, cue_id: str):
         """A video window was closed by hand: treat it like stopping that cue."""
@@ -5206,6 +5239,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Keyboard shortcuts", (
             f"{GO_KEYS[self.settings.go_key][0].split(' (')[0]} — GO (fire the cue at the ▶ marker; "
             "press again for the next one)\n"
+            f"Shift+{GO_KEYS[self.settings.go_key][0].split(' (')[0]} — Fade & GO: what's playing fades out "
+            f"({self.settings.fade_go:.1f} s, set in Settings) while the next cue starts\n"
             "Esc — Stop all, with a fade\n"
             "Esc twice — Stop all instantly\n"
             "Up / Down — choose what GO fires next\n"
@@ -5301,11 +5336,16 @@ class KeyFilter(QObject):
         if ev.isAutoRepeat():
             return True                        # holding the key never fires twice
         if key in go_keys:
-            if ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
+            mods = ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            shift = mods == Qt.KeyboardModifier.ShiftModifier
+            if mods != Qt.KeyboardModifier.NoModifier and not shift:
                 return False
             if isinstance(QApplication.focusWidget(), self.TYPING):
                 return False                   # typing a cue name
-            self.w.go()
+            if shift:
+                self.w.fade_go()               # Shift+GO: fade out what plays, then GO
+            else:
+                self.w.go()
             return True
         fw = QApplication.focusWidget()
         if isinstance(fw, JumpField):

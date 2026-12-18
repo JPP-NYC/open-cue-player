@@ -2,4 +2,4 @@
 
 APP_NAME = "Open Cue Player"
 APP_ID = "opencue"
-__version__ = "0.13.1"
+__version__ = "0.13.2"

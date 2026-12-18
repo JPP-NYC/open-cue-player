@@ -110,6 +110,35 @@ def main():
     assert not w.engine.status()
     print("ok  Esc fade stop, Esc Esc instant stop")
 
+    # Shift+Space = Fade & GO: what plays fades out while the standby cue starts
+    w.settings.fade_go = 0.6
+    w.tree.setCurrentItem(w.tree.topLevelItem(0))
+    wait(app, 0.4)
+    old = w.show_.cues[0]
+    QTest.keyClick(w.tree, Qt.Key.Key_Space, Qt.KeyboardModifier.ShiftModifier)   # nothing playing: a plain GO
+    wait(app, 0.4)
+    assert w.engine.is_playing(old.id), w.engine.status()
+    new = w._standby()
+    assert new is not old
+    QTest.keyClick(w.tree, Qt.Key.Key_Space, Qt.KeyboardModifier.ShiftModifier)
+    wait(app, 0.2)
+    st = w.engine.status()
+    assert st[old.id].stopping and new.id in st and not st[new.id].stopping, st
+    assert w._standby() is not new                    # the marker moved on, as with GO
+    wait(app, 0.8)
+    assert not w.engine.is_playing(old.id) and w.engine.is_playing(new.id), w.engine.status()
+    assert "Fade && GO" in w.fade_go_act.text() and "Shift+Space" in w.fade_go_act.text()
+    after = w._standby()
+    QTest.mouseClick(w.go_btn, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)  # Shift+click GO
+    wait(app, 0.2)
+    st = w.engine.status()
+    assert st[new.id].stopping and after.id in st and not st[after.id].stopping, st
+    QTest.keyClick(w.tree, Qt.Key.Key_Escape)
+    QTest.keyClick(w.tree, Qt.Key.Key_Escape)
+    wait(app, 0.1)
+    assert not w.engine.status()
+    print("ok  Shift+Space fade & GO: the playing cue fades out, the standby cue starts at once")
+
     # Typing a space in the name field must not fire GO
     w.tree.setCurrentItem(w.items[c1.id])
     w.inspector.name.setFocus()
