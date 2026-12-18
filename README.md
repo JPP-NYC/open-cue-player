@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.15
+# Open Cue Player — prototype 0.15.1
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,13 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## Fixed in 0.15.1
+
+- **The waveform's scale is readable again.** With the start of a cue at the
+  very beginning of the file, the yellow start handle and the fade-in square
+  covered the 1.0 / 0 / −1.0 numbers on the left. The numbers now sit clear
+  of the handles, in every look and text size.
 
 ## What's new in 0.15: three looks, new waveforms, a clearer top of the window
 

@@ -22,6 +22,7 @@ MIN_LEN = 0.05      # shortest allowed cue, seconds
 HIT = 8             # pixels, how close the mouse must be to grab a handle
 MIN_VIEW = 0.2      # zoomed all the way in: this many seconds across the waveform
 RAW_LIMIT = 1_500_000   # zoomed in to fewer samples than this: draw from the samples themselves
+HANDLE_HALF = 6     # pixels the trim triangles and fade squares reach past their line
 
 # Colors come from the look (theme.py): wave, wave_off, trim (yellow handles), fade_line,
 # playhead (red), cursor (the green point), ruler, marker (pink, apart from the trims).
@@ -284,8 +285,14 @@ class WaveformView(QWidget):
         return self.wave is not None and not self.thumbs
 
     def _gutter(self) -> int:
-        """Room on the left for L / R and the 1.0 / 0 / −1.0 scale."""
-        return theme.px(40) if self._stereo() else 0
+        """Room on the left for L / R and the 1.0 / 0 / −1.0 scale, plus room for
+        the start handles, which reach past the left edge of the picture."""
+        return theme.px(40) + HANDLE_HALF + 2 if self._stereo() else 0
+
+    def _scale_right(self) -> float:
+        """Where the scale's numbers end: clear of the start trim and fade-in
+        handles when they sit at the very start of the picture."""
+        return self._area().left() - HANDLE_HALF - 4
 
     def _area(self) -> QRectF:
         g = self._gutter()
@@ -505,7 +512,7 @@ class WaveformView(QWidget):
         for name in ("start", "end"):
             x = h[name].x()
             p.drawLine(QPointF(x, a.top()), QPointF(x, a.bottom()))
-            tri = QPolygonF([QPointF(x - 6, a.bottom() + 9), QPointF(x + 6, a.bottom() + 9),
+            tri = QPolygonF([QPointF(x - HANDLE_HALF, a.bottom() + 9), QPointF(x + HANDLE_HALF, a.bottom() + 9),
                              QPointF(x, a.bottom())])
             p.setBrush(theme.col("trim"))
             p.drawPolygon(tri)
@@ -712,13 +719,13 @@ class WaveformView(QWidget):
                 p.setPen(QPen(theme.col("border"), 1))
                 p.drawLine(QPointF(a.left() - g, top - gap / 2), QPointF(a.right(), top - gap / 2))
             p.setPen(theme.col("ruler"))
-            right = a.left() - 4
+            right = self._scale_right()
             marks = [(0.0, mid)]
             if lane_h >= fm.height() * 3.2:              # room for the ends of the scale too
                 marks += [(1.0, top + fm.ascent() / 2 + 1), (-1.0, top + lane_h - fm.ascent() / 2 - 1)]
             for v, y in marks:
                 text = "0" if v == 0 else f"{v:.1f}".replace("-", "−")
-                p.drawText(QRectF(right - g + 14, y - fm.height() / 2, g - 14, fm.height()),
+                p.drawText(QRectF(a.left() - g + 12, y - fm.height() / 2, right - (a.left() - g + 12), fm.height()),
                            Qt.AlignRight | Qt.AlignVCenter, text)
             if lanes == 2:
                 bold = QFont(small)
