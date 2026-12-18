@@ -190,6 +190,11 @@ def main():
     w.select_cue(c4.id)
     wait(0.3)
     assert wave.wave is not None and not wave.mono and wave._gutter() > 0
+    from opencue.waveform import HANDLE_HALF                    # 0.15.1: the scale clears the handles
+    a = wave._area()
+    assert wave._scale_right() <= a.left() - HANDLE_HALF - 2
+    assert wave._x(0.0) == a.left()                             # a cue starting at 0: handles at the edge
+    assert a.left() - wave._gutter() + 12 < wave._scale_right() - 20   # still room for "−1.0"
     w_px = int(wave._area().width())
     cols = wave._columns(w_px)                                  # whole file: from the 10 ms slices
     assert abs(float(cols[0, 1].max()) - 0.6) < 0.01 and abs(float(cols[0, 0].min()) + 0.6) < 0.01
