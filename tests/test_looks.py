@@ -156,6 +156,21 @@ def main():
     dlg.deleteLater()
     print("ok  Settings ▸ Look and Text size")
 
+    # ------------------------------------------------------------ video in a window: automatic
+    auto = len(QApplication.screens()) < 2
+    s.q.remove("video/windowed_chosen")
+    s.q.setValue("video/windowed", not auto)            # saved by an older version's OK
+    assert s.video_windowed == auto                     # ignored: automatic by screen count
+    dlg = SettingsDialog(s, w)
+    dlg.apply()                                         # OK without touching the box
+    assert not s.q.value("video/windowed_chosen", False) and s.video_windowed == auto
+    dlg.windowed.setChecked(not auto)
+    dlg.apply()                                         # a real change is kept
+    assert s.video_windowed == (not auto) and Settings().video_windowed == (not auto)
+    s.video_windowed = auto
+    dlg.deleteLater()
+    print("ok  video in a window: automatic until changed in Settings")
+
     # ------------------------------------------------------------ stopped rows go back to normal
     w.panic()
     wait(0.4)

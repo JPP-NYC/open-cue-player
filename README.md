@@ -512,7 +512,9 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Double-GO protection:** a second Space within 0.3 s is ignored.
 - **Keep a black screen up between video cues:** off by default (the video
   window closes). Turn it on when a projector is in the room.
-- **Show video in a window:** for testing on one monitor.
+- **Show video in a window:** for testing on one monitor. It's on by itself
+  with a single monitor and off as soon as a second screen is connected,
+  until you change it. In a window, the Screen picked for each cue isn't used.
 - **Look and Text size:** Dark, Booth or High contrast, and 100 % to 200 %.
   Also in the View menu, which works in Show Mode too.
 

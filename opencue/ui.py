@@ -395,8 +395,20 @@ class Settings:
                         lambda s, v: s.q.setValue("audio/channels", v))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
-    video_windowed = property(lambda s: s._get("video/windowed", len(QApplication.screens()) < 2, bool),
-                              lambda s, v: s.q.setValue("video/windowed", v))
+    @property
+    def video_windowed(self) -> bool:
+        """Video in a window (for testing). Automatic until the user ticks or unticks it
+        in Settings: a window with one monitor, full screen as soon as there are two.
+        (Before 0.15 the box was saved with every OK, so an old "on" from a time with one
+        monitor stuck after a projector was plugged in: those old values are ignored.)"""
+        if self._get("video/windowed_chosen", False, bool):
+            return self._get("video/windowed", False, bool)
+        return len(QApplication.screens()) < 2
+
+    @video_windowed.setter
+    def video_windowed(self, v):
+        self.q.setValue("video/windowed", bool(v))
+        self.q.setValue("video/windowed_chosen", True)
     video_screen = property(lambda s: s._get("video/screen", 1 if len(QApplication.screens()) > 1 else 0, int),
                             lambda s, v: s.q.setValue("video/screen", v))
 
@@ -2325,8 +2337,12 @@ class SettingsDialog(QDialog):
                                     "(with a projector, so the audience never sees the desktop)")
         self.keep_black.setChecked(settings.video_keep_black)
         form.addRow("Video", self.keep_black)
-        self.windowed = QCheckBox("Show video in a window instead of full screen (for testing)")
+        self.windowed = QCheckBox("Show video in a window instead of full screen (for testing;\n"
+                                  "the Screen picked for each cue is used only in full screen)")
         self.windowed.setChecked(settings.video_windowed)
+        self.windowed.setToolTip("Off by itself as soon as a second screen is connected, on with a\n"
+                                 "single monitor (so the video doesn't cover the cue list), until\n"
+                                 "you change it here.")
         form.addRow("", self.windowed)
 
         self.cache_btn = QPushButton("Clear decoded-audio cache")
@@ -2447,7 +2463,8 @@ class SettingsDialog(QDialog):
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
         s.video_keep_black = self.keep_black.isChecked()
-        s.video_windowed = self.windowed.isChecked()
+        if self.windowed.isChecked() != s.video_windowed:    # only a real change is kept
+            s.video_windowed = self.windowed.isChecked()
         before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
         s.midi_in = self.midi_in.currentData() or ""
         s.midi_out = self.midi_out.currentData() or ""
@@ -5229,6 +5246,11 @@ class MainWindow(QMainWindow):
             self._screen_warned = True
             self.flash(f"Screen {cue.screen + 1} is not connected, so the video plays in a window.",
                        error=True, ms=10000)
+        elif (self.settings.video_windowed and not audition and len(QApplication.screens()) > 1
+              and not self._screen_warned):
+            self._screen_warned = True
+            self.flash("Video plays in a window (testing: File ▸ Settings ▸ Video), so the "
+                       "Screen picked for the cue isn't used. Untick it for full screen.", ms=12000)
 
         screen = -1 if audition else cue.screen      # audition: a small preview window
 
