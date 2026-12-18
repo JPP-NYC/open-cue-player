@@ -238,7 +238,8 @@ def _make_view_class():
             if name == "ESC":
                 o.keyPressed.emit("stop")
             elif name in o.go_keys:
-                o.keyPressed.emit("go")
+                shift = e.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                o.keyPressed.emit("fadego" if shift else "go")
             else:
                 super().keyPressEvent(e)
 
@@ -335,6 +336,7 @@ class _Screen:
         try:
             for k in o.go_keys:
                 p.register_key_binding(k, key("go"))
+                p.register_key_binding(f"Shift+{k}", key("fadego"))
             p.register_key_binding("ESC", key("stop"))
             # Without this, mpv quits on X but keeps a frozen window up until
             # the player is destroyed.
@@ -577,7 +579,7 @@ class _Screen:
 
 
 class VideoOutput(QObject):
-    keyPressed = Signal(str)     # "go" / "stop" pressed while a video window has focus
+    keyPressed = Signal(str)     # "go" / "fadego" / "stop" pressed while a video window has focus
     wantFocus = Signal()         # ask the main window to take keyboard focus back
     error = Signal(str)
     cueEnded = Signal(str)       # a video cue was closed from its window
