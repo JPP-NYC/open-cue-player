@@ -1,7 +1,13 @@
 """Group timeline: one lane per cue in the group, drag a cue to set its delay.
 
 The bar's left edge is when the cue starts after GO (its delay), its width is
-the cue's trimmed length.  Click a bar to edit that cue.
+the cue's trimmed length, with its fade-in and fade-out drawn at each end.
+Every cue starts at its own time, left to right: the order of the rows changes
+nothing. Network and MIDI cues are moments, not clips: a diamond where they fire.
+Click a bar to edit that cue.
+
+Dragging a bar snaps it to the other cues' starts and ends, to their markers
+(pink ticks) and to the green point; hold Shift for fine steps without snapping.
 
 In a playlist the cues follow each other: each bar starts where the one above
 ends (its `base`), and dragging it right adds a gap before it.
@@ -9,6 +15,9 @@ ends (its `base`), and dragging it right adds a gap before it.
 The red line is where it's playing: drag it, or click the ruler or any empty
 spot, to jump there. When nothing plays, a click sets the green start point
 for ▶ Play, and a double-click plays from there.
+
+The same widget draws the small timeline in the cue panel and the big one in
+the Timeline window (taller lanes, with each cue's waveform in its bar).
 """
 
 from __future__ import annotations
@@ -19,29 +28,50 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from opencue.waveform import C_MARKER, wave_pixmap
+
 LABEL_W = 170
 RULER_H = 22
 LANE_H = 28
 LANE_GAP = 4
+SNAP_PX = 8                           # how close (pixels) a dragged cue must come to snap
+EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
 
 C_BG = QColor("#15171c")
 C_LANE = QColor("#1c1f26")
 C_AUDIO = QColor("#2f6fb3")
 C_VIDEO = QColor("#7b5fb3")
+C_EVENT = QColor("#e0a33a")
 C_SEL = QColor("#f5c542")
 C_TEXT = QColor("#e6e9ef")
 C_DIM = QColor("#8a93a3")
 C_PLAY = QColor("#ff4d4d")
 C_CURSOR = QColor("#3ddc84")          # start point for ▶ Play (green, like the waveform)
+C_WAVE = QColor(214, 234, 255, 150)   # waveform drawn inside a bar
 GRAB = 6                              # px either side of the red line that grab it
 
 
 class Lane:
-    def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0):
+    def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0,
+                 markers=None, peaks=None, src=None, normalize=False):
         self.cue_id, self.label, self.kind = cue_id, label, kind
         self.delay, self.length = delay, length      # delay = where the bar starts
         self.fade_in, self.fade_out = fade_in, fade_out
         self.base = base                             # earliest start (playlist: previous end)
+        self.markers = list(markers or [])           # [(seconds from the bar's start, name)]
+        self.peaks = peaks                           # the file's waveform, or None
+        self.src = src                               # (file duration, start, end) for the waveform
+        self.normalize = normalize
+
+    @property
+    def is_event(self) -> bool:
+        return self.kind in EVENT_KINDS
+
+    def span(self) -> float:
+        """How long the bar is drawn, in seconds (still images: a stand-in)."""
+        if self.is_event:
+            return 0.0
+        return self.length if self.length is not None else 3.0
 
 
 class GroupTimeline(QWidget):
@@ -50,9 +80,11 @@ class GroupTimeline(QWidget):
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
     playFrom = Signal(float)              # double-click: play from here
+    zoomRequested = Signal(int, float)    # Ctrl+wheel: +1 / -1, at this x (pixels)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, lane_h: int = LANE_H):
         super().__init__(parent)
+        self.lane_h = lane_h
         self.lanes: list[Lane] = []
         self.play_pos: float | None = None
         self.selected: str | None = None
@@ -61,6 +93,8 @@ class GroupTimeline(QWidget):
         self._drag_delay = 0.0
         self._drag_scale = None
         self._moved = False
+        self._snap_t: float | None = None     # where the dragged cue snapped (guide line)
+        self._wave_cache: dict = {}           # cue id -> (key, QPixmap)
         self.cursor: float | None = None      # green start point
         self._seek: float | None = None       # red line being dragged to here
         self.locked = False                   # Show Mode: click a cue to select it, no dragging
@@ -68,8 +102,9 @@ class GroupTimeline(QWidget):
                            "Drag cues onto it in the list, or drop audio/video files on it.")
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setToolTip("Drag a cue left or right to change when it starts.\n"
-                        "Click a cue to edit it. Hold Shift for fine steps.")
+        self.setToolTip("Drag a cue left or right to change when it starts: it snaps to the other\n"
+                        "cues and their markers. Hold Shift for fine steps without snapping.\n"
+                        "Click a cue to edit it.")
         self._fit_height()
 
     # ------------------------------------------------------------ data in
@@ -78,6 +113,8 @@ class GroupTimeline(QWidget):
         if self._drag is not None:
             return
         self.lanes = lanes
+        keep = {ln.cue_id for ln in lanes}
+        self._wave_cache = {k: v for k, v in self._wave_cache.items() if k in keep}
         self._fit_height()
         self.update()
 
@@ -94,14 +131,14 @@ class GroupTimeline(QWidget):
             self.update()
 
     def _fit_height(self):
-        self.setMinimumHeight(RULER_H + max(1, len(self.lanes)) * (LANE_H + LANE_GAP) + 10)
+        self.setMinimumHeight(RULER_H + max(1, len(self.lanes)) * (self.lane_h + LANE_GAP) + 10)
 
     # ----------------------------------------------------------- geometry
 
     def _total(self) -> float:
         if self._drag_scale is not None:
             return self._drag_scale
-        ends = [ln.delay + (ln.length if ln.length is not None else 3.0) for ln in self.lanes]
+        ends = [ln.delay + max(ln.span(), 0.5) for ln in self.lanes]
         return max(5.0, max(ends, default=0.0) * 1.15)
 
     def _px_per_s(self) -> float:
@@ -113,29 +150,78 @@ class GroupTimeline(QWidget):
     def _t(self, x: float) -> float:
         return max(0.0, min(self._total(), (x - LABEL_W) / self._px_per_s()))
 
+    def _label_left(self) -> float:
+        """Where the cue names are drawn: the left edge of what is visible, so they
+        stay in view when the Timeline window is zoomed in and scrolled."""
+        return float(self.visibleRegion().boundingRect().left())
+
+    def _in_labels(self, pos: QPointF) -> bool:
+        left = self._label_left()
+        return left <= pos.x() < left + LABEL_W
+
     def _on_play_line(self, pos: QPointF) -> bool:
         return (self.play_pos is not None and self.play_pos >= 0 and pos.y() >= RULER_H - 6
                 and abs(pos.x() - self._x(self.play_pos)) <= GRAB)
 
     def _free_spot(self, pos: QPointF) -> bool:
         """The ruler, or timeline space that isn't a bar (so it can't be a bar drag)."""
-        return pos.x() >= LABEL_W and (pos.y() < RULER_H or self._lane_at(pos) is None)
+        return not self._in_labels(pos) and (pos.y() < RULER_H or self._lane_at(pos) is None)
 
     def _bar(self, i: int, ln: Lane) -> QRectF:
-        y = RULER_H + i * (LANE_H + LANE_GAP)
+        y = RULER_H + i * (self.lane_h + LANE_GAP)
         x0 = self._x(ln.delay)
+        if ln.is_event:
+            return QRectF(x0 - 8, y, 16, self.lane_h)
         w = (ln.length * self._px_per_s()) if ln.length is not None else 60.0
-        return QRectF(x0, y, max(6.0, w), LANE_H)
+        return QRectF(x0, y, max(6.0, w), self.lane_h)
 
     def _lane_at(self, pos: QPointF) -> Lane | None:
+        if self._in_labels(pos):
+            return None
         for i, ln in enumerate(self.lanes):
             if self._bar(i, ln).adjusted(-3, 0, 3, 0).contains(pos):
                 return ln
         return None
 
     def _row_at(self, pos: QPointF) -> Lane | None:
-        i = int((pos.y() - RULER_H) // (LANE_H + LANE_GAP))
+        i = int((pos.y() - RULER_H) // (self.lane_h + LANE_GAP))
         return self.lanes[i] if 0 <= i < len(self.lanes) and pos.y() >= RULER_H else None
+
+    # -------------------------------------------------------------- snapping
+
+    def _snap_targets(self, moving: Lane) -> list[float]:
+        """Times a dragged cue can line up with: GO, the green point, and the other
+        cues' starts, ends and markers."""
+        out = [0.0]
+        if self.cursor is not None:
+            out.append(self.cursor)
+        for ln in self.lanes:
+            if ln is moving:
+                continue
+            out.append(ln.delay)
+            if ln.length is not None and not ln.is_event:
+                out.append(ln.delay + ln.length)
+            out.extend(ln.delay + off for off, _name in ln.markers)
+        return out
+
+    def _snapped(self, ln: Lane, raw: float) -> tuple[float, float] | None:
+        """(new delay, the time it lines up with) if one of the cue's own points
+        (start, end, markers) comes within SNAP_PX of a target."""
+        anchors = [0.0]
+        if ln.length is not None and not ln.is_event:
+            anchors.append(ln.length)
+        anchors.extend(off for off, _name in ln.markers)
+        reach = SNAP_PX / self._px_per_s()
+        best = None
+        for target in self._snap_targets(ln):
+            for a in anchors:
+                d = target - a
+                if d < ln.base - 1e-9:
+                    continue
+                gap = abs(d - raw)
+                if gap <= reach and (best is None or gap < best[0]):
+                    best = (gap, d, target)
+        return None if best is None else (round(best[1], 3), best[2])
 
     # -------------------------------------------------------------- mouse
 
@@ -161,10 +247,11 @@ class GroupTimeline(QWidget):
             self._drag_delay = ln.delay
             self._drag_scale = self._total()
             self._moved = False
+            self._snap_t = None
             self.setCursor(Qt.ClosedHandCursor)
         else:
             row = self._row_at(e.position())
-            if row is not None and e.position().x() < LABEL_W:
+            if row is not None and self._in_labels(e.position()):
                 self.cueClicked.emit(row.cue_id)
 
     def mouseMoveEvent(self, e):
@@ -194,13 +281,20 @@ class GroupTimeline(QWidget):
             self._moved = True
         if not self._moved:
             return
-        step = 0.01 if e.modifiers() & Qt.ShiftModifier else 0.05
-        new = max(self._drag.base, self._drag_delay + dx / self._px_per_s())
-        new = round(round(new / step) * step, 3)
+        fine = bool(e.modifiers() & Qt.ShiftModifier)
+        raw = max(self._drag.base, self._drag_delay + dx / self._px_per_s())
+        snap = None if fine else self._snapped(self._drag, raw)
+        if snap is not None:
+            new, self._snap_t = snap
+        else:
+            step = 0.01 if fine else 0.05
+            new = round(round(raw / step) * step, 3)
+            new = max(self._drag.base, new)
+            self._snap_t = None
         if new != self._drag.delay:
             self._drag.delay = new
-            self.update()
             self.delayChanged.emit(self._drag.cue_id, new)
+        self.update()
 
     def mouseReleaseEvent(self, e):
         if self._seek is not None:
@@ -213,6 +307,7 @@ class GroupTimeline(QWidget):
         ln = self._drag
         self._drag = None
         self._drag_scale = None
+        self._snap_t = None
         self.setCursor(Qt.OpenHandCursor if self._lane_at(e.position()) else Qt.ArrowCursor)
         if ln is not None and not self._moved:
             self.cueClicked.emit(ln.cue_id)
@@ -226,7 +321,30 @@ class GroupTimeline(QWidget):
             self.update()
             self.playFrom.emit(t)
 
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.ControlModifier and e.angleDelta().y():
+            self.zoomRequested.emit(1 if e.angleDelta().y() > 0 else -1, e.position().x())
+            e.accept()
+            return
+        e.ignore()
+
     # -------------------------------------------------------------- paint
+
+    def _wave_for(self, ln: Lane, r: QRectF):
+        """The cue's waveform for its bar, drawn once per size."""
+        if ln.peaks is None or ln.src is None or self.lane_h < 36:
+            return None
+        dur, start, end = ln.src
+        key = (id(ln.peaks), dur, start, end, int(r.width()), int(r.height()), ln.normalize)
+        hit = self._wave_cache.get(ln.cue_id)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        if r.width() > 20000:                 # zoomed in very far: not worth a picture
+            return None
+        pm = wave_pixmap(ln.peaks, dur, start, end, int(r.width()), int(r.height()),
+                         C_WAVE, ln.normalize)
+        self._wave_cache[ln.cue_id] = (key, pm)
+        return pm
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -234,10 +352,12 @@ class GroupTimeline(QWidget):
         p.fillRect(self.rect(), C_BG)
         if not self.lanes:
             p.setPen(C_DIM)
-            p.drawText(self.rect(), Qt.AlignCenter, self.empty_text)
+            p.drawText(self.visibleRegion().boundingRect(), Qt.AlignCenter, self.empty_text)
             return
         small = QFont(self.font())
         small.setPointSizeF(max(7.0, small.pointSizeF() - 1.5))
+        lx = self._label_left()
+        visible = self.visibleRegion().boundingRect()
 
         # ruler
         p.setFont(small)
@@ -246,38 +366,56 @@ class GroupTimeline(QWidget):
         t = 0.0
         while self._x(t) <= self.width() - 4:
             x = self._x(t)
-            p.drawLine(QPointF(x, 14), QPointF(x, 20))
-            m, s = divmod(t, 60)
-            p.drawText(QPointF(x + 3, 12), f"{int(m)}:{s:04.1f}" if step < 1 else f"{int(m)}:{int(s):02d}")
+            if x >= visible.left() - 60 and x <= visible.right() + 10:
+                p.drawLine(QPointF(x, 14), QPointF(x, 20))
+                m, s = divmod(t, 60)
+                p.drawText(QPointF(x + 3, 12), f"{int(m)}:{s:04.1f}" if step < 1 else f"{int(m)}:{int(s):02d}")
             t += step
-        p.drawText(QRectF(8, 2, LABEL_W - 12, 18), Qt.AlignLeft | Qt.AlignVCenter, "GO →")
 
+        pps = self._px_per_s()
         for i, ln in enumerate(self.lanes):
             r = self._bar(i, ln)
-            lane = QRectF(0, r.top(), self.width(), LANE_H)
+            lane = QRectF(0, r.top(), self.width(), self.lane_h)
             p.fillRect(lane, C_LANE)
-            # label column
-            p.setFont(self.font())
-            p.setPen(C_SEL if ln.cue_id == self.selected else C_TEXT)
-            p.drawText(QRectF(8, r.top(), LABEL_W - 14, LANE_H), Qt.AlignLeft | Qt.AlignVCenter,
-                       p.fontMetrics().elidedText(ln.label, Qt.ElideRight, LABEL_W - 14))
             # delay line from GO (playlist: from the end of the cue above) to the cue
             gap = ln.delay - ln.base
+            mid = r.center().y()
             if gap > 0.001:
                 p.setPen(QPen(C_DIM, 1, Qt.DashLine))
-                mid = r.center().y()
                 x0 = self._x(ln.base)
-                p.drawLine(QPointF(x0, mid), QPointF(r.left(), mid))
+                left = r.center().x() if ln.is_event else r.left()
+                p.drawLine(QPointF(x0, mid), QPointF(left - (7 if ln.is_event else 0), mid))
                 p.setFont(small)
-                p.drawText(QRectF(x0 + 2, r.top(), max(0.0, r.left() - x0 - 4), LANE_H / 2),
+                p.drawText(QRectF(x0 + 2, r.top(), max(0.0, left - x0 - 10), self.lane_h / 2),
                            Qt.AlignLeft | Qt.AlignVCenter, f"+{gap:.2f} s")
+            sel = ln.cue_id == self.selected
+            if ln.is_event:                       # a moment: a diamond where it fires
+                x = r.center().x()
+                p.setPen(QPen(C_EVENT, 1, Qt.DotLine))
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+                p.setPen(QPen(C_SEL, 2) if sel else QPen(C_BG, 1))
+                p.setBrush(C_EVENT)
+                d = min(8.0, self.lane_h / 2 - 2)
+                p.drawPolygon(QPolygonF([QPointF(x, mid - d), QPointF(x + d, mid),
+                                         QPointF(x, mid + d), QPointF(x - d, mid)]))
+                p.setFont(small)
+                p.setPen(C_TEXT)
+                what = "fires (MIDI)" if ln.kind == "midi" else "fires (network)"
+                p.drawText(QRectF(x + d + 4, r.top(), 160, self.lane_h),
+                           Qt.AlignLeft | Qt.AlignVCenter, what)
+                continue
             # the bar
             col = C_AUDIO if ln.kind == "audio" else C_VIDEO
-            p.setPen(QPen(C_SEL, 2) if ln.cue_id == self.selected else Qt.NoPen)
+            p.setPen(QPen(C_SEL, 2) if sel else Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(r, 4, 4)
+            pm = self._wave_for(ln, r)
+            if pm is not None:
+                p.save()
+                p.setClipRect(r.adjusted(1, 1, -1, -1))
+                p.drawPixmap(r.topLeft(), pm)
+                p.restore()
             # fades as dark wedges
-            pps = self._px_per_s()
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(0, 0, 0, 110))
             if ln.fade_in > 0:
@@ -286,21 +424,62 @@ class GroupTimeline(QWidget):
             if ln.fade_out > 0 and ln.length is not None:
                 w = min(r.width(), ln.fade_out * pps)
                 p.drawPolygon(QPolygonF([QPointF(r.right() - w, r.top()), r.topRight(), r.bottomRight()]))
+            # markers: pink ticks (with their names on tall lanes)
+            for off, name in ln.markers:
+                if ln.length is not None and not (0 <= off <= ln.length):
+                    continue
+                x = self._x(ln.delay + off)
+                p.setPen(QPen(C_MARKER, 1.5))
+                p.drawLine(QPointF(x, r.top() + 1), QPointF(x, r.bottom() - 1))
+                if name and self.lane_h >= 36:
+                    p.setFont(small)
+                    p.drawText(QRectF(x + 3, r.top() + 1, 120, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                               name)
             if ln.length is None:                       # still image: runs until stopped
                 p.setPen(QPen(C_TEXT, 1, Qt.DotLine))
                 p.drawLine(QPointF(r.right(), r.center().y()), QPointF(self.width() - 6, r.center().y()))
             p.setFont(small)
             p.setPen(C_TEXT)
             text = f"{ln.length:.1f} s" if ln.length is not None else "until stopped"
-            p.drawText(r.adjusted(6, 0, -4, 0), Qt.AlignLeft | Qt.AlignVCenter,
+            if self.lane_h >= 36 and ln.length is not None:
+                hold = max(0.0, ln.length - ln.fade_in - ln.fade_out)
+                bits = []
+                if ln.fade_in > 0:
+                    bits.append(f"fade in {ln.fade_in:g} s")
+                bits.append(f"hold {hold:.1f} s" if bits or ln.fade_out > 0 else text)
+                if ln.fade_out > 0:
+                    bits.append(f"fade out {ln.fade_out:g} s")
+                text = "  ·  ".join(bits)
+            tr = r.adjusted(6, 0, -4, 0)
+            if self.lane_h >= 36:
+                tr = QRectF(r.left() + 6, r.bottom() - 15, r.width() - 10, 14)
+            p.drawText(tr, Qt.AlignLeft | Qt.AlignVCenter,
                        p.fontMetrics().elidedText(text, Qt.ElideRight, int(r.width()) - 8))
 
-        if self.cursor is not None:
+        # the names column, drawn last so it stays readable over scrolled bars
+        p.fillRect(QRectF(lx, 0, LABEL_W - 4, self.height()), C_BG)
+        p.setFont(small)
+        p.setPen(C_DIM)
+        p.drawText(QRectF(lx + 8, 2, LABEL_W - 12, 18), Qt.AlignLeft | Qt.AlignVCenter, "GO →")
+        p.setFont(self.font())
+        for i, ln in enumerate(self.lanes):
+            top = RULER_H + i * (self.lane_h + LANE_GAP)
+            p.fillRect(QRectF(lx, top, LABEL_W - 4, self.lane_h), C_LANE)
+            p.setPen(C_SEL if ln.cue_id == self.selected else C_TEXT)
+            p.drawText(QRectF(lx + 8, top, LABEL_W - 14, self.lane_h), Qt.AlignLeft | Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(ln.label, Qt.ElideRight, LABEL_W - 14))
+
+        edge = lx + LABEL_W - 6                    # lines hidden behind the names column
+        if self._snap_t is not None and self._drag is not None and self._x(self._snap_t) >= edge:
+            x = self._x(self._snap_t)
+            p.setPen(QPen(C_MARKER, 1, Qt.DashLine))
+            p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
+        if self.cursor is not None and self._x(self.cursor) >= edge:
             x = self._x(self.cursor)
             p.setPen(QPen(C_CURSOR, 2))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
         play = self._seek if self._seek is not None else self.play_pos
-        if play is not None and play >= 0:
+        if play is not None and play >= 0 and self._x(play) >= edge:
             x = self._x(play)
             p.setPen(QPen(C_PLAY, 2))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
