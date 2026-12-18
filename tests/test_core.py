@@ -573,6 +573,23 @@ def test_looks_complete():
     print("ok  Looks: every look has every color, the High contrast fonts are there")
 
 
+def test_app_icon_files():
+    import struct
+    icons = ROOT / "opencue" / "icons"
+    for n in (16, 24, 32, 48, 64, 128, 256, 512):
+        data = (icons / f"open-cue-player-{n}.png").read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n", n
+        assert struct.unpack(">II", data[16:24]) == (n, n), n        # PNG width, height
+    assert (icons / "open-cue-player-macos-512.png").is_file()
+    assert (icons / "open-cue-player.svg").read_text().lstrip().startswith("<svg")
+    ico = (ROOT / "packaging" / "icons" / "OpenCuePlayer.ico").read_bytes()
+    assert struct.unpack("<HHH", ico[:6])[:2] == (0, 1) and struct.unpack("<H", ico[4:6])[0] >= 5
+    icns = (ROOT / "packaging" / "icons" / "OpenCuePlayer.icns").read_bytes()
+    assert icns[:4] == b"icns" and struct.unpack(">I", icns[4:8])[0] == len(icns)
+    assert b"ic10" in icns                                           # the 1024 px Retina size
+    print("ok  App icon: PNGs 16-512 px, SVG, Windows .ico and Mac .icns are there and well formed")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

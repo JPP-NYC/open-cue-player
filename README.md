@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.15.1
+# Open Cue Player — prototype 0.15.2
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,17 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.15.2: an app icon
+
+- **Open Cue Player has its own icon**: a play triangle in a ring, in the
+  Multiprods blue-to-red gradient. It shows in the Dock and Finder on the
+  Mac, in Explorer and the taskbar on Windows, and on the window and
+  taskbar on Linux. The small sizes have thicker lines so they stay clear
+  in menus.
+- **Linux: a menu entry and a desktop icon.** Run `./run.sh --install-launcher`
+  once (see "Install" below) and Open Cue Player appears in the
+  applications menu and on the desktop, with its icon.
 
 ## Fixed in 0.15.1
 
@@ -459,6 +470,16 @@ networks if you use OSC.
 
    Updating: unzip the new version over the old folder, or into a
    new folder. Your shows and settings are kept.
+
+3. Optional: put Open Cue Player in the applications menu and on the desktop,
+   with its icon:
+
+   ```
+   ./run.sh --install-launcher
+   ```
+
+   Run it again if you move the folder. (On Ubuntu's desktop, if the icon
+   shows as a text file, right-click it and choose "Allow Launching".)
 
 ## Using it
 

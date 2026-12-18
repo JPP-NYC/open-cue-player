@@ -24,6 +24,39 @@ def dark_palette(app):
     apply_look(app)
 
 
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
+
+
+def icon_files() -> list[str]:
+    """The app icon's PNG files, smallest first (the small ones have thicker lines)."""
+    if sys.platform == "darwin":
+        # Apple's margins, so it sits right in the Dock next to other apps
+        names = ["open-cue-player-macos-512.png"]
+    else:
+        names = [f"open-cue-player-{n}.png" for n in ICON_SIZES]
+    return [p for p in (os.path.join(ICON_DIR, n) for n in names) if os.path.isfile(p)]
+
+
+def set_app_icon(app) -> None:
+    """Window, taskbar and Dock icon.
+
+    The packaged Mac app already has its icon (OpenCuePlayer.icns), so it is
+    left alone there.  On Linux the desktop file name lets the taskbar match the
+    window to the menu entry that ./run.sh --install-launcher makes.
+    """
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName("open-cue-player")
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        return
+    from PySide6.QtGui import QIcon
+    icon = QIcon()
+    for path in icon_files():
+        icon.addFile(path)
+    if not icon.isNull():
+        app.setWindowIcon(icon)
+
+
 def main(argv=None) -> int:
     argv = sys.argv if argv is None else argv
     if any(a == "--self-test" or a.startswith("--self-test=") for a in argv[1:]):
@@ -37,6 +70,7 @@ def main(argv=None) -> int:
     app.setOrganizationName("OpenCuePlayer")
     app.setApplicationDisplayName("Open Cue Player")
     app.setStyle("Fusion")
+    set_app_icon(app)
     # libmpv needs the C numeric locale (Qt changes it on start-up).
     locale.setlocale(locale.LC_NUMERIC, "C")
 

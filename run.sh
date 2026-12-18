@@ -13,6 +13,50 @@ fi
 # Don't let the audio library try to launch a JACK server on start-up.
 export JACK_NO_START_SERVER=1
 
+# ./run.sh --install-launcher   adds Open Cue Player, with its icon, to the
+# applications menu and the desktop (Linux). Run it again after moving the folder.
+if [ "$1" = "--install-launcher" ]; then
+    if [ "$(uname)" = "Darwin" ]; then
+        echo "On a Mac, use the Mac app from the Releases page: it has its icon."
+        exit 1
+    fi
+    HERE="$(pwd)"
+    DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+    for n in 16 24 32 48 64 128 256 512; do
+        mkdir -p "$DATA/icons/hicolor/${n}x${n}/apps"
+        cp "opencue/icons/open-cue-player-$n.png" "$DATA/icons/hicolor/${n}x${n}/apps/open-cue-player.png"
+    done
+    mkdir -p "$DATA/icons/hicolor/scalable/apps" "$DATA/applications"
+    cp opencue/icons/open-cue-player.svg "$DATA/icons/hicolor/scalable/apps/open-cue-player.svg"
+    ENTRY="$DATA/applications/open-cue-player.desktop"
+    cat > "$ENTRY" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Open Cue Player
+GenericName=Cue Player
+Comment=Play sound and video cues for theater and live shows
+Exec="$HERE/run.sh" %f
+Path=$HERE
+Icon=open-cue-player
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+StartupWMClass=OpenCuePlayer
+EOF
+    chmod +x "$ENTRY"
+    echo "Added to the applications menu."
+    DESK="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+    [ -n "$DESK" ] || DESK="$HOME/Desktop"
+    if [ -d "$DESK" ]; then
+        cp "$ENTRY" "$DESK/open-cue-player.desktop"
+        chmod +x "$DESK/open-cue-player.desktop"
+        # GNOME: mark it trusted so it opens on double-click
+        gio set "$DESK/open-cue-player.desktop" metadata::trusted true 2>/dev/null || true
+        echo "Added to the desktop ($DESK)."
+    fi
+    update-desktop-database -q "$DATA/applications" 2>/dev/null || true
+    exit 0
+fi
+
 if [ ! -x .venv/bin/python ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
     # (also repairs a half-made environment, e.g. from a run before python3-venv was installed)
     rm -rf .venv
