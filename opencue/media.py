@@ -28,6 +28,8 @@ import numpy as np
 CACHE_VERSION = 1
 PEAK_BINS = 4000
 CHUNK = 65536
+WAVE_PER_SEC = 100           # the stereo waveform: min / max / RMS per channel every 10 ms
+WAVE_MIN, WAVE_MAX = 2000, 200_000
 
 
 class MediaError(Exception):
@@ -52,7 +54,8 @@ class AudioAsset:
     rate: int
     frames: int
     data: np.ndarray        # memmap, shape (frames, 2), float32
-    peaks: np.ndarray       # shape (PEAK_BINS,), 0..1, for the waveform view
+    peaks: np.ndarray       # shape (PEAK_BINS,), 0..1, for the small waveforms
+    wave: "np.ndarray | None" = None   # shape (bins, 2, 3): min, max, RMS per channel (cue panel)
 
     @property
     def duration(self) -> float:
@@ -147,6 +150,36 @@ def _compute_peaks(data: np.ndarray) -> np.ndarray:
     return peaks
 
 
+def compute_wave(data: np.ndarray, rate: int) -> np.ndarray:
+    """The detailed waveform: for each slice of about 10 ms and each channel
+    (left, right), the lowest sample, the highest, and the RMS (the loudness
+    you hear, drawn lighter inside). Shape (bins, 2, 3)."""
+    frames = len(data)
+    if frames == 0:
+        return np.zeros((1, 2, 3), dtype=np.float32)
+    bins = int(min(WAVE_MAX, max(WAVE_MIN, frames / max(1, rate) * WAVE_PER_SEC)))
+    bins = max(1, min(bins, frames))                 # at least one sample per slice
+    out = np.zeros((bins, 2, 3), dtype=np.float32)
+    edges = np.linspace(0, frames, bins + 1).astype(np.int64)
+    step = 512                                        # slices per pass: little memory
+    for b0 in range(0, bins, step):
+        b1 = min(bins, b0 + step)
+        lo, hi = int(edges[b0]), int(edges[b1])
+        seg = np.asarray(data[lo:hi], dtype=np.float32)
+        if seg.ndim == 1:
+            seg = seg[:, None]
+        if seg.shape[1] == 1:
+            seg = np.repeat(seg, 2, axis=1)
+        seg = seg[:, :2]
+        idx = edges[b0:b1] - lo
+        out[b0:b1, :, 0] = np.minimum.reduceat(seg, idx, axis=0)
+        out[b0:b1, :, 1] = np.maximum.reduceat(seg, idx, axis=0)
+        sq = np.add.reduceat(seg.astype(np.float64) ** 2, idx, axis=0)
+        count = np.diff(np.append(idx, len(seg)))[:, None]
+        out[b0:b1, :, 2] = np.sqrt(sq / np.maximum(1, count))
+    return out
+
+
 def load_audio(path: str, rate: int) -> AudioAsset:
     """Decode (or reuse the cached decode of) an audio file."""
     if not os.path.isfile(path):
@@ -184,8 +217,20 @@ def load_audio(path: str, rate: int) -> AudioAsset:
     frames = int(info["frames"])
     data = np.memmap(raw, dtype=np.float32, mode="r", shape=(frames, 2))
     peaks = np.load(peaks_f)
+    wave_f = cdir / f"{key}.wave.npy"            # added in 0.15: made from the cached decode
+    wave = None
+    try:
+        if wave_f.exists():
+            wave = np.load(wave_f)
+        else:
+            wave = compute_wave(data, rate)
+            tmp = wave_f.with_name(wave_f.name + ".part.npy")
+            np.save(tmp, wave)
+            os.replace(tmp, wave_f)
+    except Exception:
+        wave = None                              # the simple waveform still works
     return AudioAsset(source=os.path.abspath(path), rate=rate, frames=frames,
-                      data=data, peaks=peaks)
+                      data=data, peaks=peaks, wave=wave)
 
 
 def probe_duration(path: str) -> float | None:

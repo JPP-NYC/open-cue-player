@@ -1094,6 +1094,24 @@ class Inspector(QFrame):
         self.route_all = QPushButton("Use for all audio cues")
 
         self.wave = WaveformView()
+        self.zoom_out_btn = QToolButton()
+        self.zoom_out_btn.setText("−")
+        self.zoom_out_btn.setToolTip("Zoom out (Ctrl+wheel on the waveform)")
+        self.zoom_in_btn = QToolButton()
+        self.zoom_in_btn.setText("+")
+        self.zoom_in_btn.setToolTip("Zoom in, around the green point (Ctrl+wheel: around the mouse).\n"
+                                    "When zoomed in, the wheel moves along the file.")
+        self.zoom_fit_btn = QToolButton()
+        self.zoom_fit_btn.setText("Fit")
+        self.zoom_fit_btn.setToolTip("Show the whole file")
+        self.zoom_label = QLabel("Whole file")
+        set_role(self.zoom_label, "dim")
+        for b in (self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.zoom_out_btn.clicked.connect(lambda: self.wave.zoom_by(1 / 1.6))
+        self.zoom_in_btn.clicked.connect(lambda: self.wave.zoom_by(1.6))
+        self.zoom_fit_btn.clicked.connect(self.wave.fit)
+        self.wave.viewChanged.connect(self._view_changed)
         self.timeline = GroupTimeline()
         tl_scroll = QScrollArea()
         tl_scroll.setWidgetResizable(True)
@@ -1162,7 +1180,12 @@ class Inspector(QFrame):
         cf.addWidget(self.color)
         cf.addWidget(self.flag_btn)
         g.addLayout(cf, 0, 6)
-        g.addWidget(self.file_label, 1, 0, 1, 6)
+        fr = QHBoxLayout()
+        fr.setSpacing(4)
+        fr.addWidget(self.file_label, 1)
+        for w_ in (self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn, self.zoom_label):
+            fr.addWidget(w_)
+        g.addLayout(fr, 1, 0, 1, 6)
         g.addWidget(self.replace_btn, 1, 6)
         g.addWidget(self.stop_row, 1, 0, 1, 7)
         g.addWidget(self.send_row, 1, 0, 1, 7)
@@ -1229,7 +1252,8 @@ class Inspector(QFrame):
                            self.route_all, self.lbl_start, self.start, self.lbl_end, self.end,
                            self.reset_btn, self.lbl_fi, self.fade_in, self.lbl_fo,
                            self.fade_out, self.lbl_delay, self.delay, self.marker_btn,
-                           self.pin_box]
+                           self.pin_box, self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn,
+                           self.zoom_label]
 
         self.group_mode.activated.connect(self._group_opts_changed)
         self.net_dev.activated.connect(self._net_dev_changed)
@@ -1893,6 +1917,13 @@ class Inspector(QFrame):
 
     # ---------------------------------------------------------------- load
 
+    def _view_changed(self, v0: float, v1: float):
+        z = self.wave.zoom
+        if z <= 1.001:
+            self.zoom_label.setText("Whole file")
+        else:
+            self.zoom_label.setText(f"×{z:.1f}   {fmt_time(v0).split('.')[0]}–{fmt_time(v1).split('.')[0]}")
+
     def restyle(self):
         """A new look: redraw the icons in the color and Then menus, and the pictures."""
         for i in range(self.color.count()):
@@ -2066,7 +2097,7 @@ class Inspector(QFrame):
         if cue.kind == "audio":
             if state == "ready":
                 a = mm.audio[cue.path]
-                self.wave.set_audio(a.peaks, a.duration)
+                self.wave.set_audio(a.peaks, a.duration, a.wave, a.data, a.rate)
                 self._push_wave()
             elif state == "error":
                 self.wave.clear(f"Can't use this file: {mm.errors.get(cue.path, '')}")

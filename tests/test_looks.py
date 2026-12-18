@@ -72,6 +72,10 @@ def main():
 
     files = [make_wav(n, d, f) for n, d, f in (("Walk-in.wav", 8.0, 220), ("Phones.wav", 6.0, 330),
                                                ("Overture.wav", 9.0, 262))]
+    t = np.arange(int(20 * 44100)) / 44100
+    left = (0.6 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    stereo = str(TMP / "src" / "Left only.wav")
+    sf.write(stereo, np.stack([left, np.zeros_like(left)], axis=1), 44100)
     w.add_files(files, None, 0)
     assert wait(15, lambda: all(w.media.state(c) == "ready" for c in w.show_.cues))
     c1, c2, c3 = w.show_.cues
@@ -159,6 +163,51 @@ def main():
     assert row.background(C_NAME).style().name == "NoBrush"
     assert w.playing_strip.cue_id is None and not w.running_label.isVisible()
     print("ok  stopped rows lose their colors")
+
+    # ------------------------------------------------------------ the stereo waveform (0.15)
+    insp, wave = w.inspector, w.inspector.wave
+    w.select_cue(c1.id)
+    wait(0.3)
+    assert wave.wave is not None and wave.mono                 # same left and right: one lane
+    w.add_files([stereo], None, 3)
+    c4 = w.show_.cues[-1]
+    assert wait(15, lambda: w.media.state(c4) == "ready")
+    w.select_cue(c4.id)
+    wait(0.3)
+    assert wave.wave is not None and not wave.mono and wave._gutter() > 0
+    w_px = int(wave._area().width())
+    cols = wave._columns(w_px)                                  # whole file: from the 10 ms slices
+    assert abs(float(cols[0, 1].max()) - 0.6) < 0.01 and abs(float(cols[0, 0].min()) + 0.6) < 0.01
+    assert abs(float(cols[0, 2].mean()) - 0.6 / np.sqrt(2)) < 0.02 and not cols[1].any()
+    assert abs(wave._t(wave._x(7.5)) - 7.5) < 0.05
+    assert insp.zoom_label.text() == "Whole file" and wave.zoom == 1.0
+    wave.set_cursor(10.0)
+    insp.zoom_in_btn.click()
+    insp.zoom_in_btn.click()
+    assert abs(wave.zoom - 1.6 ** 2) < 0.01, wave.zoom
+    assert "×2.6" in insp.zoom_label.text(), insp.zoom_label.text()
+    v0, v1 = wave._view()
+    assert v0 < 10.0 < v1 and abs(wave._x(10.0) - wave._area().left() - wave._area().width() / 2) < 2
+    assert abs(wave._t(wave._x(9.0)) - 9.0) < 0.02
+    wave.zoom_by(200)                                          # all the way in: real samples
+    v0, v1 = wave._view()
+    assert abs((v1 - v0) - 0.2) < 1e-6
+    cols = wave._columns(w_px)
+    assert abs(float(cols[0, 1].max()) - 0.6) < 0.01
+    w.grab().save(str(SHOTS / "looks-4-waveform-zoomed.png"))
+    wave.set_play_pos(15.0)                                    # the playhead leaves the view…
+    v0, v1 = wave._view()
+    assert v0 <= 15.0 <= v1                                    # …the view goes with it
+    wave.set_play_pos(None)
+    insp.zoom_out_btn.click()
+    assert wave.zoom < 200
+    insp.zoom_fit_btn.click()
+    assert wave.zoom == 1.0 and insp.zoom_label.text() == "Whole file"
+    wave.zoom_by(4)
+    w.select_cue(c1.id)                                        # another cue: the whole file again
+    wait(0.2)
+    assert wave.zoom == 1.0
+    print("ok  stereo waveform: left / right with RMS, mono in one lane, zoom down to the samples")
     print("all look tests passed")
     os._exit(0)                       # no "save changes?" question at the end
 

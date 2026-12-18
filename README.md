@@ -12,7 +12,7 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## What's new in 0.15: three looks, and a clearer top of the window
+## What's new in 0.15: three looks, new waveforms, a clearer top of the window
 
 - **Three looks**, picked in **View ▸ Look**, in File ▸ Settings, or with the
   buttons at the right of the menu bar. The change is instant, even during
@@ -34,6 +34,16 @@ Linux is the most tested; the Mac and Windows versions are new (see
     its type, output, length and fades.
   - GO and STOP show their keys (Space, Esc). The tool buttons moved under
     the two boxes.
+- **Waveforms like an audio editor** in the cue panel: left and right one
+  above the other (one lane for a mono file), the peaks in a darker color
+  with the RMS (the loudness you hear) lighter inside, a 1.0 / 0 / −1.0 scale
+  on the side.
+  - **Zoom**: the − / + / Fit buttons above the waveform, or **Ctrl+wheel** on
+    it (around the mouse). Zoomed in, the wheel moves along the file and the
+    view follows the playhead. All the way in, it draws the samples
+    themselves, to trim on the exact spot.
+  - The first time a file is shown after the update, the app makes its new
+    picture from the sound it already decoded: nothing is decoded again.
 - **States in words, not only colors.** The Status column says
   "▶ Playing", "↘ Fading out", "→ Standby", "○ Ready" or "⚠" and the problem,
   so no one has to rely on telling colors apart. Playing rows are in bold.
@@ -454,6 +464,7 @@ networks if you use OSC.
   **Esc twice** stops instantly.
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
+    **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
   - Drag the **white squares** to set the fade-in and fade-out.
   - **Click** the waveform to set the green **listening point**, then ▶ Play
     to hear your edit from there. Double-click plays straight away.
