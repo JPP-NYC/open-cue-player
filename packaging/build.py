@@ -90,7 +90,12 @@ def main() -> int:
            "--collect-submodules", "opencue",
            "--add-data", f"{ROOT / 'LICENSE'}{os.pathsep}.",
            "--add-data", f"{ROOT / 'opencue' / 'fonts'}{os.pathsep}opencue/fonts",
+           "--add-data", f"{ROOT / 'opencue' / 'icons'}{os.pathsep}opencue/icons",
            "--add-data", f"{HERE / 'THIRD-PARTY.txt'}{os.pathsep}."]
+    # the app icon: Finder / Dock on the Mac, Explorer / taskbar on Windows
+    icon = HERE / "icons" / ("OpenCuePlayer.icns" if sys.platform == "darwin" else "OpenCuePlayer.ico")
+    if icon.is_file():
+        cmd += ["--icon", str(icon)]
     import importlib.util
     if importlib.util.find_spec("rtmidi"):          # MIDI on Mac and Windows
         cmd += ["--hidden-import", "rtmidi"]
