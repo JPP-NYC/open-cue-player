@@ -29,7 +29,8 @@ from opencue.engine import AudioEngine, get_sd, rescan_devices
 from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
-from opencue.model import (SHOW_EXT, Cue, Show, clean_markers, group_length, kind_for_path,
+from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, Cue, Show, clean_markers, group_length,
+                           kind_for_path, parse_time,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
 from opencue.timeline import MIN_KEEP, GroupTimeline, Lane
@@ -103,7 +104,26 @@ def control_auto_name(cue, show=None) -> str:
     if cue.is_fade:
         lvl = "silence" if cue.fade_level <= -60 else f"{cue.fade_level:g} dB"
         return f"Fade cue {t} to {lvl}" if t else "Fade cue"
+    if cue.kind == "memo":
+        return "Memo"
+    if cue.kind == "wait":
+        return f"Wait {cue.fade_out:g} s"
+    if cue.kind == "start":
+        return f"Start cue {t}" if t else "Start cue"
+    if cue.kind == "devamp":
+        return f"Devamp cue {t}" if t else "Devamp all"
     return f"Stop cue {t}" if t else "Stop all"
+
+
+# what the panel and the list call each control cue: kind -> (Type column, target label)
+CONTROL_LABELS = {
+    "stop": ("Stop", "Stops cue #"),
+    "fade": ("Fade", "Fades cue #"),
+    "memo": ("Memo", ""),
+    "wait": ("Wait", ""),
+    "start": ("Start", "Starts cue #"),
+    "devamp": ("Devamp", "Devamps cue #"),
+}
 
 
 _TOOL_ICONS: dict = {}
@@ -159,7 +179,7 @@ def tool_icon(name: str):
             p.drawLine(QPointF(9, y), QPointF(18, y))
         p.drawPolyline(QPolygonF([QPointF(6, 4), QPointF(4, 4), QPointF(4, 18), QPointF(6, 18)]))
     elif name == "playlist":                # the letters "Pl", as asked for
-        f = QFont("DejaVu Sans Mono")           # its "l" has a tail, so it can't read as "I"
+        f = QFont(theme.mono_named("DejaVu Sans Mono"))   # its "l" has a tail, so it can't read as "I"
         f.setStyleHint(QFont.StyleHint.Monospace)
         f.setPixelSize(13)
         f.setBold(True)
@@ -371,6 +391,14 @@ class Settings:
                         lambda s, v: s.q.setValue("control/osc_port", v))
     follow_eos = property(lambda s: s._get("control/follow_eos", False, bool),
                           lambda s, v: s.q.setValue("control/follow_eos", v))
+    osc_allow = property(lambda s: s._get("control/allow", "", str),
+                         lambda s, v: s.q.setValue("control/allow", v))
+    remote_on = property(lambda s: s._get("control/remote_on", False, bool),
+                         lambda s, v: s.q.setValue("control/remote_on", v))
+    remote_port = property(lambda s: s._get("control/remote_port", 8088, int),
+                           lambda s, v: s.q.setValue("control/remote_port", v))
+    remote_pin = property(lambda s: s._get("control/remote_pin", "", str),
+                          lambda s, v: s.q.setValue("control/remote_pin", v))
     audition = property(lambda s: s._get("audio/audition", "", str),
                         lambda s, v: s.q.setValue("audio/audition", v))
     show_mode = property(lambda s: s._get("show/show_mode", False, bool),
@@ -640,7 +668,7 @@ class CueTree(QTreeWidget):
 
     def _group_into_group(self, e) -> bool:
         """Groups and Stop cues can't go inside groups."""
-        if not any(self.is_group_item(i) or i.data(0, ROLE_KIND) in ("stop", "fade")
+        if not any(self.is_group_item(i) or i.data(0, ROLE_KIND) in CONTROL_KINDS
                    for i in self.selectedItems()):
             return False
         target = self.itemAt(e.position().toPoint())
@@ -911,6 +939,31 @@ class Inspector(QFrame):
         self.delay.setToolTip("Blank time between GO and this cue starting.\n"
                               "In a group: when this cue starts after the group's GO.")
         self.reset_btn = QPushButton("Reset trims")
+        self.lbl_shape = QLabel("Fade shape")
+        self.shape = QComboBox()
+        for value, label in FADE_SHAPES.items():
+            self.shape.addItem(label, value)
+        self.shape.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.shape.setToolTip("How the fade in and fade out move:\n"
+                              "Smooth: gentle start, natural to the ear (the usual)\n"
+                              "Linear: the same change every second\n"
+                              "S-curve: slow at both ends\n"
+                              "Equal power: for crossfades (two cues overlapping stay as loud)")
+        self.vamp_box = QCheckBox("Vamp")
+        self.vamp_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vamp_box.setToolTip(
+            "Loop a section until a Devamp cue: when the playhead reaches 'to', it jumps back\n"
+            "to 'from' and keeps going round. A Devamp cue (or Devamp now) lets it play on to\n"
+            "the end. Handy for underscoring that waits for a line, or a vamp before a song.\n"
+            "Right-click the waveform to set the loop from there.")
+        self.vamp_from = secs()
+        self.lbl_vamp_to = QLabel("to")
+        self.vamp_to = secs()
+        for w_ in (self.vamp_from, self.vamp_to):
+            w_.setFixedWidth(110)
+        self.devamp_btn = QPushButton("Devamp now")
+        self.devamp_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.devamp_btn.setToolTip("While it plays: stop looping and play on to the end")
 
         self.lbl_then = QLabel("Then")
         self.then_combo = QComboBox()
@@ -1077,6 +1130,18 @@ class Inspector(QFrame):
         tr.addWidget(self.learn_btn)
         tr.addWidget(self.unlearn_btn)
         tr.addWidget(self.midi_trig, 1)
+        self.cart_box = QCheckBox("In cart")
+        self.cart_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cart_box.setToolTip("Put this cue on a button in the Cart window (Show ▸ Cart):\n"
+                                 "a pad of sound effects you can fire at any time, without\n"
+                                 "moving the GO marker. Click a playing button to stop it.")
+        self.armed_box = QCheckBox("Armed")
+        self.armed_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.armed_box.setToolTip("Untick to disarm: GO, hotkeys and triggers pass over this cue\n"
+                                  "without playing it (its ↓ and ⇊ still carry on). ▶ Play still\n"
+                                  "auditions it. Handy to leave a cue out for one rehearsal.")
+        tr.addWidget(self.cart_box)
+        tr.addWidget(self.armed_box)
 
         # group panel: how its cues play
         self.group_mode = QComboBox()
@@ -1271,15 +1336,25 @@ class Inspector(QFrame):
         th.addWidget(self.goto)
         th.addWidget(self.goto_action)
         th.addWidget(self.goto_info, 1)
-        g.addLayout(th, 5, 0, 1, 7)
-        g.addWidget(self.view_stack, 6, 0, 1, 7)
+        g.addWidget(self.lbl_shape, 5, 0)
+        g.addWidget(self.shape, 5, 1)
+        vr = QHBoxLayout()
+        vr.addWidget(self.vamp_box)
+        vr.addWidget(self.vamp_from)
+        vr.addWidget(self.lbl_vamp_to)
+        vr.addWidget(self.vamp_to)
+        vr.addWidget(self.devamp_btn)
+        vr.addStretch()
+        g.addLayout(vr, 5, 2, 1, 5)
+        g.addLayout(th, 6, 0, 1, 7)
+        g.addWidget(self.view_stack, 7, 0, 1, 7)
         self.lbl_notes = QLabel("Notes")
-        g.addWidget(self.lbl_notes, 7, 0, Qt.AlignmentFlag.AlignTop)
-        g.addWidget(self.notes, 7, 1, 1, 6)
+        g.addWidget(self.lbl_notes, 8, 0, Qt.AlignmentFlag.AlignTop)
+        g.addWidget(self.notes, 8, 1, 1, 6)
         self.lbl_trig = QLabel("Triggers")
-        g.addWidget(self.lbl_trig, 8, 0)
-        g.addWidget(self.trig_row, 8, 1, 1, 6)
-        g.setRowStretch(6, 1)
+        g.addWidget(self.lbl_trig, 9, 0)
+        g.addWidget(self.trig_row, 9, 1, 1, 6)
+        g.setRowStretch(7, 1)
         g.setColumnStretch(5, 1)
         # what a group's panel hides (it only has name, level, timeline)
         self.media_only = [self.file_label, self.replace_btn, self.route_label, self.route,
@@ -1288,8 +1363,18 @@ class Inspector(QFrame):
                            self.fade_out, self.lbl_delay, self.delay, self.marker_btn,
                            self.pin_box, self.zoom_out_btn, self.zoom_in_btn, self.zoom_fit_btn,
                            self.zoom_label]
+        # audio cues only: fade shape and vamp
+        self.audio_only = [self.lbl_shape, self.shape, self.vamp_box, self.vamp_from,
+                           self.lbl_vamp_to, self.vamp_to, self.devamp_btn]
 
         self.group_mode.activated.connect(self._group_opts_changed)
+        self.shape.activated.connect(self._shape_changed)
+        self.vamp_box.clicked.connect(self._vamp_toggled)
+        self.vamp_from.valueChanged.connect(self._vamp_edited)
+        self.vamp_to.valueChanged.connect(self._vamp_edited)
+        self.devamp_btn.clicked.connect(lambda: self.cue and self.main.devamp(self.cue))
+        self.cart_box.clicked.connect(self._cart_changed)
+        self.armed_box.clicked.connect(lambda on: self.cue and self.main.set_armed([self.cue], on))
         self.net_dev.activated.connect(self._net_dev_changed)
         self.net_cmd.activated.connect(self._send_edited)
         self.midi_msg.activated.connect(self._send_edited)
@@ -1552,6 +1637,32 @@ class Inspector(QFrame):
         if c is None:
             return
         fade = f"{c.fade_out:g} s fade" if c.fade_out else "no fade"
+        if c.kind in ("memo", "wait"):
+            self.stop_info.setText("")
+            return
+        if c.kind == "start":
+            target = self.main.find_cue(t, numbers_only=True) if t else None
+            if not t:
+                self.stop_info.setText(tint("error", "Type the number of the cue to start"))
+            elif target is None:
+                self.stop_info.setText(tint("error", f"No cue {t}"))
+            elif target is c:
+                self.stop_info.setText(tint("error", "A Start cue can't start itself"))
+            else:
+                self.stop_info.setText(f"→ {target.number}  {target.name} (as if GO fired it)")
+            return
+        if c.kind == "devamp":
+            if not t:
+                self.stop_info.setText("(every cue that is vamping)")
+                return
+            target = self.main.find_cue(t, numbers_only=True)
+            if target is None:
+                self.stop_info.setText(tint("error", f"No cue {t}"))
+            elif not target.has_vamp:
+                self.stop_info.setText(tint("error", f"Cue {t} has no vamp (set one in its panel)"))
+            else:
+                self.stop_info.setText(f"→ {target.number}  {target.name}: plays on to its end")
+            return
         if c.is_fade:
             lvl = "silence" if c.fade_level <= -60 else f"{c.fade_level:g} dB"
             if not t:
@@ -1810,7 +1921,106 @@ class Inspector(QFrame):
             m.addAction(f"Add marker here ({fmt_time(t)})", lambda: self.add_marker(t))
             a = m.addAction("Delete all markers", self.delete_all_markers)
             a.setEnabled(bool(c.markers))
+            if c.kind == "audio":
+                m.addSeparator()
+                start = c.vamp_from if c.has_vamp else None
+                end = c.vamp_to if c.has_vamp else None
+                m.addAction(f"Vamp from here ({fmt_time(mt)})",
+                            lambda: self.set_vamp(mt, end if end is not None and end > mt + 0.05
+                                                  else mt + 4.0))
+                m.addAction(f"Vamp back from here ({fmt_time(mt)})",
+                            lambda: self.set_vamp(start if start is not None and start < mt - 0.05
+                                                  else max(c.start, mt - 4.0), mt))
+                marks = c.marker_times()
+                before = [x for x in marks if x <= t]
+                after = [x for x in marks if x > t]
+                if before and after:
+                    m.addAction("Vamp between the markers around here",
+                                lambda: self.set_vamp(before[-1], after[0]))
+                if c.has_vamp:
+                    m.addAction("No vamp", lambda: self.set_vamp(None, None))
         m.exec(where)
+
+    def _shape_changed(self, _i):
+        c = self.cue
+        if self._loading or c is None or c.kind != "audio":
+            return
+        c.fade_shape = self.shape.currentData()
+        self.edited.emit(c, False)
+
+    def _fill_vamp(self):
+        c = self.cue
+        was, self._loading = self._loading, True
+        on = c is not None and c.has_vamp
+        self.vamp_box.setChecked(on)
+        maxv = self.duration if self.duration else 86400.0
+        for w_ in (self.vamp_from, self.vamp_to):
+            w_.setMaximum(maxv)
+        self.vamp_from.setValue(c.vamp_from or 0.0 if c is not None else 0.0)
+        self.vamp_to.setValue(c.vamp_to or 0.0 if c is not None else 0.0)
+        for w_ in (self.vamp_from, self.lbl_vamp_to, self.vamp_to):
+            w_.setEnabled(on and not self.main.show_mode)
+        self.devamp_btn.setEnabled(on)
+        self.wave.set_vamp(c.vamp_from, c.vamp_to) if on else self.wave.set_vamp(None, None)
+        self._loading = was
+
+    def set_vamp(self, t0: float | None, t1: float | None):
+        """Set (or with None, clear) the selected audio cue's vamp loop."""
+        c = self.cue
+        if c is None or c.kind != "audio" or self.main._edit_blocked():
+            return
+        if t0 is not None and t1 is not None:
+            end = c.effective_end(self.duration)
+            t0 = max(c.start, t0)
+            if end is not None:
+                t1 = min(end, t1)
+            if t1 - t0 < 0.05:
+                self.main.flash("The vamp loop needs 'to' after 'from' (at least 0.05 s).",
+                                error=True)
+                self._fill_vamp()
+                return
+        c.vamp_from = None if t0 is None else round(t0, 3)
+        c.vamp_to = None if t1 is None else round(t1, 3)
+        self._fill_vamp()
+        self.edited.emit(c, False)
+
+    def _vamp_toggled(self, on):
+        c = self.cue
+        if self._loading or c is None or c.kind != "audio":
+            return
+        if not on:
+            self.set_vamp(None, None)
+            return
+        # a first guess: around the green point between two markers, else the first two
+        # markers, else 4 s from the green point (or the start)
+        marks = c.marker_times()
+        here = self.wave.cursor if self.wave.cursor is not None else c.start
+        before = [m for m in marks if m <= here]
+        after = [m for m in marks if m > here]
+        if before and after:
+            t0, t1 = before[-1], after[0]
+        elif len(marks) >= 2:
+            t0, t1 = marks[0], marks[1]
+        else:
+            t0 = here
+            t1 = here + 4.0
+        self.set_vamp(t0, t1)
+
+    def _vamp_edited(self, *_):
+        if self._loading or self.cue is None or not self.vamp_box.isChecked():
+            return
+        self.set_vamp(self.vamp_from.value(), self.vamp_to.value())
+
+    def _cart_changed(self, on):
+        c = self.cue
+        if self._loading or c is None:
+            return
+        if self.main._edit_blocked():
+            self.cart_box.setChecked(c.cart)
+            return
+        c.cart = bool(on)
+        self.edited.emit(c, False)
+        self.main.refresh_cart()
 
     def _pin_changed(self, on):
         c = self.cue
@@ -1992,7 +2202,8 @@ class Inspector(QFrame):
                 self.group_mode, self.loop_box, self.loop_count, self.shuffle_box,
                 self.hotkey, self.learn_btn, self.unlearn_btn, *self._send_widgets,
                 self.route,
-                self.route_all, self.replace_btn, self.marker_btn, self.pin_box]
+                self.route_all, self.replace_btn, self.marker_btn, self.pin_box,
+                self.shape, self.vamp_box, self.vamp_from, self.vamp_to, self.cart_box]
 
     def apply_lock(self):
         """Show Mode: look but don't touch. ▶ Play / Stop, the flag and the
@@ -2035,27 +2246,39 @@ class Inspector(QFrame):
         is_group = cue is not None and cue.is_group
         is_stop = cue is not None and cue.is_stop
         is_fade = cue is not None and cue.is_fade
-        is_control = is_stop or is_fade
+        is_control = cue is not None and cue.is_control
+        kind = cue.kind if cue is not None else ""
+        has_target = kind in ("stop", "fade", "start", "devamp")
+        has_time = kind in ("stop", "fade", "wait")
         is_send = cue is not None and cue.is_send
         for w in self.media_only:
             w.setVisible(not is_group and not is_control and not is_send)
+        for w in self.audio_only:
+            w.setVisible(kind == "audio")
         if is_send:
             for w in (self.lbl_delay, self.delay):
                 w.setVisible(True)
         self.send_row.setVisible(is_send)
         if is_control:
-            for w in (self.lbl_fo, self.fade_out, self.lbl_delay, self.delay):
+            for w in (self.lbl_delay, self.delay):
                 w.setVisible(True)
+            for w in (self.lbl_fo, self.fade_out):
+                w.setVisible(has_time)
         for w in (self.level_label, self.level_slider, self.level):
-            w.setVisible(not is_stop and not is_send)
+            w.setVisible(not is_send and (not is_control or is_fade))
         for w in (self.auto_box, self.auto_label):
-            w.setVisible(cue is not None and cue.kind == "audio")
+            w.setVisible(kind == "audio")
         self.play_btn.setVisible(not is_control and not is_send)
-        self.stop_row.setVisible(is_control)
+        self.stop_row.setVisible(has_target)
         self.group_row.setVisible(is_group)
-        self.lbl_target.setText("Fades cue #" if is_fade else "Stops cue #")
-        self.stop_target.setPlaceholderText("cue #" if is_fade else "everything")
-        self.lbl_fo.setText("Fade time" if is_fade else "Fade out")
+        self.lbl_target.setText(CONTROL_LABELS.get(kind, ("", "Stops cue #"))[1] or "Cue #")
+        self.stop_target.setPlaceholderText("everything" if kind in ("stop", "devamp") else "cue #")
+        self.lbl_fo.setText("Fade time" if is_fade else "Wait time" if kind == "wait"
+                            else "Fade out")
+        self.armed_box.setChecked(bool(cue is None or cue.armed))
+        self.cart_box.setChecked(bool(cue is not None and cue.cart))
+        for w in (self.cart_box, self.armed_box):
+            w.setVisible(cue is not None and self.main.show_.parent_of(cue.id) is None)
         self.preview_box.setVisible(cue is not None and cue.kind == "video")
         self.view_stack.setCurrentIndex(1 if is_group else 0)
         is_pl = cue is not None and cue.is_playlist
@@ -2066,6 +2289,8 @@ class Inspector(QFrame):
             if is_group else "")
         self.fill_triggers()
         self.wave.set_markers(cue.markers if cue is not None and cue.has_media else [])
+        if kind != "audio":
+            self.wave.set_vamp(None, None)
         self.pin_box.setChecked(bool(cue is not None and cue.pin))
         if cue is None:
             self.number.clear()
@@ -2116,6 +2341,22 @@ class Inspector(QFrame):
                 self.wave.clear("Fade cue: when it's fired, the cue it targets changes level while it plays\n"
                                 "(walk-in music down under a voice, then another Fade cue to bring it back).\n"
                                 "Fade to -60 dB = silent but still playing; use a Stop cue to stop it.")
+            elif kind == "memo":
+                self.wave.clear("Memo cue: it plays nothing. Use it for a note in the cue list\n"
+                                "(\"Standby: curtain\", \"Act 2\"): GO stops on it and shows its notes.\n"
+                                "With ↓ or ⇊ the show carries straight on past it.")
+            elif kind == "wait":
+                self.wave.clear("Wait cue: it plays nothing but takes its Wait time.\n"
+                                "Put ↓ on it to start the next cue that many seconds later:\n"
+                                "a pause in a chain of cues without changing their own delays.")
+            elif kind == "start":
+                self.wave.clear("Start cue: when it's fired, it starts another cue, the same way GO\n"
+                                "would (its delay, ↓ and ⇊), without moving the GO marker.\n"
+                                "Use it to start a cue from somewhere else in the list.")
+            elif kind == "devamp":
+                self.wave.clear("Devamp cue: a cue that is vamping (looping a section) stops looping\n"
+                                "and plays on to its end. Leave the cue # empty for every cue that vamps.\n"
+                                "Set the vamp on an audio cue: its panel's Vamp box, or right-click its waveform.")
             else:
                 self.wave.clear("Stop cue: when it's fired, it fades out and stops what's playing.\n"
                                 "Set the fade time, and a cue number to stop just one cue.")
@@ -2131,6 +2372,8 @@ class Inspector(QFrame):
         self.end.setValue(cue.end if cue.end is not None else 0.0)
         self.fade_in.setValue(cue.fade_in)
         self.fade_out.setValue(cue.fade_out)
+        self.shape.setCurrentIndex(max(0, self.shape.findData(cue.fade_shape)))
+        self._fill_vamp()
         is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
         for w in (self.start, self.end, self.reset_btn):
             w.setEnabled(not is_still)
@@ -2202,7 +2445,11 @@ class Inspector(QFrame):
         if self._loading or self.cue is None:
             return
         c = self.cue
-        if c.is_control:                    # Stop / Fade cues only have their fade time
+        if c.is_control:                    # Stop / Fade / Wait cues only have their time
+            if c.kind == "wait":
+                self._control_changed(lambda c_: setattr(c_, "fade_out",
+                                                         round(self.fade_out.value(), 2)))
+                return
             c.fade_out = round(self.fade_out.value(), 2)
             self._stop_preview(self.stop_target.text())
             self.edited.emit(c, False)
@@ -2265,7 +2512,15 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.s = settings
-        form = QFormLayout(self)
+        inner = QWidget()
+        form = QFormLayout(inner)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(inner)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
 
         self.look = QComboBox()
         for key, label in theme.LOOKS.items():
@@ -2481,11 +2736,50 @@ class SettingsDialog(QDialog):
         hint.setWordWrap(True)
         set_role(hint, "dim")
         form.addRow("", hint)
+        self.allow = QLineEdit(settings.osc_allow)
+        self.allow.setPlaceholderText("anyone on the network   (e.g. 192.168.1.20, 192.168.1.0/24)")
+        self.allow.setToolTip("Only these addresses can control the show over OSC and the web "
+                              "remote.\nOne or more IP addresses or ranges, separated by commas. "
+                              "Empty = anyone on the network.\nThis computer itself is always allowed.")
+        form.addRow("Accept control from", self.allow)
+
+        head = QLabel("Web remote and stage display")
+        f = head.font()
+        f.setBold(True)
+        head.setFont(f)
+        form.addRow(head)
+        web_row = QHBoxLayout()
+        self.remote_on = QCheckBox("Serve the remote and stage display on port")
+        self.remote_on.setChecked(settings.remote_on)
+        self.remote_port = QSpinBox()
+        self.remote_port.setRange(1024, 65535)
+        self.remote_port.setValue(settings.remote_port)
+        web_row.addWidget(self.remote_on, 1)
+        web_row.addWidget(self.remote_port)
+        form.addRow("Web remote", web_row)
+        self.remote_pin = QLineEdit(settings.remote_pin)
+        self.remote_pin.setPlaceholderText("no PIN (anyone allowed above can use it)")
+        self.remote_pin.setMaxLength(12)
+        self.remote_pin.setToolTip("A PIN the phone asks for once. The stage display takes it in "
+                                   "its address: /stage?pin=…")
+        form.addRow("PIN", self.remote_pin)
+        web_hint = QLabel(f"On a phone or tablet on the same network, open "
+                          f"<b>http://{ip}:{settings.remote_port}/</b> for GO / STOP / PAUSE, or "
+                          f"<b>/stage</b> on any screen for a big clock, what's playing, what's next "
+                          f"and its notes (Show ▸ Web Remote and Stage Display).")
+        web_hint.setTextFormat(Qt.TextFormat.RichText)
+        web_hint.setWordWrap(True)
+        set_role(web_hint, "dim")
+        form.addRow("", web_hint)
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
-        form.addRow(bb)
+        bb.setContentsMargins(10, 4, 10, 10)
+        outer.addWidget(bb)
+        self.resize(inner.sizeHint().width() + 40,
+                    min(inner.sizeHint().height() + 70, int(QApplication.primaryScreen()
+                                                            .availableGeometry().height() * 0.9)))
 
     def _set_trig(self, key: str, trig: str):
         self._trig[key] = trig
@@ -2527,7 +2821,8 @@ class SettingsDialog(QDialog):
         s.video_keep_black = self.keep_black.isChecked()
         if self.windowed.isChecked() != s.video_windowed:    # only a real change is kept
             s.video_windowed = self.windowed.isChecked()
-        before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
+        before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port, s.remote_on, s.remote_port,
+                  s.remote_pin)
         s.midi_in = self.midi_in.currentData() or ""
         s.midi_out = self.midi_out.currentData() or ""
         s.midi_go, s.midi_stop = self._trig["go"], self._trig["stop"]
@@ -2536,7 +2831,12 @@ class SettingsDialog(QDialog):
         s.osc_in = self.osc_in.isChecked()
         s.osc_port = self.osc_port.value()
         s.follow_eos = self.follow_eos.isChecked()
-        self.control_changed = before != (s.midi_in, s.midi_out, s.osc_in, s.osc_port)
+        s.osc_allow = self.allow.text().strip()
+        s.remote_on = self.remote_on.isChecked()
+        s.remote_port = self.remote_port.value()
+        s.remote_pin = self.remote_pin.text().strip()
+        self.control_changed = before != (s.midi_in, s.midi_out, s.osc_in, s.osc_port,
+                                          s.remote_on, s.remote_port, s.remote_pin)
         new = (s.audio_device, s.rate, s.blocksize, s.channels)
         return old != new, old[1] != new[1]
 
@@ -2711,6 +3011,7 @@ class ControlBridge(QObject):
     """Hands MIDI and OSC from their listening threads to the main thread."""
     midi = Signal(object)
     osc = Signal(str, list, str)
+    remote = Signal(str)
 
 
 class CheckDialog(QDialog):
@@ -2820,11 +3121,17 @@ class MainWindow(QMainWindow):
         self.osc_server = None
         self._learn = None                            # MIDI learn: callback for the next message
         self._sent: dict[str, tuple] = {}             # send cue id -> (time, ok, what)
+        self._load_at: dict[str, float] = {}          # Load to time: cue id -> seconds in
+        self._vamp_live: set[str] = set()             # cues started with a vamp, not devamped yet
+        self._countdown: tuple | None = None          # (ends at, monotonic; label) for the stage display
+        self.cart_win = None
+        self.remote = None                            # the web remote / stage display server
         self._hotkeys: dict[str, str] = {}            # "F5" -> cue id
         self._midi_map: dict[str, str] = {}           # "note:1:60" -> cue id
         self.bridge = ControlBridge(self)
         self.bridge.midi.connect(self._on_midi)
         self.bridge.osc.connect(self._on_osc)
+        self.bridge.remote.connect(self._on_remote)
         self.problems: list = []                      # from Check Show
         self.check_dlg = None
         self.check_timer = QTimer(self)
@@ -3148,6 +3455,7 @@ class MainWindow(QMainWindow):
         act(m, "Save As…", self.save_as, "Ctrl+Shift+S")
         m.addSeparator()
         act(m, "Import QLab Workspace…", lambda: self.import_qlab())
+        act(m, "Export Cue Sheet…", lambda: self.export_cue_sheet())
         self.a_findmedia = act(m, "Find Missing Media…", lambda: self.find_missing_media())
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
@@ -3169,6 +3477,15 @@ class MainWindow(QMainWindow):
         self.a_netcue = act(m, "Add Network Cue (OSC: Eos, X32, Wing…)", self.add_network_cue,
                             "Ctrl+Shift+N")
         self.a_midicue = act(m, "Add MIDI Cue", self.add_midi_cue, "Ctrl+Shift+M")
+        more = m.addMenu("Add Other Cue")
+        self.a_memocue = act(more, "Memo Cue (a note, plays nothing)",
+                             lambda: self.add_control_cue("memo"))
+        self.a_waitcue = act(more, "Wait Cue (takes time, for ↓ chains)",
+                             lambda: self.add_control_cue("wait"))
+        self.a_startcue = act(more, "Start Cue (starts another cue)",
+                              lambda: self.add_control_cue("start"))
+        self.a_devampcue = act(more, "Devamp Cue (ends a vamp loop)",
+                               lambda: self.add_control_cue("devamp"))
         self.a_delete = act(m, "Delete Cue", self.delete_cue, "Delete")
         m.addSeparator()
         self.a_marker = act(m, "Add Marker (at the playhead or the green point)",
@@ -3191,6 +3508,10 @@ class MainWindow(QMainWindow):
         self.pause_act = act(m, "Pause / Resume\tP", self.toggle_pause)
         self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
         self.a_timeline = act(m, "Timeline Window…", lambda: self.open_timeline(), "Ctrl+Shift+T")
+        self.a_cart = act(m, "Cart (sound effects pad)…", lambda: self.open_cart(), "Ctrl+Shift+K")
+        self.a_loadtime = act(m, "Load to Time…", lambda: self.load_to_time(), "Ctrl+Shift+L")
+        self.a_countdown = act(m, "Countdown on the Stage Display…", self.set_countdown)
+        self.a_remote = act(m, "Web Remote and Stage Display…", self.open_remote_info)
         m.addSeparator()
         self.a_play = act(m, "Play Selected Cue",
                           lambda: self._selected() and self.fire(self._selected(), audition=True), "Ctrl+P")
@@ -3558,9 +3879,206 @@ class MainWindow(QMainWindow):
             self.timeline_win.refresh()
 
     def keys_here(self) -> bool:
-        """GO and Esc work in this window and in the Timeline window."""
+        """GO and Esc work in this window, in the Timeline window and in the Cart."""
         aw = QApplication.activeWindow()
-        return aw is self or (self.timeline_win is not None and aw is self.timeline_win)
+        return aw is self or (aw is not None and aw in (self.timeline_win, self.cart_win))
+
+    # ------------------------------------------------------------ cart
+
+    def open_cart(self):
+        """Show ▸ Cart: a pad of buttons for the cues ticked "In cart"."""
+        from opencue.cart import CartWindow
+        if self.cart_win is None:
+            self.cart_win = CartWindow(self)
+        self.cart_win.refresh()
+        self.cart_win.show()
+        self.cart_win.raise_()
+        self.cart_win.activateWindow()
+
+    def refresh_cart(self):
+        if self.cart_win is not None and self.cart_win.isVisible():
+            self.cart_win.refresh()
+
+    def cart_press(self, cue_id: str):
+        """A cart button: plays its cue (like its hotkey: GO marker stays put), or
+        stops it if it's playing."""
+        cue = self.show_.find(cue_id)
+        if cue is None:
+            return
+        if cue.id in self._running or cue.id in self._pending:
+            self.stop_cue(cue, 0.3)
+            return
+        if not cue.armed:
+            self.flash(f"Cue {cue.number} is disarmed (right-click it ▸ Arm).", error=True)
+            return
+        self.trigger_cue(cue)
+
+    # ------------------------------------------------------------ load to time
+
+    def load_to_time(self, cue: Cue | None = None):
+        """Show ▸ Load to Time: the next GO on this cue (default: the one on standby)
+        starts it that far in, everything lined up as if it had been playing.
+        For rehearsals: run Act 2's underscore from the middle."""
+        cue = cue or self._standby()
+        if cue is not None:
+            cue = self.show_.parent_of(cue.id) or cue
+        if cue is None or not (cue.has_media or cue.is_group):
+            self.flash("Select an audio or video cue, or a group, to load to a time.", error=True)
+            return
+        from PySide6.QtWidgets import QInputDialog
+        length = (group_length(cue, self._duration) if cue.is_group
+                  else cue.play_length(self._duration(cue)))
+        now = self._load_at.get(cue.id)
+        text, ok = QInputDialog.getText(
+            self, "Load to time",
+            f"Cue {cue.number} {cue.name}: start how far in, at its next GO?\n"
+            f"Minutes:seconds, e.g. 1:30 (it's {fmt_len(length)} long). Empty = from the top.",
+            text=fmt_time(now).split(".")[0] if now else "")
+        if not ok:
+            return
+        self.set_load_time(cue, parse_time(text) if text.strip() else None)
+
+    def set_load_time(self, cue: Cue, t: float | None) -> bool:
+        if t is None or t <= 0:
+            self._load_at.pop(cue.id, None)
+            self.flash(f"Cue {cue.number} plays from the top again.")
+        else:
+            length = (group_length(cue, self._duration) if cue.is_group
+                      else cue.play_length(self._duration(cue)))
+            if length is not None and t >= length:
+                self.flash(f"Cue {cue.number} is only {fmt_len(length)} long.", error=True)
+                return False
+            self._load_at[cue.id] = float(t)
+            key = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+            self.flash(f"Loaded cue {cue.number} at {fmt_time(t).split('.')[0]}: the next "
+                       f"{key} on it starts there.")
+        self._refresh_row(cue)
+        return True
+
+    # ------------------------------------------------------------ stage display
+
+    def set_countdown(self):
+        """Show ▸ Countdown: a timer the stage display (and the window) shows,
+        e.g. intermission. Empty or 0 clears it."""
+        from PySide6.QtWidgets import QInputDialog
+        label = self._countdown[1] if self._countdown else "Intermission"
+        text, ok = QInputDialog.getText(
+            self, "Countdown", "Minutes (and a name after them, e.g. “15 Intermission”).\n"
+            "Shown big on the stage display and in the window. Empty = no countdown.",
+            text=f"15 {label}")
+        if not ok:
+            return
+        parts = text.strip().split(None, 1)
+        mins = parse_time(parts[0]) if parts else None
+        if not mins:
+            self._countdown = None
+            self.flash("Countdown cleared.")
+            return
+        secs = mins * 60 if ":" not in parts[0] else mins
+        self._countdown = (time.monotonic() + secs, parts[1] if len(parts) > 1 else "Countdown")
+        self.flash(f"Countdown: {self._countdown[1]}, {fmt_time(secs).split('.')[0]}.")
+
+    def countdown_left(self) -> tuple[str, float] | None:
+        if self._countdown is None:
+            return None
+        return self._countdown[1], max(0.0, self._countdown[0] - time.monotonic())
+
+    def open_remote_info(self):
+        """Show ▸ Web Remote and Stage Display: the addresses, or how to turn it on."""
+        s = self.settings
+        ip = local_ip()
+        if not s.remote_on:
+            text = ("The web remote is off. Turn it on in File ▸ Settings ▸ Web remote.<br><br>"
+                    "Then any phone, tablet or computer on the same network can open:<br>"
+                    f"• <b>http://{ip}:{s.remote_port}/</b>: GO, STOP, PAUSE, Fade &amp; GO, "
+                    "standby up and down, what's playing and what's next<br>"
+                    f"• <b>http://{ip}:{s.remote_port}/stage</b>: a stage display with a big "
+                    "clock, the time left, what's next and its notes, and the countdown")
+        else:
+            pin = f"?pin={s.remote_pin}" if s.remote_pin else ""
+            running = self.remote is not None
+            text = ((f"Remote: <b>http://{ip}:{s.remote_port}/</b><br>"
+                     f"Stage display: <b>http://{ip}:{s.remote_port}/stage{pin}</b><br><br>")
+                    + ("" if running else "<span>It couldn't start: is another program using "
+                       "that port? Pick another in File ▸ Settings.</span><br><br>")
+                    + ("Only these addresses are let in: " + s.osc_allow if s.osc_allow
+                       else "Anyone on this network can use it. Set a PIN, or limit it to some "
+                            "addresses, in File ▸ Settings."))
+        box = QMessageBox(self)
+        box.setWindowTitle("Web remote and stage display")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(text)
+        if s.remote_on and self.remote is not None:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            b = box.addButton("Open the stage display here", QMessageBox.ButtonRole.ActionRole)
+            b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(
+                f"http://127.0.0.1:{s.remote_port}/stage" +
+                (f"?pin={s.remote_pin}" if s.remote_pin else ""))))
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def _on_remote(self, name: str):
+        """A button on the web remote (runs on the main thread)."""
+        if name == "go":
+            self.go()
+        elif name == "fadego":
+            self.fade_go()
+        elif name == "stop":
+            self.stop_all()
+        elif name == "panic":
+            self.panic()
+        elif name == "pause":
+            self.toggle_pause()
+        elif name == "devamp":
+            self.devamp(None)
+        elif name in ("next", "prev"):
+            item = self._standby_item()
+            row = self.tree.indexOfTopLevelItem(item) if item is not None else -1
+            row = row + 1 if name == "next" else (row - 1 if row >= 0 else self.tree.topLevelItemCount() - 1)
+            if 0 <= row < self.tree.topLevelItemCount():
+                nxt = self.tree.topLevelItem(row)
+                self.tree.setCurrentItem(nxt)
+                self.tree.scrollToItem(nxt)
+        self._remote_state(force=True)
+
+    def _remote_state(self, st: dict | None = None, force: bool = False):
+        """What the web remote and stage display show (read from their thread)."""
+        if self.remote is None:
+            return
+        now = time.monotonic()
+        if not force and now - getattr(self, "_remote_t", 0.0) < 0.2:
+            return
+        self._remote_t = now
+        st = self._statuses() if st is None else st
+        playing = []
+        for c in self.show_.cues:
+            if c.id not in st:
+                continue
+            el, length, stopping = st[c.id]
+            if c.is_control or c.is_send:
+                continue
+            if self._is_paused(c.id):
+                t = "paused"
+            elif el < 0:
+                t = f"in {-el:.0f} s"
+            elif self._vamping(c):
+                t = "⟲ vamping"
+            elif length:
+                t = "−" + fmt_time(max(0.0, length - el)).split(".")[0]
+            else:
+                t = fmt_time(el).split(".")[0]
+            playing.append({"number": c.number, "name": c.name, "time": t,
+                            "left": (length - el) if length else None, "fading": stopping})
+        sb = self._standby()
+        cd = self.countdown_left()
+        self.remote.state = {
+            "show": self.show_.name, "show_mode": self.show_mode, "paused": self.paused,
+            "playing": playing,
+            "standby": ({"number": sb.number, "name": sb.name, "notes": sb.notes.strip()[:600]}
+                        if sb is not None else None),
+            "countdown": {"label": cd[0], "left": cd[1]} if cd else None,
+        }
 
     def _typing(self) -> bool:
         return isinstance(QApplication.focusWidget(), TEXT_INPUTS)
@@ -3685,6 +4203,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_row(self, cue: Cue):
         self._refresh_row_body(cue)
+        if not cue.armed and cue.id not in self._running:
+            item = self.items.get(cue.id)
+            if item is not None:
+                self._set_status(item, "⊘ Disarmed: GO passes over it", TXT_DIM)
         self._decorate_row(cue)
         if self._standby() is cue:
             self._update_next_details()
@@ -3697,9 +4219,16 @@ class MainWindow(QMainWindow):
         hexc = CUE_COLORS.get(cue.color, ("", None))[1]
         if cue.id not in self._running:
             item.setBackground(C_PLAYHEAD, QBrush(QColor(hexc)) if hexc else QBrush())
-        name = ("⚑ " if cue.flagged else "") + cue.name + ("   ✎" if cue.notes.strip() else "")
+        name = (("⊘ " if not cue.armed else "") + ("⚑ " if cue.flagged else "") + cue.name
+                + ("   ✎" if cue.notes.strip() else ""))
         item.setText(C_NAME, name)
+        f = item.font(C_NAME)
+        if f.strikeOut() != (not cue.armed):
+            f.setStrikeOut(not cue.armed)
+            item.setFont(C_NAME, f)
         tip = cue.name
+        if not cue.armed:
+            tip += "\n⊘ Disarmed: GO passes over it"
         if cue.flagged:
             tip += "\n⚑ Flagged"
         if cue.notes.strip():
@@ -3736,6 +4265,20 @@ class MainWindow(QMainWindow):
                     text, color = "Set which cue it fades", TXT_ERROR
                 elif tc is None or not (tc.has_media or tc.is_group):
                     text, color = f"No cue {target} to fade", TXT_ERROR
+                self._set_status(item, text, color)
+            return
+        if cue.kind in ("memo", "wait", "start", "devamp"):
+            target = cue.stop_target.strip()
+            item.setText(C_TYPE, CONTROL_LABELS[cue.kind][0])
+            item.setText(C_OUT, f"→{target}" if target and cue.kind in ("start", "devamp")
+                         else "All" if cue.kind == "devamp" else "")
+            item.setText(C_LEN, fmt_len(cue.fade_out) if cue.kind == "wait" else "")
+            for col in (C_FI, C_FO, C_LEVEL):
+                item.setText(col, "")
+            if cue.id not in self._running:
+                text, color = self._control_status(cue)
+                if not cue.armed:
+                    text, color = "⊘ Disarmed", TXT_DIM
                 self._set_status(item, text, color)
             return
         if cue.is_send:
@@ -3837,10 +4380,39 @@ class MainWindow(QMainWindow):
             elif state == "ready":
                 text = "→ Standby" if item is self._standby_item() else "○ Ready"
                 text += f" · starts +{cue.delay:g} s" if cue.delay else ""
+                if cue.id in self._load_at:
+                    text += f" · loaded at {fmt_time(self._load_at[cue.id]).split('.')[0]}"
+                if cue.has_vamp:
+                    text += " · ⟲ vamps"
                 color = TXT_DIM
             else:
                 text, color = "", TXT_DIM
+            if not cue.armed:
+                text, color = "⊘ Disarmed", TXT_DIM
             self._set_status(item, text, color)
+
+    def _control_status(self, cue: Cue) -> tuple[str, str]:
+        """The Status words of a Memo / Wait / Start / Devamp cue that isn't running."""
+        t = cue.stop_target.strip()
+        if cue.kind == "memo":
+            return ("Memo: " + cue.notes.strip().splitlines()[0][:60]) if cue.notes.strip() \
+                else "Memo (plays nothing)", TXT_DIM
+        if cue.kind == "wait":
+            return f"Waits {cue.fade_out:g} s", TXT_DIM
+        target = self.find_cue(t, numbers_only=True) if t else None
+        if cue.kind == "start":
+            if not t:
+                return "Set which cue it starts", TXT_ERROR
+            if target is None:
+                return f"No cue {t} to start", TXT_ERROR
+            return f"Starts cue {t} {target.name}", TXT_DIM
+        if not t:
+            return "Devamps every cue that vamps", TXT_DIM
+        if target is None:
+            return f"No cue {t} to devamp", TXT_ERROR
+        if not target.has_vamp:
+            return f"Cue {t} has no vamp", TXT_ERROR
+        return f"Cue {t} plays on to its end", TXT_DIM
 
     def _set_status(self, item, text: str, kind: str):
         """The Status cell of a cue that isn't playing: its words, colored by `kind`
@@ -4177,15 +4749,22 @@ class MainWindow(QMainWindow):
         in_group = self.show_.parent_of(cue.id) is not None
         m = QMenu(self)
         m.addAction("Play playlist" if cue.is_playlist else "Play group" if cue.is_group
-                    else "Run this Stop cue" if cue.is_stop
-                    else "Run this Fade cue" if cue.is_fade else "Play this cue",
+                    else f"Run this {CONTROL_LABELS[cue.kind][0]} cue" if cue.is_control
+                    else "Play this cue",
                     lambda: self.fire(cue, audition=True))
         m.addAction("Stop", lambda: self.stop_cue(cue))
+        if self._vamping(cue):
+            m.addAction("⟲  Devamp now (play on to the end)", lambda: self.devamp(cue))
+        if not in_group and (cue.has_media or cue.is_group):
+            m.addAction("Load to time…", lambda: self.load_to_time(cue))
         m.addSeparator()
         picked = self._selected_cues()
         flag_on = not all(c.flagged for c in picked)
         m.addAction("⚑  Flag" if flag_on else "⚑  Remove flag",
                     lambda: self.set_flag(picked, flag_on))
+        arm_on = not all(c.armed for c in picked)
+        m.addAction("Arm" if arm_on else "⊘  Disarm (GO passes over it)",
+                    lambda: self.set_armed(picked, arm_on))
         if self.show_mode:
             m.addSeparator()
             m.addAction("Show Mode is on: Ctrl+L to edit", self.toggle_show_mode)
@@ -4253,6 +4832,20 @@ class MainWindow(QMainWindow):
         if self.check_dlg is not None and self.check_dlg.isVisible():
             self.check_dlg.fill()
 
+    def set_armed(self, cues: list, on: bool):
+        """Arm / disarm: a disarmed cue is passed over by GO and triggers. Allowed in
+        Show Mode, like the flag (leave a cue out mid-rehearsal)."""
+        for c in cues:
+            c.armed = bool(on)
+            self._refresh_row(c)
+        if self.inspector.cue in cues:
+            self.inspector.armed_box.setChecked(bool(on))
+        what = "Armed" if on else "Disarmed: GO, hotkeys and triggers pass over"
+        names = ", ".join(c.number or c.name for c in cues[:4]) + ("…" if len(cues) > 4 else "")
+        self.flash(f"{what} {names}.", ms=4000)
+        self._changed()
+        self.refresh_cart()
+
     def notes_edited(self, cue: Cue):
         self._decorate_row(cue)
         if self._standby() is cue:
@@ -4305,7 +4898,8 @@ class MainWindow(QMainWindow):
         for a in (self.a_add, self.a_stopcue, self.a_fadecue, self.a_netcue, self.a_midicue,
                   self.a_delete, self.a_up, self.a_down, self.a_group, self.a_ungroup,
                   self.a_playlist, self.a_renumber, self.a_settings, self.a_findmedia,
-                  self.a_netdev, self.a_marker):
+                  self.a_netdev, self.a_marker, self.a_memocue, self.a_waitcue,
+                  self.a_startcue, self.a_devampcue):
             a.setEnabled(not on)
         self.a_lock.setChecked(on)
         self.a_lock.setText("Leave Show Mode (Unlock Editing)" if on else "Show Mode (Lock Editing)")
@@ -4417,6 +5011,35 @@ class MainWindow(QMainWindow):
         self.tree.setCurrentItem(self.items[cue.id])
         self.flash("Added a Stop cue: it fades out everything playing. Set its fade, "
                    "or a cue number to stop just that cue, in the panel below.")
+        self._changed()
+
+    def add_control_cue(self, kind: str):
+        """A Memo, Wait, Start or Devamp cue after the selected cue (main list only)."""
+        if self._edit_blocked():
+            return
+        sb = self._standby_item()
+        row = self.tree.indexOfTopLevelItem(sb) + 1 if sb is not None else self.tree.topLevelItemCount()
+        cue = Cue(kind=kind, number=self.show_.next_number())
+        if kind == "wait":
+            cue.fade_out, cue.then = 5.0, "follow"
+        elif kind == "start":
+            nxt = self.show_.cues[row] if row < len(self.show_.cues) else None
+            cue.stop_target = nxt.number if nxt is not None else ""
+        elif kind == "devamp":
+            for c in reversed(self.show_.cues[:row]):     # the nearest cue above that vamps
+                if c.has_vamp or (c.is_group and any(ch.has_vamp for ch in c.children)):
+                    cue.stop_target = c.number
+                    break
+        cue.name = control_auto_name(cue)
+        self.show_.cues.insert(row, cue)
+        self.tree.insertTopLevelItem(row, self._make_item(cue))
+        self.tree.setCurrentItem(self.items[cue.id])
+        self.flash({
+            "memo": "Added a Memo cue: it plays nothing. Type its name and notes below.",
+            "wait": "Added a Wait cue (5 s, with ↓): the next cue starts when its time is up.",
+            "start": "Added a Start cue: type the number of the cue it starts, below.",
+            "devamp": "Added a Devamp cue: the cue it names stops looping its vamp and plays on.",
+        }[kind])
         self._changed()
 
     def _child_number(self, group: Cue) -> str:
@@ -4850,6 +5473,20 @@ class MainWindow(QMainWindow):
         ▶ Play on a single cue starts it straight away; GO honours its delay.
         `extra_delay` pushes the whole thing later (used by auto-follow)."""
         top = self.show_.parent_of(cue.id) or cue
+        gone_by = honor_delay or extra_delay > 0       # GO, ↓, ⇊ or a trigger (not ▶ Play)
+        if gone_by and not (cue.armed and top.armed):
+            if top is cue:                             # passes over: ↓ still carries on after it
+                self._stop_runs[cue.id] = (time.monotonic() + extra_delay, 0.05)
+            return True
+        loaded = (self._load_at.pop(cue.id, None)        # GO or a trigger, not a ↓ landing here
+                  if gone_by and top is cue and extra_delay <= 0 else None)
+        if loaded is not None:
+            self._refresh_row(cue)
+            if cue.is_group:
+                self._fired_at[cue.id] = time.monotonic()
+                return self.play_group_from(cue, loaded, audition=False)
+            if cue.has_media:
+                from_pos, honor_delay, extra_delay = cue.start + loaded, False, 0.0
         self._stop_requested.discard(top.id)
         if self._pause_t0 is not None:              # fired again during the pause: it plays
             self._paused_ids -= {top.id, cue.id, *(c.id for c in top.children)}
@@ -4909,6 +5546,15 @@ class MainWindow(QMainWindow):
                                              self.bridge.osc.emit(a, list(args), ip))
             except OSError as e:
                 problems.append(f"OSC port {s.osc_port}: {e.strerror or e}")
+        if s.remote_on:
+            from opencue.remote import RemoteServer
+            try:
+                self.remote = RemoteServer(
+                    s.remote_port, lambda name: self.bridge.remote.emit(name), pin=s.remote_pin,
+                    allowed=lambda ip, allow=s.osc_allow: showcontrol.ip_allowed(ip, allow))
+                self._remote_state(force=True)
+            except OSError as e:
+                problems.append(f"web remote port {s.remote_port}: {e.strerror or e}")
         if problems:
             self.flash("Show control: " + "; ".join(problems) + ". Check File ▸ Settings.",
                        error=True, ms=10000)
@@ -4916,10 +5562,10 @@ class MainWindow(QMainWindow):
         self.check_timer.start()
 
     def _close_control(self):
-        for port in (self.midi_in, self.midi_out, self.osc_server):
+        for port in (self.midi_in, self.midi_out, self.osc_server, self.remote):
             if port is not None:
                 port.close()
-        self.midi_in = self.midi_out = self.osc_server = None
+        self.midi_in = self.midi_out = self.osc_server = self.remote = None
 
     def rebuild_triggers(self):
         """Hotkeys and MIDI triggers -> cue ids (the first cue wins a duplicate)."""
@@ -4984,6 +5630,13 @@ class MainWindow(QMainWindow):
     def _on_osc(self, address: str, args: list, sender: str):
         """QLab-style remote control: /go, /stop, /panic, /cue/N/start, /cue/N/stop,
         /playhead/N (or /select/N); and, if asked, follow Eos cues."""
+        if not showcontrol.ip_allowed(sender, self.settings.osc_allow):
+            now = time.monotonic()
+            if now - getattr(self, "_osc_refused_t", 0.0) > 10:   # say so, but not for every packet
+                self._osc_refused_t = now
+                self.flash(f"OSC from {sender} ignored: it isn't in File ▸ Settings ▸ "
+                           "Accept control from.", error=True)
+            return
         parts = [p for p in address.split("/") if p]
         if not parts:
             return
@@ -5002,6 +5655,14 @@ class MainWindow(QMainWindow):
                 self.trigger_cue(cue, f"OSC from {sender}")
             elif parts[2].lower() == "stop":
                 self.stop_cue(cue, self.settings.stop_fade)
+            elif parts[2].lower() == "devamp":
+                self.devamp(cue)
+        elif head == "devamp" and len(parts) == 1:
+            self.devamp(None)
+        elif head == "pause" and len(parts) == 1:
+            self.pause_show()
+        elif head == "resume" and len(parts) == 1:
+            self.resume_show()
         elif head in ("playhead", "select") and len(parts) == 2:
             cue = self.find_cue(parts[1], numbers_only=True)
             if cue is not None:
@@ -5269,7 +5930,7 @@ class MainWindow(QMainWindow):
                     self._playlists.pop(gid, None)
                 continue
             el, length, stopping = cur
-            if run["last"] or stopping or length is None or el < 0:
+            if run["last"] or stopping or length is None or el < 0 or cid in self._vamp_live:
                 continue
             remaining = length - el
             if remaining <= self.FOLLOW_LOOKAHEAD:
@@ -5435,7 +6096,26 @@ class MainWindow(QMainWindow):
             self._pending.pop(cue.id, None)
             fade = max(0.0, cue.fade_out)
             target_txt = cue.stop_target.strip()
-            if cue.is_fade:
+            if cue.kind == "memo":
+                fade = 0.0
+            elif cue.kind == "wait":
+                pass                                  # it just takes its time (↓ follows after it)
+            elif cue.kind == "start":
+                fade = 0.0
+                target = self.find_cue(target_txt, numbers_only=True) if target_txt else None
+                if target is None or target is cue:
+                    self.flash(f"Start cue {cue.number}: there's no cue {target_txt or '(set one)'} "
+                               "to start.", error=True)
+                else:
+                    self.trigger_cue(target)
+            elif cue.kind == "devamp":
+                fade = 0.0
+                target = self.find_cue(target_txt, numbers_only=True) if target_txt else None
+                if target_txt and target is None:
+                    self.flash(f"Devamp cue {cue.number}: there's no cue {target_txt}.", error=True)
+                else:
+                    self.devamp(target)
+            elif cue.is_fade:
                 self._run_fade(cue, target_txt, fade)
             elif target_txt:
                 target = self.find_cue(target_txt, numbers_only=True)
@@ -5469,7 +6149,13 @@ class MainWindow(QMainWindow):
 
     def _fire_one(self, cue: Cue, from_pos, delay: float, extra_db: float,
                   restart: bool = True, audition: bool = False) -> bool:
+        if not cue.armed and not audition:
+            return True                               # disarmed: GO passes over it
         if cue.is_send:                               # a Network / MIDI cue inside a group
+            if audition:                              # ▶ Play never sends to the desk or mixer
+                self._sent[cue.id] = (time.time(), False, "not sent while auditioning")
+                self._refresh_row(cue)
+                return True
             return self._fire_send(cue, delay)
         level = cue.level_db + extra_db
         self._cancel_pending(cue.id)
@@ -5504,9 +6190,15 @@ class MainWindow(QMainWindow):
                 if other is not engine and other.is_playing(cue.id):
                     other.stop_cue(cue.id, 0.03)
             level += self._auto_db(cue)
+            vamp = (cue.vamp_from, cue.vamp_to) if cue.has_vamp else None
             ok = engine.play(cue.id, asset, cue.start, cue.end, level,
                              cue.fade_in, cue.fade_out, outs=outs,
-                             from_pos=from_pos, delay=delay, restart=restart)
+                             from_pos=from_pos, delay=delay, restart=restart,
+                             shape=cue.fade_shape, vamp=vamp)
+            if vamp is not None and (from_pos is None or from_pos < cue.vamp_to):
+                self._vamp_live.add(cue.id)
+            else:
+                self._vamp_live.discard(cue.id)
             if not ok:
                 self.flash(f"Cue {cue.number}: output {output_label(cue.output)} isn't available "
                            f"on this audio device, so it played on 1+2.", error=True)
@@ -5784,8 +6476,40 @@ class MainWindow(QMainWindow):
             return f"Fading… {max(0.0, (length or 0) - el):.1f} s" if length and length > 0.06 else "Faded"
         if cue is not None and cue.is_send:
             return "Sent" if self._sent.get(cue.id, (0, True))[1] else "Not sent"
+        if cue is not None and cue.kind == "wait":
+            return f"◷ Waiting… {max(0.0, (length or 0) - el):.1f} s"
+        if cue is not None and cue.kind in ("memo", "start", "devamp"):
+            return {"memo": "Memo", "start": "Started", "devamp": "Devamped"}[cue.kind]
+        if cue is not None and self._vamping(cue):
+            return f"⟲ Vamping {fmt_time(el).split('.')[0]}  (Devamp to play on)"
         rem = f" / −{fmt_time(length - el).split('.')[0]}" if length else ""
         return ("↘ Fading out " if stopping else "▶ Playing ") + fmt_time(el).split(".")[0] + rem
+
+    def _vamping(self, cue: Cue) -> bool:
+        """The cue (or a cue in this group) is looping its vamp right now."""
+        ids = [c.id for c in cue.children] if cue.is_group else [cue.id]
+        return any(cid in self._vamp_live and any(e.is_vamping(cid) for e in self._engines())
+                   for cid in ids)
+
+    def devamp(self, target: Cue | None = None):
+        """Stop the vamp loop of a cue (a group: its cues; None: every cue): it plays on
+        to its end, and its ↓ then follows as usual."""
+        if target is None:
+            ids = None
+        elif target.is_group:
+            ids = [c.id for c in target.children]
+        else:
+            ids = [target.id]
+        for eng in self._engines():
+            if ids is None:
+                eng.devamp(None)
+            else:
+                for cid in ids:
+                    eng.devamp(cid)
+        if ids is None:
+            self._vamp_live.clear()
+        else:
+            self._vamp_live.difference_update(ids)
 
     def _tick(self):
         st = self._statuses()
@@ -5841,12 +6565,22 @@ class MainWindow(QMainWindow):
                     item.setData(c, Qt.ItemDataRole.FontRole, None)
         stopped = self._running - now_running
         self._running = now_running
+        self._vamp_live -= stopped
         for cid in stopped:
             cue = self.show_.find(cid)
             if cue is not None:
                 self._refresh_row(cue)
         self._check_finished(st)
         self._auditioning -= stopped                 # after _check_finished: it needs to know
+        cd = self.countdown_left()
+        if cd is not None:
+            if cd[1] <= 0 and not getattr(self, "_countdown_said", False):
+                self._countdown_said = True
+                self.flash(f"⏱ {cd[0]}: time's up.", ms=10000)
+            elif cd[1] > 0:
+                self._countdown_said = False
+            lines.insert(0, f"⏱ {cd[0]}  ·  {fmt_time(cd[1]).split('.')[0]} left"
+                         if cd[1] > 0 else f"⏱ {cd[0]}  ·  time's up")
         others = "\n".join(lines[:3]) + (f"\n… and {len(lines) - 3} more" if len(lines) > 3 else "")
         if others != self.running_label.text():
             self.running_label.setText(others)
@@ -5858,6 +6592,12 @@ class MainWindow(QMainWindow):
         if sel is not None and sel.is_group:
             self.inspector.timeline.set_play_pos(self._group_pos(sel, st))
         self._update_strip(st)
+        if self.cart_win is not None and self.cart_win.isVisible():
+            sig = tuple(c.id for c in self.show_.cues if c.cart)
+            if sig != tuple(self.cart_win.buttons):
+                self.cart_win.refresh()
+            self.cart_win.update_states(st)
+        self._remote_state(st)
         if self._tl_visible():
             g = self.timeline_win.group()
             self.timeline_win.set_play_pos(self._group_pos(g, st) if g is not None else None)
@@ -5894,7 +6634,7 @@ class MainWindow(QMainWindow):
         self.playing_strip.show_cue(c.id, f"{c.number}  {c.name}".strip(), peaks, dur, c.start,
                                     c.effective_end(dur), c.marker_times(), norm, c.pin)
         el, length, stopping = st[c.id]
-        self.playing_strip.set_progress(el, length, stopping, len(playing) - 1)
+        self.playing_strip.set_progress(el, length, stopping, len(playing) - 1, self._vamping(c))
 
     FOLLOW_LOOKAHEAD = 0.35     # seconds: schedule ↓ this early so the next cue starts on time
 
@@ -5910,7 +6650,7 @@ class MainWindow(QMainWindow):
                     or self._is_paused(c.id)):            # paused: its end isn't coming
                 continue
             el, length, stopping = st[c.id]
-            if stopping or length is None:
+            if stopping or length is None or self._vamping(c):   # vamping: its end isn't coming
                 continue
             remaining = length - el
             if remaining <= self.FOLLOW_LOOKAHEAD:
@@ -6083,6 +6823,34 @@ class MainWindow(QMainWindow):
         else:
             self.flash(summary)
         self.last_import = result
+        return True
+
+    def export_cue_sheet(self, path: str | None = None) -> bool:
+        """File ▸ Export Cue Sheet: the cue list as a printable page (.html, open it in a
+        browser and print or save as PDF) or a spreadsheet (.csv)."""
+        from opencue import cuesheet
+        if path is None:
+            start = str((self.show_.folder or Path.home()) / f"{self.show_.name} cue sheet.html")
+            path, _f = QFileDialog.getSaveFileName(
+                self, "Export cue sheet", start,
+                "Printable page (*.html);;Spreadsheet (*.csv)")
+            if not path:
+                return False
+        rows = cuesheet.rows(self.show_, self._duration,
+                             lambda c: self._send_preview(c)[0] or self._send_preview(c)[1])
+        if Path(path).suffix.lower() not in (".html", ".htm", ".csv"):
+            path += ".html"
+        text = (cuesheet.to_csv(rows) if path.lower().endswith(".csv")
+                else cuesheet.to_html(rows, self.show_.name))
+        try:
+            Path(path).write_text(text, encoding="utf-8-sig" if path.lower().endswith(".csv")
+                                  else "utf-8")
+        except OSError as e:
+            self.flash(f"Couldn't write the cue sheet: {e.strerror or e}", error=True)
+            return False
+        self.flash(f"Cue sheet saved: {path}" + ("  (open it in a web browser to print it)"
+                                                 if not path.lower().endswith(".csv") else ""),
+                   ms=8000)
         return True
 
     def find_missing_media(self, folder: str | None = None) -> int:
@@ -6269,6 +7037,8 @@ class MainWindow(QMainWindow):
             "Ctrl+K — Check Show (missing files, bad cue numbers…)\n"
             "Ctrl+L — Show Mode: lock editing for the show, on/off\n"
             "Ctrl+Shift+T — Timeline window: a group's cues side by side, big\n"
+            "Ctrl+Shift+K — Cart: a pad of buttons for the cues ticked “In cart”\n"
+            "Ctrl+Shift+L — Load to time: the next GO starts the standby cue partway in\n"
             "Ctrl+= / Ctrl+- — bigger / smaller text (View ▸ Look: Dark, Booth, High contrast)\n"
             "M — add a marker to the selected cue (at the playhead while it plays,\n"
             "      otherwise at the green point)\n\n"

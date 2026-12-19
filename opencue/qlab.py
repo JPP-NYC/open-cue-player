@@ -279,7 +279,9 @@ def convert(ws: Workspace, list_index: int = 0, media_dirs: list[str] | None = N
         mode = int(c.get("continueMode") or 0)
         cue.then = {1: "continue", 2: "follow"}.get(mode, "none")
         if c.get("armed") is False:
-            report.append(f"{label(c)} was disarmed in QLab; it's imported as a normal cue.")
+            cue.armed = False
+            report.append(f"{label(c)} was disarmed in QLab: it's imported disarmed too "
+                          "(right-click it ▸ Arm).")
 
     def media_cue(c: dict, cls: str):
         refs = _file_refs(c)
@@ -365,6 +367,22 @@ def convert(ws: Workspace, list_index: int = 0, media_dirs: list[str] | None = N
                           (f"Stop cue {target}" if target else "Stop all"))
                 common(cue, c)
                 cue.stop_target = target
+                out.append(cue)
+            elif cls in ("MemoCue", "WaitCue", "StartCue", "DevampCue"):
+                kind = cls[:-3].lower()
+                target = id_to_number.get(c.get("cueTargetUniqueID") or "", "")
+                cue = Cue(kind=kind, stop_target=target if kind in ("start", "devamp") else "")
+                if kind == "wait":
+                    cue.fade_out = max(0.0, float(c.get("duration") or 0.0))
+                common(cue, c)
+                nm = str(c.get("name") or "").strip()
+                cue.name = nm or {"memo": "Memo", "wait": f"Wait {cue.fade_out:g} s",
+                                  "start": f"Start cue {target}" if target else "Start cue",
+                                  "devamp": f"Devamp cue {target}" if target
+                                  else "Devamp all"}[kind]
+                if kind in ("start", "devamp") and not target:
+                    report.append(f"{label(c)}: its target cue wasn't found; set it in the "
+                                  "cue panel.")
                 out.append(cue)
             else:
                 what = KIND_NAMES.get(cls, cls.replace("Cue", "").lower() or "unknown")

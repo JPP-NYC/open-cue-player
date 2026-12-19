@@ -94,6 +94,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_slide
 
+      - name: Theater tools (vamp, cart, web remote…)
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_theater
+
       - name: Video output
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4

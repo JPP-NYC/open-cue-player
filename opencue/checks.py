@@ -115,6 +115,25 @@ def check_show(show: Show, duration_of=lambda cue: None, *, errors: dict | None 
                 elif target.is_control:
                     add(c, f"Stops cue {t}, which is a {target.kind.capitalize()} cue "
                            "(it plays nothing to stop).", "warning")
+        elif c.kind == "start":
+            t = c.stop_target.strip()
+            target = show.find_number(t) if t else None
+            if not t:
+                add(c, "Start cue with no cue to start: type the cue number in its panel.")
+            elif target is None:
+                add(c, f"Starts cue {t}, but there is no cue {t}.")
+            elif target is c:
+                add(c, "This Start cue starts itself.")
+        elif c.kind == "devamp":
+            t = c.stop_target.strip()
+            target = show.find_number(t) if t else None
+            if t and target is None:
+                add(c, f"Devamps cue {t}, but there is no cue {t}.")
+            elif target is not None and not (target.has_vamp or (
+                    target.is_group and any(ch.has_vamp for ch in target.children))):
+                add(c, f"Devamps cue {t}, which has no vamp (set one in its panel).", "warning")
+        elif c.kind == "wait" and c.fade_out <= 0:
+            add(c, "Wait cue with no wait time: it does nothing.", "warning")
         elif c.is_fade:
             t = c.stop_target.strip()
             target = show.find_number(t) if t else None
@@ -125,6 +144,10 @@ def check_show(show: Show, duration_of=lambda cue: None, *, errors: dict | None 
             elif not (target.has_media or target.is_group):
                 add(c, f"Fades cue {t}, which is a {target.kind.capitalize()} cue "
                        "(it has no level to fade).")
+
+        if not c.armed:
+            add(c, "Disarmed: GO and triggers pass over this cue (right-click it ▸ Arm).",
+                "warning")
 
         if c.id in top_ids:                           # Then / Go to: main-list cues only
             goto = c.goto.strip()
@@ -172,3 +195,11 @@ def _check_media(c: Cue, add, duration_of, errors, channels, screen_count, windo
     if length is not None and c.fade_in + c.fade_out > length + 0.01:
         add(c, f"Fade in + fade out ({c.fade_in + c.fade_out:g} s) are longer than "
                f"the cue ({length:.2f} s).", "warning")
+    if c.has_vamp:
+        end = c.effective_end(dur)
+        if c.vamp_to <= c.start or (end is not None and c.vamp_from >= end):
+            add(c, "Its vamp loop is outside the trimmed part of the file: it won't vamp.",
+                "warning")
+        elif end is not None and c.fade_out and c.vamp_to > end - c.fade_out:
+            add(c, "Its vamp loop reaches into the fade out: it fades down on every pass.",
+                "warning")

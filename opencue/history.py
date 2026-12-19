@@ -22,6 +22,8 @@ FIELD_NAMES = {
     "notes": "notes", "fade_level": "fade level", "color": "color", "flagged": "flag",
     "params": "message", "hotkey": "hotkey", "midi_trigger": "MIDI trigger",
     "markers": "markers", "pin": "pin", "auto_level": "auto level",
+    "fade_shape": "fade shape", "vamp_from": "vamp", "vamp_to": "vamp", "armed": "arm / disarm",
+    "cart": "in cart",
 }
 
 
@@ -38,7 +40,8 @@ def _flatten(text: str) -> tuple[dict, dict]:
 
 def _label(c: dict) -> str:
     kind = {"group": "group", "stop": "stop cue", "fade": "fade cue", "network": "network cue",
-            "midi": "MIDI cue"}.get(c.get("kind"), "cue")
+            "midi": "MIDI cue", "memo": "memo cue", "wait": "wait cue", "start": "start cue",
+            "devamp": "devamp cue"}.get(c.get("kind"), "cue")
     if c.get("kind") == "group" and c.get("group_mode") == "playlist":
         kind = "playlist"
     n = (c.get("number") or "").strip()

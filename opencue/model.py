@@ -29,6 +29,35 @@ VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mpg",
               ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
 
 
+CONTROL_KINDS = ("stop", "fade", "memo", "wait", "start", "devamp")
+MIN_VAMP = 0.05                    # seconds: a shorter vamp loop is ignored
+
+# shape of an audio cue's fade in / out: value saved -> label
+FADE_SHAPES = {
+    "smooth": "Smooth",            # squared: the long-standing default
+    "linear": "Linear",
+    "scurve": "S-curve",
+    "equal": "Equal power",        # for crossfades: the sum stays as loud
+}
+
+
+def parse_time(text: str) -> float | None:
+    """'83', '1:23', '1:23.5' or '1:02:03' -> seconds. None if it isn't a time."""
+    t = str(text).strip()
+    if not t:
+        return None
+    try:
+        parts = [float(p) for p in t.split(":")]
+    except ValueError:
+        return None
+    if len(parts) > 3 or any(p < 0 for p in parts):
+        return None
+    secs = 0.0
+    for p in parts:
+        secs = secs * 60 + p
+    return secs
+
+
 def kind_for_path(path: str) -> str | None:
     ext = Path(path).suffix.lower()
     if ext in AUDIO_EXTS:
@@ -40,7 +69,8 @@ def kind_for_path(path: str) -> str | None:
 
 @dataclass
 class Cue:
-    kind: str                      # "audio", "video", "group", "stop", "fade", "network", "midi"
+    kind: str                      # "audio", "video", "group", "stop", "fade", "network", "midi",
+                                   # "memo", "wait", "start", "devamp"
     path: str = ""                 # absolute path while the app is running (not for groups)
     number: str = ""
     name: str = ""
@@ -58,7 +88,8 @@ class Cue:
     goto: str = ""                 # cue number the show goes to after this one ("" = next in list)
     goto_wait: bool = False        # ↓ with a Go to cue #: when it ends, stand by on that cue
                                    # (wait for GO) instead of playing it
-    stop_target: str = ""          # stop / fade cue: the cue number it acts on ("" = everything, stop only)
+    stop_target: str = ""          # stop / fade / start / devamp cue: the cue number it acts on
+                                   # ("" = everything: stop and devamp only)
     fade_level: float = -20.0      # fade cue: level the target goes to (dB, -60 = silent)
     color: str = ""                # row color: "", "red", "orange", "yellow", "green", "blue", "purple"
     flagged: bool = False          # marked to come back to
@@ -74,6 +105,11 @@ class Cue:
                                    # [{"t": seconds in the file, "name": ""}], in time order
     pin: bool = False              # while it plays, the strip at the top stays on this cue
     auto_level: bool = True        # audio: follow the show's Auto level (False = as recorded)
+    fade_shape: str = "smooth"     # audio: shape of the fade in / out, see FADE_SHAPES
+    vamp_from: float | None = None  # audio: loop from here (seconds in the file) ...
+    vamp_to: float | None = None   # ... back from here, until a Devamp cue (None = no vamp)
+    armed: bool = True             # False: GO and triggers pass over it (it plays nothing)
+    cart: bool = False             # shown as a button in the Cart window
     children: list = field(default_factory=list)   # group: the cues inside it
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -96,8 +132,15 @@ class Cue:
 
     @property
     def is_control(self) -> bool:
-        """Stop and Fade cues: they act on other cues instead of playing a file."""
-        return self.kind in ("stop", "fade")
+        """Stop, Fade, Memo, Wait, Start and Devamp cues: they act on other cues
+        (or just take time) instead of playing a file."""
+        return self.kind in CONTROL_KINDS
+
+    @property
+    def has_vamp(self) -> bool:
+        """An audio cue with a loop between two points that plays until a Devamp."""
+        return (self.kind == "audio" and self.vamp_from is not None and self.vamp_to is not None
+                and self.vamp_to - self.vamp_from >= MIN_VAMP)
 
     @property
     def is_send(self) -> bool:
@@ -363,6 +406,14 @@ class Show:
                 d["path"] = str(path)
             cue = Cue(**d)
             cue.markers = clean_markers(cue.markers) if isinstance(cue.markers, list) else []
+            if cue.fade_shape not in FADE_SHAPES:
+                cue.fade_shape = "smooth"
+            for name in ("vamp_from", "vamp_to"):
+                v = getattr(cue, name)
+                try:
+                    setattr(cue, name, None if v is None else max(0.0, float(v)))
+                except (TypeError, ValueError):
+                    setattr(cue, name, None)
             cue.children = [decode(k, True) for k in kids] if cue.is_group else []
             return cue
         cues = [decode(d, False) for d in data.get("cues", [])]

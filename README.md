@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.16.3
+# Open Cue Player — prototype 0.17
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,73 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.17: tools for running a show
+
+Things QLab and Go Button operators reach for, in the same simple style.
+
+- **New cues** (Cue ▸ Add Other Cue):
+  - **Memo**: plays nothing. A note in the list ("Standby: curtain out",
+    "Act 2"): GO stops on it and the STANDBY box shows its notes.
+  - **Wait**: takes its Wait time and does nothing else. Comes with ↓, so the
+    next cue starts that many seconds later: a pause in a chain of cues.
+  - **Start**: starts another cue the way GO would (its delay, ↓ and ⇊),
+    without moving the GO marker there.
+  - **Devamp**: ends a vamp (see below). Empty cue # = every cue that vamps.
+- **Vamp until GO.** An audio cue can loop a section until a Devamp: tick
+  **Vamp** in its panel and set *from* and *to*, or right-click the waveform
+  ▸ *Vamp from here* / *Vamp back from here* / *Vamp between the markers
+  around here*. The loop shows as a band on the waveform. When the playhead
+  reaches *to* it jumps back to *from*, to the sample. A Devamp cue (or
+  **Devamp now** in the panel, or right-click the playing cue) lets it play on
+  to its end, and its ↓ then follows as usual. The list says
+  "⟲ Vamping" and NOW PLAYING shows "⟲ vamp" instead of a time left.
+- **Fade shape** for each audio cue's fade in and out: Smooth (as before),
+  Linear, S-curve, or Equal power for crossfades.
+- **Arm / disarm** (right-click a cue, or the **Armed** box on its Triggers
+  line). A disarmed cue is struck through and marked ⊘: GO, hotkeys and
+  triggers pass over it (its ↓ and ⇊ still carry on), ▶ Play still auditions
+  it. Allowed in Show Mode, to leave a cue out for one rehearsal. Check Show
+  lists the disarmed cues.
+- **Load to time** (Show ▸ Load to Time, **Ctrl+Shift+L**, or right-click a
+  cue). For rehearsals: type 1:30 and the next GO on that cue or group starts
+  it 1 min 30 s in, everything lined up as if it had been playing. Once only;
+  its Status says "loaded at 1:30" until then.
+- **Cart** (Show ▸ Cart, **Ctrl+Shift+K**): a pad of big buttons for sound
+  effects, a doorbell, walk-on music. Tick **In cart** on a cue's Triggers
+  line to give it a button. A click plays it (the GO marker stays where it
+  is), a click on a playing button stops it. Buttons show the cue's color,
+  its hotkey and the time left. Space, Esc and hotkeys work in the Cart too.
+- **Web remote and stage display** (File ▸ Settings ▸ Web remote, off by
+  default). Any phone, tablet or computer on the same network, nothing to
+  install:
+  - `http://<this computer>:8088/`: GO, STOP, PAUSE, Fade & GO, standby
+    up / down, what's playing and what's next with its notes. For the stage
+    manager or a second operator.
+  - `http://<this computer>:8088/stage`: a stage display for a monitor in the
+    wings or the booth: a big clock, what's playing and its time left, what's
+    next and its notes, and the countdown.
+  - A **PIN** can be set; the stage display then takes it in its address
+    (`/stage?pin=1234`). Show ▸ Web Remote and Stage Display shows the
+    addresses and opens the stage display on this computer.
+- **Countdown** (Show ▸ Countdown on the Stage Display): "15 Intermission"
+  counts 15 minutes down, big on the stage display and in the window.
+- **Export Cue Sheet** (File menu): the cue list as a page to print or save
+  as PDF from a browser (.html), or as a spreadsheet (.csv): numbers, names,
+  files, lengths, fades, levels, Then, triggers and notes.
+- **Safer show control:**
+  - **Accept control from** (File ▸ Settings ▸ Show control): only these IP
+    addresses or ranges (e.g. `192.168.1.0/24`) can control the show over OSC
+    and the web remote. Empty = anyone, as before. This computer is always
+    let in.
+  - **▶ Play on a group never sends its Network or MIDI cues** to the
+    lighting desk or the mixer; their Status says "not sent while
+    auditioning". GO still sends them, and ▶ Send now in a Network or MIDI
+    cue's own panel still tests one.
+  - OSC in also takes `/pause`, `/resume`, `/devamp` and `/cue/N/devamp`.
+- **QLab import** brings in Memo, Wait, Start and Devamp cues, and keeps
+  disarmed cues disarmed.
+- File ▸ Settings scrolls when it's taller than the screen.
 
 ## New in 0.16.3: trim a track by its edges
 
@@ -645,9 +712,13 @@ Press **F1** in the app for all keyboard shortcuts.
 ## Limits of this prototype
 
 - One video at a time per screen; no projection mapping.
-- Groups can't contain other groups or Stop cues.
-- QLab import: MIDI, OSC, light, network, script and memo cues aren't
-  imported yet, nor fades of video size or opacity.
+- Groups can't contain other groups, or Stop, Fade, Memo, Wait, Start and
+  Devamp cues.
+- Vamp is for audio cues only (not video).
+- QLab import: MIDI, OSC, light, network and script cues aren't imported
+  yet, nor fades of video size or opacity.
+- The web remote is plain HTTP on the local network: use the PIN and the
+  "Accept control from" list, and keep it on the show's own network.
 - Mac and Windows: new in 0.13 and not yet tried in a real show. The Mac
   version needs macOS 15 and an Apple silicon Mac. Running from the source
   code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
@@ -678,7 +749,7 @@ self-test lists what the player found:
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
-`tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, and
+`tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`, and
 `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
