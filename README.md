@@ -22,7 +22,8 @@ Things QLab and Go Button operators reach for, in the same simple style.
   - **Wait**: takes its Wait time and does nothing else. Comes with ↓, so the
     next cue starts that many seconds later: a pause in a chain of cues.
   - **Start**: starts another cue the way GO would (its delay, ↓ and ⇊),
-    without moving the GO marker there.
+    without moving the GO marker there. Start cues that start each other in
+    a circle stop after one round.
   - **Devamp**: ends a vamp (see below). Empty cue # = every cue that vamps.
 - **Vamp until GO.** An audio cue can loop a section until a Devamp: tick
   **Vamp** in its panel and set *from* and *to*, or right-click the waveform
@@ -60,6 +61,9 @@ Things QLab and Go Button operators reach for, in the same simple style.
   - A **PIN** can be set; the stage display then takes it in its address
     (`/stage?pin=1234`). Show ▸ Web Remote and Stage Display shows the
     addresses and opens the stage display on this computer.
+  - Cues can only be fired from the remote page itself, never from a web
+    page of another site open on this computer or on a phone. After 5
+    different wrong PINs, a device has to wait 30 seconds.
 - **Countdown** (Show ▸ Countdown on the Stage Display): "15 Intermission"
   counts 15 minutes down, big on the stage display and in the window.
 - **Export Cue Sheet** (File menu): the cue list as a page to print or save
