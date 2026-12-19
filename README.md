@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.15.2
+# Open Cue Player — prototype 0.16
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,25 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.16: Auto level
+
+- **Auto level** (Show ▸ Auto Level): one switch, and every audio cue plays at
+  the same loudness. No more riding the fader between a loud modern track and
+  a quiet old recording.
+  - Each file's loudness is measured once, when it loads (in LUFS, the way
+    broadcasters measure it), and the cue is turned up or down to match.
+    Nothing is processed during the show: no compressor, no pumping, the
+    music keeps its own dynamics.
+  - **Show ▸ Auto Level Target**: 0, −3, −6, −9 or −12 dB. 0 dB is −18 LUFS.
+  - Never clips: a quiet file is only raised as far as its loudest peak
+    allows (up to +12 dB). The cue panel then says "(peaks)": pick a lower
+    target so every cue has room, or raise that cue's Level yourself.
+  - The cue panel shows what Auto level does to the cue (for example
+    "Auto −7.7 dB"); the cue's own Level adds on top. Untick **Auto** on a cue
+    to keep it as recorded, for example a sound effect that should stay quiet.
+  - Saved with the show; off in older shows until you turn it on. Fade cues
+    and group levels work as before. Video cues are not changed.
 
 ## New in 0.15.2: an app icon
 
@@ -500,6 +519,7 @@ networks if you use OSC.
     the green point). Drag it to move it, double-click it to name it,
     right-click to delete it.
   - Or type exact values in the boxes. Your original files are never changed.
+- **Same loudness for every cue:** Show ▸ Auto Level (see "New in 0.16").
 - **Try a cue without moving the GO marker:** ▶ Play (Ctrl+P). Set an
   audition output in Settings to hear it on headphones only.
 - **Groups:** Show ▸ Timeline Window (Ctrl+Shift+T) shows a group's cues
