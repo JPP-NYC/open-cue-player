@@ -102,6 +102,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_cache
 
+      - name: Fade out other audio, Fade & GO button
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_fade_others
+
       - name: Video output
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4

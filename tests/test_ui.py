@@ -56,6 +56,7 @@ def main():
     app.setStyle("Fusion")
     dark_palette(app)
     s = Settings()
+    s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     s.video_windowed = True
     s.channels = 8
     w = MainWindow(s)

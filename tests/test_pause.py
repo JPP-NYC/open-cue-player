@@ -53,6 +53,7 @@ def main():
     app.setOrganizationName("OpenCuePlayer")
     dark_palette(app)
     s = Settings()
+    s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     assert s.pause_fade == 0.5
     s.pause_fade = 0.2
     w = MainWindow(s)

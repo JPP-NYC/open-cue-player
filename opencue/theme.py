@@ -387,10 +387,10 @@ QPushButton#problemBadge {{ color:{h['badge_fg']}; font-weight:bold; border-radi
 QPushButton#problemBadge[sev="error"] {{ background:{h['badge_err']}; }}
 QToolButton#flagBtn:checked {{ color:{h['flag_on']}; background:{h['flag_bg']}; }}
 QLabel#preview {{ background:{h['film_bg']}; color:{h['dim']}; border-radius:3px; }}
-QPushButton#goBtn {{ background:{h['go_bg']}; border:{go_line}; border-radius:8px; padding:0; }}
-QPushButton#goBtn:hover {{ background:{h['go_bg']}; }}
-QPushButton#goBtn:pressed {{ background:{go_down}; }}
-QPushButton#goBtn QLabel {{ color:{h['go_fg']}; background:transparent; }}
+QPushButton#goBtn, QPushButton#fadeGoBtn {{ background:{h['go_bg']}; border:{go_line}; border-radius:8px; padding:0; }}
+QPushButton#goBtn:hover, QPushButton#fadeGoBtn:hover {{ background:{h['go_bg']}; }}
+QPushButton#goBtn:pressed, QPushButton#fadeGoBtn:pressed {{ background:{go_down}; }}
+QPushButton#goBtn QLabel, QPushButton#fadeGoBtn QLabel {{ color:{h['go_fg']}; background:transparent; }}
 QPushButton#stopBtn {{ background:{h['stop_bg']}; border:{stop_line}; border-radius:8px; padding:0; }}
 QPushButton#stopBtn:hover {{ background:{h['stop_bg']}; }}
 QPushButton#stopBtn:pressed {{ background:{stop_down}; }}

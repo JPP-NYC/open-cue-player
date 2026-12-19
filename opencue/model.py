@@ -108,6 +108,10 @@ class Cue:
     fade_shape: str = "smooth"     # audio: shape of the fade in / out, see FADE_SHAPES
     vamp_from: float | None = None  # audio: loop from here (seconds in the file) ...
     vamp_to: float | None = None   # ... back from here, until a Devamp cue (None = no vamp)
+    fade_others: bool = False      # audio: when it starts, other audio already playing fades
+                                   # out and stops (off for sound effects that play over music;
+                                   # new audio cues get it from Settings, old shows stay off)
+    fade_others_time: float = 3.0  # ... over this many seconds
     armed: bool = True             # False: GO and triggers pass over it (it plays nothing)
     cart: bool = False             # shown as a button in the Cart window
     children: list = field(default_factory=list)   # group: the cues inside it
@@ -408,6 +412,11 @@ class Show:
             cue.markers = clean_markers(cue.markers) if isinstance(cue.markers, list) else []
             if cue.fade_shape not in FADE_SHAPES:
                 cue.fade_shape = "smooth"
+            cue.fade_others = bool(cue.fade_others)
+            try:
+                cue.fade_others_time = max(0.0, float(cue.fade_others_time))
+            except (TypeError, ValueError):
+                cue.fade_others_time = 3.0
             for name in ("vamp_from", "vamp_to"):
                 v = getattr(cue, name)
                 try:

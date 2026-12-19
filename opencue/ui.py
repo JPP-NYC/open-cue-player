@@ -378,6 +378,10 @@ class Settings:
                          lambda s, v: s.q.setValue("show/stop_fade", v))
     fade_go = property(lambda s: s._get("show/fade_go", 2.0, float),
                        lambda s, v: s.q.setValue("show/fade_go", v))
+    fade_others_new = property(lambda s: s._get("show/fade_others_new", True, bool),
+                               lambda s, v: s.q.setValue("show/fade_others_new", bool(v)))
+    fade_others_time = property(lambda s: s._get("show/fade_others_time", 3.0, float),
+                                lambda s, v: s.q.setValue("show/fade_others_time", v))
     pause_fade = property(lambda s: s._get("show/pause_fade", 0.5, float),
                           lambda s, v: s.q.setValue("show/pause_fade", v))
     double_go = property(lambda s: s._get("show/double_go", 0.3, float),
@@ -999,6 +1003,17 @@ class Inspector(QFrame):
         self.vamp_to = secs()
         for w_ in (self.vamp_from, self.vamp_to):
             w_.setFixedWidth(110)
+        self.fade_others_box = QCheckBox("Fade out other audio")
+        self.fade_others_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.fade_others_box.setToolTip(
+            "When this cue starts, any other audio already playing fades out over this\n"
+            "time and stops (like Fade && GO, but just for audio and set on this cue).\n"
+            "Untick it for sound effects that play over the music.\n"
+            "Cues started with it (its group, ⇊) keep playing. Video isn't touched.\n"
+            "Settings sets whether new audio cues start with this ticked.")
+        self.fade_others_time = secs(60)
+        self.fade_others_time.setFixedWidth(90)
+        self.fade_others_time.setToolTip(self.fade_others_box.toolTip())
         self.devamp_btn = QPushButton("Devamp now")
         self.devamp_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.devamp_btn.setToolTip("While it plays: stop looping and play on to the end")
@@ -1383,6 +1398,8 @@ class Inspector(QFrame):
         vr.addWidget(self.vamp_to)
         vr.addWidget(self.devamp_btn)
         vr.addStretch()
+        vr.addWidget(self.fade_others_box)
+        vr.addWidget(self.fade_others_time)
         g.addLayout(vr, 5, 2, 1, 5)
         g.addLayout(th, 6, 0, 1, 7)
         g.addWidget(self.view_stack, 7, 0, 1, 7)
@@ -1403,10 +1420,13 @@ class Inspector(QFrame):
                            self.zoom_label]
         # audio cues only: fade shape and vamp
         self.audio_only = [self.lbl_shape, self.shape, self.vamp_box, self.vamp_from,
-                           self.lbl_vamp_to, self.vamp_to, self.devamp_btn]
+                           self.lbl_vamp_to, self.vamp_to, self.devamp_btn,
+                           self.fade_others_box, self.fade_others_time]
 
         self.group_mode.activated.connect(self._group_opts_changed)
         self.shape.activated.connect(self._shape_changed)
+        self.fade_others_box.clicked.connect(self._fade_others_changed)
+        self.fade_others_time.valueChanged.connect(self._fade_others_changed)
         self.vamp_box.clicked.connect(self._vamp_toggled)
         self.vamp_from.valueChanged.connect(self._vamp_edited)
         self.vamp_to.valueChanged.connect(self._vamp_edited)
@@ -1986,6 +2006,15 @@ class Inspector(QFrame):
         c.fade_shape = self.shape.currentData()
         self.edited.emit(c, False)
 
+    def _fade_others_changed(self, *_a):
+        c = self.cue
+        if self._loading or c is None or c.kind != "audio":
+            return
+        c.fade_others = self.fade_others_box.isChecked()
+        c.fade_others_time = float(self.fade_others_time.value())
+        self.fade_others_time.setEnabled(c.fade_others and not self.main.show_mode)
+        self.edited.emit(c, False)
+
     def _fill_vamp(self):
         c = self.cue
         was, self._loading = self._loading, True
@@ -2241,7 +2270,8 @@ class Inspector(QFrame):
                 self.hotkey, self.learn_btn, self.unlearn_btn, *self._send_widgets,
                 self.route,
                 self.route_all, self.replace_btn, self.marker_btn, self.pin_box,
-                self.shape, self.vamp_box, self.vamp_from, self.vamp_to, self.cart_box]
+                self.shape, self.vamp_box, self.vamp_from, self.vamp_to, self.cart_box,
+                self.fade_others_box, self.fade_others_time]
 
     def apply_lock(self):
         """Show Mode: look but don't touch. ▶ Play / Stop, the flag and the
@@ -2411,6 +2441,9 @@ class Inspector(QFrame):
         self.fade_in.setValue(cue.fade_in)
         self.fade_out.setValue(cue.fade_out)
         self.shape.setCurrentIndex(max(0, self.shape.findData(cue.fade_shape)))
+        self.fade_others_box.setChecked(cue.fade_others)
+        self.fade_others_time.setValue(cue.fade_others_time)
+        self.fade_others_time.setEnabled(cue.fade_others and not self.main.show_mode)
         self._fill_vamp()
         is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
         for w in (self.start, self.end, self.reset_btn):
@@ -2656,6 +2689,25 @@ class SettingsDialog(QDialog):
         self.fade_go.setToolTip("Shift + the GO key (or Shift+click GO): everything playing fades out\n"
                                 "over this time while the next cue starts.")
         form.addRow("Fade && GO (Shift+GO) fade", self.fade_go)
+
+        self.fade_others_new = QCheckBox("on, fading over")
+        self.fade_others_new.setChecked(settings.fade_others_new)
+        self.fade_others_time = QDoubleSpinBox()
+        self.fade_others_time.setRange(0, 30)
+        self.fade_others_time.setSingleStep(0.5)
+        self.fade_others_time.setSuffix(" s")
+        self.fade_others_time.setValue(settings.fade_others_time)
+        tip = ("New audio cues start with \"Fade out other audio\" ticked: when one starts, any\n"
+               "other audio already playing fades out over this time and stops. Each cue has its\n"
+               "own box and time in its panel (untick it for sound effects that play over music).\n"
+               "This only sets what new cues start with; cues already in a show keep theirs.")
+        for w_ in (self.fade_others_new, self.fade_others_time):
+            w_.setToolTip(tip)
+        fo_row = QHBoxLayout()
+        fo_row.addWidget(self.fade_others_new)
+        fo_row.addWidget(self.fade_others_time)
+        fo_row.addStretch()
+        form.addRow("New audio cues fade out other audio", fo_row)
 
         self.pause_fade = QDoubleSpinBox()
         self.pause_fade.setRange(0, 5)
@@ -2915,6 +2967,8 @@ class SettingsDialog(QDialog):
         s.audition = self.audition.currentData() or ""
         s.stop_fade = self.stop_fade.value()
         s.fade_go = self.fade_go.value()
+        s.fade_others_new = self.fade_others_new.isChecked()
+        s.fade_others_time = self.fade_others_time.value()
         s.pause_fade = self.pause_fade.value()
         s.double_go = self.double_go.value()
         s.advance_on_end = self.advance.isChecked()
@@ -3418,6 +3472,10 @@ class MainWindow(QMainWindow):
                                f"Shift+click or Shift+{label}: fade out what's playing and GO.")
         self.next_caption.setText(f"{label} = GO  ·  Shift+{label} = Fade & GO")
         self.go_btn.set_key(label)
+        self.fade_go_btn.set_key(f"Shift+{label}")
+        self.fade_go_btn.setToolTip(
+            f"Fade & GO (Shift+{label}): everything playing fades out "
+            f"({self.settings.fade_go:.1f} s, set in Settings) while the next cue starts.")
         self.go_act.setText(f"GO\t{label}")
         self.fade_go_act.setText(f"Fade && GO\tShift+{label}")
         self._configure_video()
@@ -3442,6 +3500,7 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
         top.setSpacing(10)
         self.go_btn = BigButton("GO", "goBtn", "Fire the next cue", 190)
+        self.fade_go_btn = BigButton("FADE\n& GO", "fadeGoBtn", "Fade & GO", 110, size=16)
         self.stop_btn = BigButton("STOP", "stopBtn", "Stop everything with a fade (Esc). "
                                   "Press Esc twice to stop instantly.", 140)
         self.stop_btn.set_key("Esc")
@@ -3451,7 +3510,9 @@ class MainWindow(QMainWindow):
         self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
         self.pause_btn.clicked.connect(self.toggle_pause)
+        self.fade_go_btn.clicked.connect(self.fade_go)
         top.addWidget(self.go_btn)
+        top.addWidget(self.fade_go_btn)
         top.addWidget(self.stop_btn)
         top.addWidget(self.pause_btn)
 
@@ -3730,6 +3791,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "size_btn"):
             self.size_btn.setText(f"{theme.scale()} %")
         self.go_btn.restyle()
+        self.fade_go_btn.restyle()
         self.stop_btn.restyle()
         self.pause_btn.restyle()
         cap = theme.font(-1, bold=True)
@@ -5181,6 +5243,9 @@ class MainWindow(QMainWindow):
             number = self._child_number(group) if group is not None else self.show_.next_number()
             cue = Cue(kind=kind, path=path, number=number, name=Path(p).stem,
                       output=self.show_.default_output, screen=self.show_.default_screen or 0)
+            if kind == "audio":
+                cue.fade_others = self.settings.fade_others_new
+                cue.fade_others_time = self.settings.fade_others_time
             container.insert(row, cue)
             item = self._make_item(cue)
             if parent_item is not None:
@@ -6316,6 +6381,8 @@ class MainWindow(QMainWindow):
             if not ok:
                 self.flash(f"Cue {cue.number}: output {output_label(cue.output)} isn't available "
                            f"on this audio device, so it played on 1+2.", error=True)
+            if cue.fade_others and not audition:
+                self._fade_others_when_starts(cue, delay)
             return True
         if not self.video.available:
             self.flash("Video is not available: install libmpv (see README).", error=True)
@@ -6351,6 +6418,42 @@ class MainWindow(QMainWindow):
         else:
             start()
         return True
+
+    def _fade_others_when_starts(self, cue: Cue, delay: float):
+        """An audio cue with "Fade out other audio": when it starts (after its delay),
+        the audio that was already playing before it was fired fades out and stops.
+        Cues fired with it (its group, a ⇊ chain) and cues fired after it are left alone."""
+        fired_t = time.monotonic()
+        top = self.show_.parent_of(cue.id) or cue
+
+        def run(waited: bool):
+            if top.id in self._stop_requested or (waited and not self.engine.is_playing(cue.id)):
+                return                                # stopped before it started
+            fade = max(0.0, cue.fade_others_time)
+            done = set()
+            for cid, st in list(self.engine.status().items()):
+                if cid == cue.id or st.stopping or st.elapsed < 0 or cid in self._auditioning:
+                    continue
+                other = self.show_.find(cid)
+                if other is None:
+                    continue
+                other_top = self.show_.parent_of(cid) or other
+                if other_top.id == top.id or other_top.id in done:
+                    continue
+                if self._fired_at.get(other_top.id, 0.0) >= fired_t - 0.05:
+                    continue                          # fired with this GO, or after it
+                if other_top is other or other_top.is_playlist:
+                    done.add(other_top.id)            # stops for good: no ↓, no next track
+                    self._stop_requested.add(other_top.id)
+                    self._armed.discard(other_top.id)
+                    self._playlists.pop(other_top.id, None)
+                self.engine.stop_cue(cid, fade)
+            # (a song in a plain group fades out; the rest of its group carries on)
+
+        if delay > 0:
+            QTimer.singleShot(int(delay * 1000), lambda: run(True))
+        else:
+            run(False)
 
     def _cancel_pending(self, cue_id: str | None = None):
         for cid in list(self._pending):
