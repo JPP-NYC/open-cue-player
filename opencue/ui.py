@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from opencue import APP_NAME, __version__
 from opencue import media as media_mod
-from opencue.engine import AudioEngine, get_sd
+from opencue.engine import AudioEngine, get_sd, rescan_devices
 from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
@@ -547,6 +547,17 @@ class MediaManager(QObject):
             a = self.audio.get(cue.path)
             return a.duration if a else None
         return self.video.get(cue.path)
+
+    def prune(self, show) -> None:
+        """Forget the files a newly opened show doesn't use. Each decoded file
+        stays mapped into memory while it is listed here, so without this every
+        show opened since start-up kept its audio (and video frames) loaded."""
+        keep = {c.path for c in show.media_cues()}
+        for d in (self.audio, self.video, self.errors, self.visuals, self.visual_errors):
+            for path in [p for p in d if p not in keep]:
+                del d[path]
+        for path in [p for p in self._frame_want if p not in keep]:
+            del self._frame_want[path]
 
     def set_rate(self, rate: int) -> None:
         self.rate = rate
@@ -2747,6 +2758,8 @@ class MainWindow(QMainWindow):
         self._strip_seen: dict[str, float] = {}      # playing cue id -> when it started (strip)
         self.timeline_win: TimelineWindow | None = None
         self.aud_engine: AudioEngine | None = None   # audition on another sound device
+        self._audio_missing = ""                      # the chosen show output isn't connected
+        self._stall_seen = False                      # the sound card stopped (banner is up)
         self.show_mode = settings.show_mode           # editing locked during the show
         self.midi_in = None                           # midi.Input / midi.Output, when chosen
         self.midi_out = None
@@ -2814,10 +2827,11 @@ class MainWindow(QMainWindow):
     def _make_engine(self, start: bool = True) -> AudioEngine:
         s = self.settings
         e = AudioEngine(rate=s.rate, blocksize=s.blocksize,
-                        device=resolve_device(s.audio_device) if start else None,
+                        device=self._show_device() if start else None,
                         channels=s.channels)
         if start:
             e.start()
+            self._configure_video_audio()
             if hasattr(self, "meter"):
                 self.meter.set_channels(e.channels)
         return e
@@ -2829,15 +2843,57 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Starting audio…")
         QApplication.processEvents()
         t0 = time.perf_counter()
-        self.engine.device = resolve_device(self.settings.audio_device)
+        self.engine.device = self._show_device()
         self.engine.start()
         self.audio_seconds = time.perf_counter() - t0
+        self._configure_video_audio()
         self.meter.set_channels(self.engine.channels)
         self._setup_audition()
         self._setup_control()
         self._update_banner()
         self.inspector.fill_route()
         self.statusBar().showMessage(f"Audio: {self.engine.device_name}", 4000)
+
+    def _show_device(self):
+        """The PortAudio index of the show output chosen in Settings (None = the
+        system default). Notes it when that device isn't connected, so the
+        window can say the sound went to the system default instead."""
+        name = self.settings.audio_device
+        dev = resolve_device(name)
+        self._audio_missing = name if name and dev is None else ""
+        return dev
+
+    def _configure_video_audio(self):
+        """Video soundtracks follow the audio settings: the show output, and the
+        audition device for the ▶ Play preview window."""
+        a = self.settings.audition
+        aud = a[len("device:"):] if a.startswith("device:") else ""
+        show = "" if self._audio_missing else self.settings.audio_device
+        self.video.set_audio_devices(show, aud or show)
+
+    def _forget_unused_media(self, show) -> None:
+        """A new show is in: let go of the old show's decoded audio and video frames."""
+        self.media.prune(show)
+        keep = {c.path for c in show.media_cues()}
+        cache = self.inspector._thumb_cache
+        for path in [p for p in cache if p not in keep]:
+            del cache[path]
+
+    def reconnect_audio(self):
+        """File ▸ Reconnect Audio Output: find the sound devices again and reopen them."""
+        self._stop_requested.update(self._top_running)
+        self.engine.stop()
+        if self.aud_engine is not None:
+            self.aud_engine.stop()
+            self.aud_engine = None
+        rescan_devices()                      # only allowed with every stream closed
+        self.engine = self._make_engine()
+        self._stall_seen = False
+        self._setup_audition()
+        self._update_banner()
+        self.inspector.fill_route()
+        self.flash(f"Audio output: {self.engine.device_name}",
+                   error=bool(self.engine.error or self._audio_missing))
 
     # ------------------------------------------------------------ audition
 
@@ -3035,6 +3091,9 @@ class MainWindow(QMainWindow):
         self.a_findmedia = act(m, "Find Missing Media…", lambda: self.find_missing_media())
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
+        self.a_reconnect = act(m, "Reconnect Audio Output", self.reconnect_audio)
+        self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
+                                    "started) and reopens the outputs chosen in Settings")
         m.addSeparator()
         act(m, "Quit", self.close, "Ctrl+Q")
 
@@ -3397,6 +3456,12 @@ class MainWindow(QMainWindow):
 
     def _update_banner(self):
         msgs = []
+        if self._stall_seen:
+            msgs.append(f"⚠ The audio output ({self.engine.device_name}) stopped: was it unplugged "
+                        "or switched off? Connect it again, then File ▸ Reconnect Audio Output.")
+        elif self._audio_missing:
+            msgs.append(f"⚠ The audio output “{self._audio_missing}” isn't connected, so the sound "
+                        "goes to the system default. Connect it, then File ▸ Reconnect Audio Output.")
         if self.engine.error:
             msgs.append(f"⚠ No sound: {self.engine.error}. Open File ▸ Settings to choose an audio output.")
         elif self.engine.warning:
@@ -5470,6 +5535,9 @@ class MainWindow(QMainWindow):
             self.timeline_win.set_play_pos(self._group_pos(g, st) if g is not None else None)
         if self.engine.underruns > 20 and not self.banner.isVisible():
             self._update_banner()
+        if self.engine.stalled != self._stall_seen:
+            self._stall_seen = not self._stall_seen
+            self._update_banner()
 
     def _update_strip(self, st: dict):
         """The playing strip at the top: a pinned cue that plays, else the earliest
@@ -5583,6 +5651,7 @@ class MainWindow(QMainWindow):
         self.panic()
         self.show_ = Show()
         self._suggested_name = None
+        self._forget_unused_media(self.show_)
         self._populate()
         self._update_title()
         self._reset_history()
@@ -5604,6 +5673,7 @@ class MainWindow(QMainWindow):
         self.panic()
         self.show_ = show
         self._suggested_name = None
+        self._forget_unused_media(show)
         self._populate()
         self.settings.last_show = show.file
         self._update_title()
@@ -5660,6 +5730,7 @@ class MainWindow(QMainWindow):
         self.panic()
         self.show_ = result.show
         self._suggested_name = ws.name
+        self._forget_unused_media(result.show)
         self._populate()
         self._update_title()
         self._changed()
@@ -5826,10 +5897,12 @@ class MainWindow(QMainWindow):
                 for cue in self.show_.media_cues():
                     self.media.request(cue)
                     self._refresh_with_group(cue)
+            self._stall_seen = False
             self._update_banner()
             self.flash(f"Audio output: {self.engine.device_name}", error=bool(self.engine.error))
         if audio_changed or dlg.audition_changed:
             self._setup_audition()          # the show output keeps playing if only this changed
+            self._configure_video_audio()
         if dlg.control_changed or (self.settings.midi_in and self.midi_in is None) or \
                 (self.settings.osc_in and self.osc_server is None):
             self._setup_control()

@@ -336,6 +336,29 @@ def main():
         assert wait(5, lambda: not w.video.is_playing(vcue.id))
         print("ok  auditioning a video plays it in a small preview window")
 
+    # ------------------------------------------------------------ the audio output
+    quiet()
+    w.settings.audio_device = "An interface that isn't plugged in"
+    w.reconnect_audio()                       # it falls back to the default, and says so
+    assert w._audio_missing and w.banner.isVisible()
+    assert "isn't connected" in w.banner.text() and "Reconnect" in w.banner.text()
+    assert w.video.show_device == ""          # video sound: the default too
+    w.settings.audio_device = ""
+    w.reconnect_audio()
+    assert not w._audio_missing and "isn't connected" not in w.banner.text()
+    if not w.engine.silent:                   # a sound card that stops calling: the banner says so
+        w.engine.last_callback -= 10.0
+        w.engine._stream.stop()
+        assert wait(1, lambda: "stopped" in w.banner.text())
+        w.reconnect_audio()
+        assert wait(2, lambda: "stopped" not in w.banner.text())
+    print("ok  the audio output: a missing or stopped device is reported, Reconnect reopens it")
+
+    # ------------------------------------------------------------ opening another show
+    w.new_show()
+    assert not w.media.audio, "the old show's decoded files are still held"
+    print("ok  a new show lets go of the old show's audio")
+
     answer(QMessageBox.StandardButton.Discard)
     w.close()
     shutil.rmtree(TMP, ignore_errors=True)

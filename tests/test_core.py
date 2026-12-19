@@ -573,6 +573,113 @@ def test_looks_complete():
     print("ok  Looks: every look has every color, the High contrast fonts are there")
 
 
+class _FakeStream:
+    """Stands in for sounddevice.OutputStream (no sound card needed)."""
+    made = []
+
+    def __init__(self, fail_start=False, fail_stop=False, **kw):
+        self.fail_start, self.fail_stop = fail_start, fail_stop
+        self.device, self.stopped, self.active, self.closed = 0, True, False, False
+        _FakeStream.made.append(self)
+
+    def start(self):
+        if self.fail_start:
+            raise RuntimeError("device busy")
+        self.stopped, self.active = False, True
+
+    def abort(self):
+        if self.fail_stop:
+            raise RuntimeError("device gone")     # what macOS does when it was unplugged
+        self.stopped, self.active = True, False
+
+    def close(self):
+        self.closed = True
+
+
+def test_engine_releases_the_sound_card():
+    import types
+    from opencue import engine as eng
+
+    fake = {"fail_start": False, "fail_stop": False}
+    sd = types.SimpleNamespace(
+        OutputStream=lambda **kw: _FakeStream(**fake, **kw),
+        query_devices=lambda i=None: {"name": "Fake out"})
+    saved = eng._SD
+    eng._SD = sd
+    try:
+        # a device that opens but won't start: the stream is closed, not left open
+        _FakeStream.made.clear()
+        fake["fail_start"] = True
+        e = AudioEngine(rate=RATE, blocksize=256)
+        e.start()
+        assert e.silent and e.error and all(s.closed for s in _FakeStream.made)
+        e.stop()
+        # a device that was unplugged: stopping raises, the stream still gets closed
+        _FakeStream.made.clear()
+        fake.update(fail_start=False, fail_stop=True)
+        e = AudioEngine(rate=RATE, blocksize=256)
+        e.start()
+        assert not e.silent and e.device_name == "Fake out"
+        wav = tone(str(TMP / "rel.wav"), seconds=1.0, rate=RATE)
+        asset = media.load_audio(wav, RATE)
+        e.play("x", asset, 0.0, None, 0.0, 0.0, 0.0)       # queued, never picked up
+        e.stop()
+        assert _FakeStream.made[0].closed and e.silent
+        assert e._cmds.empty(), "stop() keeps commands (and the voices' files) alive"
+        # the stall check: the card stops asking for audio
+        fake["fail_stop"] = False
+        e = AudioEngine(rate=RATE, blocksize=256)
+        e.start()
+        assert not e.stalled
+        e.last_callback -= 5.0
+        assert e.stalled
+        buf = np.zeros((256, 2), dtype=np.float32)
+        e._callback(buf, 256, None, None)
+        assert not e.stalled
+        _FakeStream.made[-1].active = False
+        assert e.stalled
+        e.stop()
+        assert not e.stalled                                  # no stream: not "stalled"
+    finally:
+        eng._SD = saved
+    print("ok  Engine: closes the sound card on failure and when unplugged, notices a stall")
+
+
+def test_video_sound_follows_the_audio_output():
+    from opencue.video import match_audio_device
+    mac = [{"name": "auto", "description": "Autoselect device"},
+           {"name": "coreaudio/BuiltInSpeakerDevice", "description": "MacBook Air Speakers"},
+           {"name": "coreaudio/AppleUSBAudioEngine:MOTU:M4", "description": "M4"},
+           {"name": "coreaudio/AirPods", "description": "AirPods Pro"}]
+    assert match_audio_device(mac, "M4") == "coreaudio/AppleUSBAudioEngine:MOTU:M4"
+    assert match_audio_device(mac, "MacBook Air Speakers") == "coreaudio/BuiltInSpeakerDevice"
+    assert match_audio_device(mac, "") == "auto"
+    assert match_audio_device(mac, "Gone Interface") == "auto"
+    assert match_audio_device(None, "M4") == "auto"
+    win = [{"name": "wasapi/{0.0.0.00000000}.{abc}",
+            "description": "Speakers (Focusrite USB Audio Interface)"}]
+    # Windows MME cuts names at 31 characters
+    assert match_audio_device(win, "Speakers (Focusrite USB Audio ") == win[0]["name"]
+    print("ok  Video sound: plays on the chosen audio output, not the system default")
+
+
+def test_media_cache_forgets_old_shows():
+    try:
+        from opencue.ui import MediaManager
+    except ImportError as e:
+        print(f"skip media cache check (Qt can't load here: {e})")
+        return
+    m = MediaManager(RATE)
+    a = Cue(kind="audio", path=str(TMP / "a.wav"))
+    b = Cue(kind="audio", path=str(TMP / "b.wav"))
+    m.audio = {a.path: "A", b.path: "B"}
+    m.errors = {b.path: "bad"}
+    m.prune(Show(cues=[a]))
+    assert m.audio == {a.path: "A"} and not m.errors
+    m.shutdown()
+    print("ok  Media cache: a new show lets go of the old show's decoded files")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

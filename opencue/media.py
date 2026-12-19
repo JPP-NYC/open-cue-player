@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,17 +116,28 @@ def _decode_ffmpeg(path: str, rate: int, out) -> int:
     cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", path, "-vn",
            "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(rate), "-"]
     flags = 0x08000000 if sys.platform.startswith("win") else 0  # no console window
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=flags)
-    nbytes = 0
-    while True:
-        buf = proc.stdout.read(CHUNK * 8)
-        if not buf:
-            break
-        out.write(buf)
-        nbytes += len(buf)
-    err = proc.stderr.read().decode(errors="replace").strip()
-    if proc.wait() != 0 or nbytes == 0:
+    # ffmpeg's messages go to a temporary file, not a pipe: a pipe nobody reads
+    # while the sound is copied fills up and both programs wait for ever.
+    with tempfile.TemporaryFile() as errf:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf,
+                                stdin=subprocess.DEVNULL, creationflags=flags)
+        nbytes = 0
+        try:
+            while True:
+                buf = proc.stdout.read(CHUNK * 8)
+                if not buf:
+                    break
+                out.write(buf)
+                nbytes += len(buf)
+            code = proc.wait()
+        finally:
+            if proc.poll() is None:          # stopped early (disk full...): don't leave it running
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        errf.seek(0)
+        err = errf.read().decode(errors="replace").strip()
+    if code != 0 or nbytes == 0:
         raise MediaError(f"ffmpeg could not decode the file. {err[:200]}")
     return nbytes // 8
 
