@@ -330,6 +330,11 @@ class _Screen:
         )
         if o.mode == "embedded":
             opts.update(vo="libmpv")          # we draw it in our own window
+            # Through the render API, mpv keeps redrawing a cached copy of a
+            # still image and misses our brightness changes, so a still with a
+            # fade-in stayed black. Blending subtitles makes it redraw a still
+            # from scratch each time (it does nothing else without subtitles).
+            opts.update(blend_subtitles="yes")
         elif self.windowed:
             opts.update(fs=False, geometry="640x360" if self.index < 0 else "960x540")
         else:
