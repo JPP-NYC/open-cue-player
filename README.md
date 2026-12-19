@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.16
+# Open Cue Player — prototype 0.16.1
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,33 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## Fixed in 0.16.1
+
+- **Sound card trouble is no longer silent.**
+  - If the audio output stops (unplugged, switched off, or taken by another
+    app), a banner says so.
+  - If the output chosen in Settings isn't connected, a banner says the
+    sound is going to the system default instead.
+  - **File ▸ Reconnect Audio Output**: plug the interface in (or back in),
+    then use this to find it and reopen the show and audition outputs,
+    without restarting the app. It stops whatever is playing.
+  - The app now lets go of the sound card properly when it stops or fails to
+    start (this mostly affected the Mac), so another app, or the next start,
+    can use it.
+- **Video sound plays on the chosen output**: the show output for the
+  screens, the audition device for the ▶ Play preview. This works on the Mac
+  and Windows; on Linux the device names don't always match, and the sound
+  may still play on the system default.
+- **Less memory over a long session:** opening another show lets go of the
+  previous show's decoded audio and video thumbnails.
+- **Loading a damaged file can't hang any more** (ffmpeg's messages no
+  longer block the decoding).
+- **OSC input survives bad packets:** a broken or hostile OSC message used to
+  freeze or stop the OSC listener; it is now skipped. The black screen
+  picture no longer sits in the shared temp folder.
+- Every test now runs on GitHub for each pull request.
+- Contributed by zilinskas (pull requests #19 and #20).
 
 ## New in 0.16: Pause, and Auto level
 
@@ -616,9 +643,13 @@ self-test lists what the player found:
 
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
-`tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`, and
+`tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
+`tests.test_auto_level`, `tests.test_pause`, and
 `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
+
+GitHub runs all of them on Linux for every pull request and every change to
+main (`.github/workflows/tests.yml`).
 
 The Mac and Windows builds are made by `.github/workflows/build.yml`
 with the scripts in `packaging/`.
