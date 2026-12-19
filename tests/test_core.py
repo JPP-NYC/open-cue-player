@@ -6,6 +6,7 @@ Run from the project folder:   python -m tests.test_core
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -246,6 +247,97 @@ def test_fade_to_level():
     print("ok  fade a playing cue to a level (smooth, in dB), to silence, and back")
 
 
+def test_pause_resume():
+    p = tone(str(TMP / "dcpause.wav"), seconds=4.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    e.play("late", a, 0.0, None, 0.0, 0.0, 0.0, delay=1.0)    # still waiting out its delay
+    run(e, 0.5)
+    e.pause_all(0.2)
+    out = run(e, 0.4)[:, 0]
+    assert np.all(np.diff(out) <= 1e-7) and out[0] > 0.45      # smooth fade down...
+    assert np.all(out[int(0.21 * RATE):] == 0.0)               # ...then silent
+    st = e.status()
+    assert st["a"].paused and e.is_paused("a") and st["late"].paused
+    held_at, late_wait = st["a"].elapsed, st["late"].elapsed
+    assert 0.6 < held_at < 0.75, held_at                       # 0.5 s + part of the fade
+    run(e, 0.5)                                                # time passes, nothing moves
+    assert e.status()["a"].elapsed == held_at and e.status()["late"].elapsed == late_wait
+
+    e.play("go", a, 0.0, None, -6.0, 0.0, 0.0)                 # GO while paused: plays
+    out = run(e, 0.1)[:, 0]
+    assert abs(out[-1] - 0.5 * 10 ** (-6 / 20)) < 1e-3 and not e.status()["go"].paused
+    e.stop_cue("go", 0.0)
+    run(e, 0.05)
+
+    e.resume_all(0.2)
+    out = run(e, 0.4)[:, 0]
+    assert np.all(np.diff(out[: int(0.2 * RATE)]) >= -1e-7)    # fades back in
+    assert abs(out[-1] - 0.5) < 1e-3
+    st = e.status()
+    assert not st["a"].paused and abs(st["a"].elapsed - (held_at + 0.4)) < 0.02
+    assert abs(st["late"].elapsed - (late_wait + 0.4)) < 0.02  # its delay carried on
+
+    e.pause_all(0.0)                                           # no fade: silent at once
+    run(e, 0.05)
+    e.stop_all(1.0)                                            # Esc while paused: gone now
+    run(e, 0.05)
+    assert e.status() == {}
+    print("ok  Pause: fade out and hold (delays too), GO still plays, resume where it was, Esc")
+
+
+def test_video_pause_logic():
+    try:
+        from opencue import video
+    except ImportError as e:       # a build machine without Qt's graphics libraries
+        print(f"skip video pause check ({e})")
+        return
+
+    class FakePlayer:                                          # what _Screen touches in mpv
+        def __init__(self):
+            self.pause, self.volume, self.time_pos, self.duration = False, 100.0, 5.0, 60.0
+            self.idle_active = False
+            self.contrast = self.saturation = self.brightness = 0
+
+    class Owner:
+        keep_black = manual_black = False
+
+    clock = [100.0]
+    real = video.time.monotonic
+    video.time.monotonic = lambda: clock[0]
+    try:
+        s = video._Screen(Owner(), 0)
+        s.player = FakePlayer()
+        s.cue = dict(id="v", start=0.0, end=None, fade_in=0.0, fade_out=0.0, gain=1.0, still=False,
+                     t0=99.0, stop=None, loaded=True, t_go=99.0)
+        s.tick(clock[0])
+        assert abs(s.player.volume - 100.0) < 1e-6
+        assert s.pause(0.4) and s.is_paused() and not s.pause(0.4)
+        clock[0] += 0.2
+        s.tick(clock[0])
+        assert 0 < s.player.volume < 100 and not s.player.pause      # sound fading, still running
+        assert s.player.contrast == 0                                # the picture doesn't dim
+        clock[0] += 0.3
+        s.tick(clock[0])
+        assert s.player.volume == 0.0 and s.player.pause is True      # silent, frame frozen
+        s.resume(0.4)
+        assert s.player.pause is False and s.is_paused() is False
+        clock[0] += 0.2
+        s.tick(clock[0])
+        assert 0 < s.player.volume < 100
+        clock[0] += 0.3
+        s.tick(clock[0])
+        assert abs(s.player.volume - 100.0) < 1e-6 and "pause" not in s.cue
+        s.pause(0.0)                                                 # no fade: frozen at once
+        assert s.player.pause is True
+        s.stop(0.0)                                                  # Esc while paused
+        assert s.cue is None and s.player.pause is False
+    finally:
+        video.time.monotonic = real
+    print("ok  Video pause: sound fades, picture freezes, resume fades back in, stop while paused")
+
+
 def test_show_roundtrip():
     src = tone(str(TMP / "walkin.wav"), seconds=1.0)
     show = Show()
@@ -413,6 +505,16 @@ def test_osc_and_midi_bytes():
         bundle += len(m).to_bytes(4, "big") + m
     assert [a for a, _ in osc.decode(bundle)] == ["/go", "/stop"]
     assert osc.decode(b"garbage") == []
+    # hostile packets: a negative or oversized bundle size must not hang or crash
+    hdr = b"#bundle\0" + b"\0" * 8
+    assert osc.decode(hdr + struct.pack(">i", -4) + b"xxxx") == []
+    assert osc.decode(hdr + struct.pack(">i", 1000) + osc.encode("/go")) == []
+    deep = osc.encode("/go")
+    for _ in range(2000):
+        deep = hdr + struct.pack(">i", len(deep)) + deep
+    assert osc.decode(deep) == []
+    blob = osc._pad(b"/b") + osc._pad(b",bi") + struct.pack(">i", -8)
+    assert osc.decode(blob) == [("/b", [])]
     # MSC exactly as ETC's support article spells it: device 1, GO cue 1, list 2
     assert midi.to_hex(midi.msc(1, "go", "1", "2")) == "F0 7F 01 02 01 01 31 00 32 F7"
     assert midi.parse_msc(midi.msc(1, "go", "12.5", "3")) == (1, "go", "12.5", "3")
@@ -571,6 +673,69 @@ def test_looks_complete():
     assert (theme.FONT_DIR / "OFL.txt").is_file()
     assert theme.valid("nope") == "dark" and theme.valid_scale(160) == 150
     print("ok  Looks: every look has every color, the High contrast fonts are there")
+
+
+def test_auto_level():
+    from opencue.history import describe
+    t = np.arange(10 * RATE) / RATE
+    for amp_db, want in ((-20.0, -20.0), (-6.0, -6.0)):
+        x = (10 ** (amp_db / 20) * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+        got = media.measure_loudness(np.stack([x, x], axis=1), RATE)
+        assert abs(got - want) < 0.15, (amp_db, got)            # BS.1770: 1 kHz stereo sine
+    x = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    one = media.measure_loudness(np.stack([x, np.zeros_like(x)], axis=1), RATE)
+    assert abs(one - (-3.01)) < 0.15, one                       # 0 dBFS in one channel
+    assert media.measure_loudness(np.zeros((RATE * 3, 2), np.float32), RATE) is None
+    # 2 s of tone then 8 s of silence: the gate ignores the silence (ungated: about -27)
+    y = np.zeros_like(x)
+    y[:2 * RATE] = 0.1 * np.sin(2 * np.pi * 1000 * t[:2 * RATE])
+    assert abs(media.measure_loudness(np.stack([y, y], axis=1), RATE) - (-20.0)) < 0.5
+
+    ref = media.AUTO_REFERENCE_LUFS
+    assert media.auto_gain(None, 0.5) == (0.0, "")
+    g, held = media.auto_gain(ref + 8, 1.0)                     # loud: turned down, even if it peaks
+    assert abs(g + 8) < 1e-9 and held == ""
+    g, held = media.auto_gain(ref - 6, 0.25)                    # quiet with room: boosted all the way
+    assert abs(g - 6) < 1e-9 and held == ""
+    g, held = media.auto_gain(ref - 6, 10 ** (-3 / 20))         # quiet, peaks at -3 dBFS: +2 dB only
+    assert abs(g - 2) < 1e-6 and held == "peaks"
+    g, held = media.auto_gain(ref - 6, 0.25, -6.0)              # a lower target needs no boost
+    assert abs(g) < 1e-9 and held == ""
+    assert media.auto_gain(ref - 40, 0.001) == (media.AUTO_MAX_BOOST_DB, "max")
+
+    a = tone(str(TMP / "auto.wav"), seconds=3.0, rate=RATE, channels=2, amp=0.25)
+    asset = media.load_audio(a, RATE)
+    assert asset.loudness is not None and abs(asset.peak - 0.25) < 1e-3
+    assert media.load_audio(a, RATE).loudness == asset.loudness     # from the cache
+
+    show = Show(cues=[Cue(kind="audio", path=a, number="1")])
+    old = show.snapshot()
+    assert Show.from_snapshot(old, None).auto_level is False         # older shows: off
+    show.auto_level, show.auto_target = True, -6.0
+    show.cues[0].auto_level = False
+    back = Show.from_snapshot(show.snapshot(), None)
+    assert back.auto_level and back.auto_target == -6.0 and back.cues[0].auto_level is False
+    assert describe(old, Show(cues=show.cues, auto_level=True).snapshot()).startswith("edit cue 1")
+    assert describe(Show(cues=[]).snapshot(), Show(cues=[], auto_level=True).snapshot()) \
+        == "change Auto level"
+    print("ok  Auto level: BS.1770 loudness, gating, gain rules (no clipping), saved in the show")
+
+
+def test_app_icon_files():
+    import struct
+    icons = ROOT / "opencue" / "icons"
+    for n in (16, 24, 32, 48, 64, 128, 256, 512):
+        data = (icons / f"open-cue-player-{n}.png").read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n", n
+        assert struct.unpack(">II", data[16:24]) == (n, n), n        # PNG width, height
+    assert (icons / "open-cue-player-macos-512.png").is_file()
+    assert (icons / "open-cue-player.svg").read_text().lstrip().startswith("<svg")
+    ico = (ROOT / "packaging" / "icons" / "OpenCuePlayer.ico").read_bytes()
+    assert struct.unpack("<HHH", ico[:6])[:2] == (0, 1) and struct.unpack("<H", ico[4:6])[0] >= 5
+    icns = (ROOT / "packaging" / "icons" / "OpenCuePlayer.icns").read_bytes()
+    assert icns[:4] == b"icns" and struct.unpack(">I", icns[4:8])[0] == len(icns)
+    assert b"ic10" in icns                                           # the 1024 px Retina size
+    print("ok  App icon: PNGs 16-512 px, SVG, Windows .ico and Mac .icns are there and well formed")
 
 
 class _FakeStream:

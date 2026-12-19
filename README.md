@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.15.1
+# Open Cue Player — prototype 0.16
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,47 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.16: Pause, and Auto level
+
+- **PAUSE** (the button next to STOP, or the **P** key): everything playing
+  fades out quickly and holds its place. The button turns into **RESUME**;
+  P again fades it all back in from the same spot.
+  - The fade is set in File ▸ Settings ▸ Pause fade (0.5 s by default, 0 for
+    an instant cut).
+  - Everything waits: audio, video (the picture freezes, its sound fades),
+    cues still in their delay, groups, playlists and auto-follow (↓).
+  - GO still works while paused: the next cue plays, the paused ones stay
+    paused until you resume. Esc stops everything, paused cues included.
+  - Works in Show Mode, from a video window, and in Show ▸ Pause.
+
+- **Auto level** (Show ▸ Auto Level): one switch, and every audio cue plays at
+  the same loudness. No more riding the fader between a loud modern track and
+  a quiet old recording.
+  - Each file's loudness is measured once, when it loads (in LUFS, the way
+    broadcasters measure it), and the cue is turned up or down to match.
+    Nothing is processed during the show: no compressor, no pumping, the
+    music keeps its own dynamics.
+  - **Show ▸ Auto Level Target**: 0, −3, −6, −9 or −12 dB. 0 dB is −18 LUFS.
+  - Never clips: a quiet file is only raised as far as its loudest peak
+    allows (up to +12 dB). The cue panel then says "(peaks)": pick a lower
+    target so every cue has room, or raise that cue's Level yourself.
+  - The cue panel shows what Auto level does to the cue (for example
+    "Auto −7.7 dB"); the cue's own Level adds on top. Untick **Auto** on a cue
+    to keep it as recorded, for example a sound effect that should stay quiet.
+  - Saved with the show; off in older shows until you turn it on. Fade cues
+    and group levels work as before. Video cues are not changed.
+
+## New in 0.15.2: an app icon
+
+- **Open Cue Player has its own icon**: a play triangle in a ring, in the
+  Multiprods blue-to-red gradient. It shows in the Dock and Finder on the
+  Mac, in Explorer and the taskbar on Windows, and on the window and
+  taskbar on Linux. The small sizes have thicker lines so they stay clear
+  in menus.
+- **Linux: a menu entry and a desktop icon.** Run `./run.sh --install-launcher`
+  once (see "Install" below) and Open Cue Player appears in the
+  applications menu and on the desktop, with its icon.
 
 ## Fixed in 0.15.1
 
@@ -460,6 +501,16 @@ networks if you use OSC.
    Updating: unzip the new version over the old folder, or into a
    new folder. Your shows and settings are kept.
 
+3. Optional: put Open Cue Player in the applications menu and on the desktop,
+   with its icon:
+
+   ```
+   ./run.sh --install-launcher
+   ```
+
+   Run it again if you move the folder. (On Ubuntu's desktop, if the icon
+   shows as a text file, right-click it and choose "Allow Launching".)
+
 ## Using it
 
 - **Add cues:** drag audio or video files (or a whole folder) into the cue list.
@@ -469,6 +520,8 @@ networks if you use OSC.
   default) while the cue marked ▶ starts.
 - **Stop:** **Esc** fades everything out (1 s by default).
   **Esc twice** stops instantly.
+- **Pause:** **P** (or PAUSE) fades out and holds everything; **P** again
+  resumes from the same spot.
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
@@ -479,6 +532,7 @@ networks if you use OSC.
     the green point). Drag it to move it, double-click it to name it,
     right-click to delete it.
   - Or type exact values in the boxes. Your original files are never changed.
+- **Same loudness for every cue:** Show ▸ Auto Level (see "New in 0.16").
 - **Try a cue without moving the GO marker:** ▶ Play (Ctrl+P). Set an
   audition output in Settings to hear it on headphones only.
 - **Groups:** Show ▸ Timeline Window (Ctrl+Shift+T) shows a group's cues
@@ -516,6 +570,8 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Buffer size:** 512 is a good start. If you hear crackles, use 1024.
 - **Fade & GO fade:** how long Shift+Space takes to fade out what's
   playing (2 s).
+- **Pause fade:** how long P takes to fade out what's playing before it holds,
+  and to bring it back (0.5 s).
 - **Double-GO protection:** a second Space within 0.3 s is ignored.
 - **Keep a black screen up between video cues:** off by default (the video
   window closes). Turn it on when a projector is in the room.
@@ -535,7 +591,7 @@ Press **F1** in the app for all keyboard shortcuts.
   version needs macOS 15 and an Apple silicon Mac. Running from the source
   code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
   by hand; the downloads are easier.
-- Coming next: pause / resume, multiple cue lists.
+- Coming next: multiple cue lists.
 
 ## Reporting problems
 

@@ -25,7 +25,6 @@ import math
 import os
 import struct
 import sys
-import tempfile
 import time
 import zlib
 
@@ -121,7 +120,7 @@ def mpv_screen(index: int) -> int:
 # Qt key -> mpv key name, for keys pressed while an embedded video window has focus
 _MPV_KEY_NAMES = {
     Qt.Key.Key_Space: "SPACE", Qt.Key.Key_Return: "ENTER", Qt.Key.Key_Enter: "KP_ENTER",
-    Qt.Key.Key_PageDown: "PGDWN", Qt.Key.Key_Escape: "ESC",
+    Qt.Key.Key_PageDown: "PGDWN", Qt.Key.Key_Escape: "ESC", Qt.Key.Key_P: "p",
 }
 
 _VIEW_CLASS = None
@@ -237,6 +236,8 @@ def _make_view_class():
                 return
             if name == "ESC":
                 o.keyPressed.emit("stop")
+            elif name == "p" and not (e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+                o.keyPressed.emit("pause")
             elif name in o.go_keys:
                 shift = e.modifiers() & Qt.KeyboardModifier.ShiftModifier
                 o.keyPressed.emit("fadego" if shift else "go")
@@ -280,7 +281,10 @@ def _curve(x: float) -> float:
 
 def _black_png() -> str:
     """A small black image, shown to hold a black screen between cues."""
-    path = os.path.join(tempfile.gettempdir(), "opencue-black.png")
+    # In the app's own cache folder, not the shared temp folder, where another
+    # user of the computer could put a picture of their own under this name.
+    from opencue.media import cache_dir
+    path = str(cache_dir() / "opencue-black.png")
     if not os.path.exists(path):
         w = h = 16
 
@@ -361,6 +365,7 @@ class _Screen:
                 p.register_key_binding(k, key("go"))
                 p.register_key_binding(f"Shift+{k}", key("fadego"))
             p.register_key_binding("ESC", key("stop"))
+            p.register_key_binding("p", key("pause"))
             # Without this, mpv quits on X but keeps a frozen window up until
             # the player is destroyed.
             p.register_key_binding("CLOSE_WIN", closed)
@@ -454,6 +459,7 @@ class _Screen:
         try:
             p["start"] = f"{first:.3f}" if first > 0 and not is_still else "none"
             p["end"] = f"{end:.3f}" if end is not None and not is_still else "none"
+            p.pause = False
             self.last_g = None
             self.apply(g0, gain)
             self._load(path)
@@ -482,6 +488,7 @@ class _Screen:
         if p is None:
             return
         try:
+            p.pause = False
             self.apply(0.0, 0.0)
             if self.index >= 0 and (self.owner.keep_black or self.owner.manual_black):
                 self.show_black()
@@ -490,6 +497,69 @@ class _Screen:
                 self.black = False
         except Exception:
             pass
+
+    # ------------------------------------------------------------ pause
+
+    def _pause_x(self, now: float) -> float:
+        """Where the pause fade is: 1 = full sound, 0 = silent (held)."""
+        c = self.cue
+        if c.get("held"):
+            return 0.0
+        pz = c.get("pause")
+        if not pz:
+            return 1.0
+        t0, length, x0, d = pz
+        return min(1.0, max(0.0, x0 + d * (now - t0) / length))
+
+    def _hold(self, now: float) -> None:
+        c = self.cue
+        c["held"] = True
+        c["held_at"] = now
+        c.pop("pause", None)
+        try:
+            self.player.pause = True          # the picture stays on this frame
+        except Exception:
+            pass
+
+    def pause(self, fade: float) -> bool:
+        """Fade the sound out, then freeze the picture. False if nothing to pause."""
+        c = self.cue
+        if c is None or self.player is None or c.get("held") or \
+                (c.get("pause") and c["pause"][3] < 0):
+            return False
+        now = time.monotonic()
+        if fade <= 0.02 or not c["loaded"]:
+            self._hold(now)
+        else:
+            c["pause"] = (now, fade, self._pause_x(now), -1)
+        self.last_g = None
+        return True
+
+    def resume(self, fade: float) -> None:
+        c = self.cue
+        if c is None or self.player is None:
+            return
+        now = time.monotonic()
+        x = self._pause_x(now)
+        if c.get("held"):
+            c["held"] = False
+            if c["t0"] is not None:           # stills count their time from t0
+                c["t0"] += now - c.get("held_at", now)
+            try:
+                self.player.pause = False
+            except Exception:
+                pass
+        elif not (c.get("pause") and c["pause"][3] < 0):
+            return
+        if fade <= 0.02 or x >= 1.0:
+            c.pop("pause", None)
+        else:
+            c["pause"] = (now, fade, x, +1)
+        self.last_g = None
+
+    def is_paused(self) -> bool:
+        c = self.cue
+        return bool(c and (c.get("held") or (c.get("pause") and c["pause"][3] < 0)))
 
     def show_black(self) -> bool:
         if not self.open():
@@ -518,7 +588,7 @@ class _Screen:
         c = self.cue
         if c is None or c["t0"] is None:
             return None
-        elapsed = time.monotonic() - c["t0"]
+        elapsed = (c["held_at"] if c.get("held") else time.monotonic()) - c["t0"]
         length = None
         if not c["still"]:
             try:
@@ -550,7 +620,7 @@ class _Screen:
             if tp is not None or (c["still"] and not idle and now - c["t_go"] > 0.15):
                 c["loaded"] = True
                 c["t0"] = now
-            elif now - c["t_go"] > 10:
+            elif now - c["t_go"] > 10 and not c.get("held"):
                 self.owner.error.emit("The video file could not be played.")
                 self.finish()
                 return
@@ -595,7 +665,18 @@ class _Screen:
                 self.finish()
                 return
             g *= _curve(frac)
-        self.apply(g, c["gain"])
+        pm = 1.0                              # Pause: the sound fades, the picture stays
+        if c.get("held"):
+            pm = 0.0
+        elif c.get("pause"):
+            x = self._pause_x(now)
+            pm = _curve(x)
+            if c["pause"][3] < 0 and x <= 0.0:
+                self._hold(now)
+                pm = 0.0
+            elif c["pause"][3] > 0 and x >= 1.0:
+                del c["pause"]
+        self.apply(g, c["gain"] * pm)
 
     def apply(self, g: float, gain: float) -> None:
         """Picture brightness and sound level, g = 0 (black/silent) .. 1."""
@@ -755,6 +836,23 @@ class VideoOutput(QObject):
 
     def is_playing(self, cue_id: str) -> bool:
         return any(s.cue and s.cue["id"] == cue_id for s in self.screens.values())
+
+    def pause_all(self, fade: float = 0.0) -> list[str]:
+        """Pause every video playing: its sound fades out, then the picture freezes.
+        Returns the cue ids paused."""
+        ids = [s.cue["id"] for s in self.screens.values() if s.cue is not None and s.pause(fade)]
+        if ids:
+            self._timer.start()
+        return ids
+
+    def resume_all(self, fade: float = 0.0) -> None:
+        for s in self.screens.values():
+            if s.cue is not None:
+                s.resume(fade)
+        self._timer.start()
+
+    def is_paused(self, cue_id: str) -> bool:
+        return any(s.cue and s.cue["id"] == cue_id and s.is_paused() for s in self.screens.values())
 
     def status(self) -> dict:
         """cue_id -> (elapsed, length or None, stopping)"""

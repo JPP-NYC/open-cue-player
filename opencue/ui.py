@@ -349,6 +349,8 @@ class Settings:
                          lambda s, v: s.q.setValue("show/stop_fade", v))
     fade_go = property(lambda s: s._get("show/fade_go", 2.0, float),
                        lambda s, v: s.q.setValue("show/fade_go", v))
+    pause_fade = property(lambda s: s._get("show/pause_fade", 0.5, float),
+                          lambda s, v: s.q.setValue("show/pause_fade", v))
     double_go = property(lambda s: s._get("show/double_go", 0.3, float),
                          lambda s, v: s.q.setValue("show/double_go", v))
     midi_in = property(lambda s: s._get("control/midi_in", "", str),
@@ -803,8 +805,9 @@ class Meter(QWidget):
 class BigButton(QPushButton):
     """GO and STOP: the word, big, with its key underneath. Colors: theme.py (goBtn, stopBtn)."""
 
-    def __init__(self, text: str, name: str, tip: str, width: int):
+    def __init__(self, text: str, name: str, tip: str, width: int, size: float = 24):
         super().__init__()
+        self.word_size = size
         self.setObjectName(name)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)          # Space must never "click" a button
         self.setToolTip(tip)
@@ -831,7 +834,7 @@ class BigButton(QPushButton):
         self.key.setVisible(bool(key))
 
     def restyle(self) -> None:
-        self.word.setFont(theme.font(size=24, bold=True))
+        self.word.setFont(theme.font(size=self.word_size, bold=True))
         self.key.setFont(theme.font(-0.5))
         grow = 0.5 + theme.scale() / 200              # half as fast as the text
         self.setFixedWidth(int(self.base_width * grow))
@@ -885,6 +888,11 @@ class Inspector(QFrame):
         self.level.setDecimals(1)
         self.level.setSuffix(" dB")
         self.level.setSpecialValueText("silent")
+        self.auto_box = QCheckBox("Auto")
+        self.auto_box.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.auto_label = QLabel()
+        set_role(self.auto_label, "dim")
+        self.auto_label.setMinimumWidth(90)
 
         def secs(maxv=86400.0):
             s = QDoubleSpinBox()
@@ -1219,6 +1227,9 @@ class Inspector(QFrame):
         lv = QHBoxLayout()
         lv.addWidget(self.level_slider, 1)
         lv.addWidget(self.level)
+        lv.addSpacing(8)
+        lv.addWidget(self.auto_box)
+        lv.addWidget(self.auto_label)
         g.addLayout(lv, 2, 1, 1, 4)
         rt = QHBoxLayout()
         rt.addStretch()
@@ -1300,6 +1311,7 @@ class Inspector(QFrame):
         self.name.editingFinished.connect(self._text_edited)
         self.level_slider.valueChanged.connect(lambda v: self.level.setValue(v / 2))
         self.level.valueChanged.connect(self._level_changed)
+        self.auto_box.toggled.connect(self._auto_toggled)
         for s in (self.start, self.end, self.fade_in, self.fade_out):
             s.valueChanged.connect(self._times_edited)
         self.delay.valueChanged.connect(self._delay_edited)
@@ -1969,7 +1981,7 @@ class Inspector(QFrame):
 
     # widgets that change the show (Show Mode turns them off)
     def _edit_widgets(self):
-        return [self.number, self.name, self.color, self.level_slider, self.level,
+        return [self.number, self.name, self.color, self.level_slider, self.level, self.auto_box,
                 self.start, self.end, self.fade_in, self.fade_out, self.delay, self.reset_btn,
                 self.then_combo, self.then_wait, self.goto, self.goto_action, self.stop_target,
                 self.group_mode, self.loop_box, self.loop_count, self.shuffle_box,
@@ -2031,6 +2043,8 @@ class Inspector(QFrame):
                 w.setVisible(True)
         for w in (self.level_label, self.level_slider, self.level):
             w.setVisible(not is_stop and not is_send)
+        for w in (self.auto_box, self.auto_label):
+            w.setVisible(cue is not None and cue.kind == "audio")
         self.play_btn.setVisible(not is_control and not is_send)
         self.stop_row.setVisible(is_control)
         self.group_row.setVisible(is_group)
@@ -2061,6 +2075,7 @@ class Inspector(QFrame):
         shown_level = cue.fade_level if cue.is_fade else cue.level_db
         self.level.setValue(shown_level)
         self.level_slider.setValue(int(round(shown_level * 2)))
+        self.fill_auto()
         self._fill_then()
         if is_group:
             self.group_mode.setCurrentIndex(1 if cue.is_playlist else 0)
@@ -2145,6 +2160,26 @@ class Inspector(QFrame):
         self.cue.number = self.number.text().strip()
         self.cue.name = self.name.text().strip()
         self.edited.emit(self.cue, False)
+
+    def fill_auto(self):
+        """The Auto box and the gain Auto level gives this audio cue."""
+        cue = self.cue
+        if cue is None or cue.kind != "audio":
+            return
+        was, self._loading = self._loading, True
+        self.auto_box.setChecked(cue.auto_level)
+        self._loading = was
+        text, tip = self.main.auto_level_text(cue)
+        self.auto_label.setText(text)
+        self.auto_label.setToolTip(tip)
+        self.auto_box.setToolTip(tip)
+
+    def _auto_toggled(self, on):
+        if self._loading or self.cue is None:
+            return
+        self.cue.auto_level = bool(on)
+        self.fill_auto()
+        self.edited.emit(self.cue, True)
 
     def _level_changed(self, v):
         if self._loading or self.cue is None:
@@ -2324,6 +2359,16 @@ class SettingsDialog(QDialog):
                                 "over this time while the next cue starts.")
         form.addRow("Fade && GO (Shift+GO) fade", self.fade_go)
 
+        self.pause_fade = QDoubleSpinBox()
+        self.pause_fade.setRange(0, 5)
+        self.pause_fade.setSingleStep(0.1)
+        self.pause_fade.setDecimals(1)
+        self.pause_fade.setSuffix(" s")
+        self.pause_fade.setValue(settings.pause_fade)
+        self.pause_fade.setToolTip("P (or the PAUSE button): what's playing fades out over this time\n"
+                                   "and holds its place; P again fades it back in, from the same spot.")
+        form.addRow("Pause (P) fade", self.pause_fade)
+
         self.double_go = QDoubleSpinBox()
         self.double_go.setRange(0, 2)
         self.double_go.setSingleStep(0.1)
@@ -2470,6 +2515,7 @@ class SettingsDialog(QDialog):
         s.audition = self.audition.currentData() or ""
         s.stop_fade = self.stop_fade.value()
         s.fade_go = self.fade_go.value()
+        s.pause_fade = self.pause_fade.value()
         s.double_go = self.double_go.value()
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
@@ -2756,6 +2802,9 @@ class MainWindow(QMainWindow):
         self._auto_fired: set[str] = set()           # started by ↓ or ⇊, not by GO itself
         self._auditioning: set[str] = set()          # cue ids playing to the audition output
         self._strip_seen: dict[str, float] = {}      # playing cue id -> when it started (strip)
+        self._pause_t0: float | None = None          # Pause: when it was pressed (None = not paused)
+        self._paused_ids: set[str] = set()           # cues held by the pause
+        self._pending_left: dict[str, float] = {}    # paused cues still in their delay -> time left
         self.timeline_win: TimelineWindow | None = None
         self.aud_engine: AudioEngine | None = None   # audition on another sound device
         self._audio_missing = ""                      # the chosen show output isn't connected
@@ -2793,7 +2842,8 @@ class MainWindow(QMainWindow):
         self.video = VideoOutput(self)
         self._configure_video()
         self.video.keyPressed.connect(
-            lambda k: self.go() if k == "go" else self.fade_go() if k == "fadego" else self.stop_all())
+            lambda k: self.go() if k == "go" else self.fade_go() if k == "fadego"
+            else self.toggle_pause() if k == "pause" else self.stop_all())
         self.video.wantFocus.connect(self.take_focus)
         self.video.error.connect(lambda m: self.flash(m, error=True))
         self.video.cueEnded.connect(self._video_closed)
@@ -2978,10 +3028,15 @@ class MainWindow(QMainWindow):
         self.stop_btn = BigButton("STOP", "stopBtn", "Stop everything with a fade (Esc). "
                                   "Press Esc twice to stop instantly.", 140)
         self.stop_btn.set_key("Esc")
+        self.pause_btn = BigButton("PAUSE", "pauseBtn", "Pause everything playing (P): a quick "
+                                   "fade, then it holds its place. P again carries on.", 130, size=19)
+        self.pause_btn.set_key("P")
         self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
+        self.pause_btn.clicked.connect(self.toggle_pause)
         top.addWidget(self.go_btn)
         top.addWidget(self.stop_btn)
+        top.addWidget(self.pause_btn)
 
         # NOW PLAYING: the cue still sounding (the playing strip), then the others
         self.now_box = QFrame()
@@ -3128,6 +3183,7 @@ class MainWindow(QMainWindow):
         self.fade_go_act = act(m, "Fade && GO", self.fade_go)
         act(m, "Stop All (fade)\tEsc", self.stop_all)
         act(m, "Stop All Instantly\tEsc Esc", self.panic)
+        self.pause_act = act(m, "Pause / Resume\tP", self.toggle_pause)
         self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
         self.a_timeline = act(m, "Timeline Window…", lambda: self.open_timeline(), "Ctrl+Shift+T")
         m.addSeparator()
@@ -3136,6 +3192,19 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.black_act = act(m, "Black Screen on Video Screens", self.toggle_black, "Ctrl+B")
         self.black_act.setCheckable(True)
+        m.addSeparator()
+        self.a_auto = act(m, "Auto Level (same loudness for every audio cue)",
+                          lambda: self.set_auto_level(self.a_auto.isChecked()))
+        self.a_auto.setCheckable(True)
+        tm = m.addMenu("Auto Level Target")
+        self.auto_target_acts = {}
+        group = QActionGroup(self)
+        for db in media_mod.AUTO_TARGETS:
+            a = act(tm, f"{db:+.0f} dB" if db else "0 dB",
+                    lambda _=False, v=db: self.set_auto_target(v))
+            a.setCheckable(True)
+            group.addAction(a)
+            self.auto_target_acts[db] = a
         m.addSeparator()
         self.a_netdev = act(m, "Network Devices…", self.edit_network_devices)
         self.a_check = act(m, "Check Show…", self.open_check, "Ctrl+K")
@@ -3231,6 +3300,7 @@ class MainWindow(QMainWindow):
             self.size_btn.setText(f"{theme.scale()} %")
         self.go_btn.restyle()
         self.stop_btn.restyle()
+        self.pause_btn.restyle()
         cap = theme.font(-1, bold=True)
         cap.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 110)
         self.now_caption.setFont(cap)
@@ -3601,6 +3671,9 @@ class MainWindow(QMainWindow):
         self._refresh_then(cue, item)
         level = "silent" if cue.level_db <= -60 else f"{cue.level_db:+.1f} dB" if cue.level_db else "0 dB"
         item.setText(C_LEVEL, level)
+        if cue.kind == "audio":
+            auto = self.auto_gain(cue)
+            item.setToolTip(C_LEVEL, f"Auto level adds {auto[0]:+.1f} dB" if auto else "")
         if cue.is_fade:
             target = cue.stop_target.strip()
             lvl = "silent" if cue.fade_level <= -60 else f"{cue.fade_level:+.1f} dB"
@@ -3838,6 +3911,7 @@ class MainWindow(QMainWindow):
 
     def _populate(self, select_id: str | None = None):
         self._init_show_defaults()
+        self._sync_auto_menu()
         self.tree.clear()
         self.items.clear()
         self._running.clear()                 # rows are new: the next tick repaints what's playing
@@ -3939,6 +4013,95 @@ class MainWindow(QMainWindow):
             self.inspector.set_cue(sel)
         self._tl_refresh()
 
+    # ------------------------------------------------------------ auto level
+
+    def auto_gain(self, cue: Cue) -> tuple[float, str] | None:
+        """What Auto level does to an audio cue: (dB, what held a boost back: "",
+        "peaks" or "max"), or None when it doesn't apply (off, not audio, not measured yet)."""
+        if cue.kind != "audio" or not self.show_.auto_level or not cue.auto_level:
+            return None
+        asset = self.media.audio.get(cue.path)
+        if asset is None or asset.loudness is None:
+            return None
+        return media_mod.auto_gain(asset.loudness, asset.peak, self.show_.auto_target)
+
+    def _auto_db(self, cue: Cue) -> float:
+        auto = self.auto_gain(cue)
+        return auto[0] if auto else 0.0
+
+    def auto_level_text(self, cue: Cue) -> tuple[str, str]:
+        """Short text for the cue panel, and its tooltip."""
+        ref = media_mod.AUTO_REFERENCE_LUFS + self.show_.auto_target
+        how = ("Auto level brings every audio cue to the same loudness "
+               f"({ref:.0f} LUFS with the target at {self.show_.auto_target:+.0f} dB). "
+               "The Level setting adds on top.")
+        if not self.show_.auto_level:
+            return ("off", "Auto level is off for this show: Show ▸ Auto Level turns it on.\n"
+                    + how + "\nUntick Auto to keep this cue as recorded.")
+        if not cue.auto_level:
+            return ("as recorded", "This cue plays as recorded: Auto level leaves it alone.\n" + how)
+        asset = self.media.audio.get(cue.path)
+        if asset is None:
+            return ("measuring…", how)
+        if asset.loudness is None:
+            return ("as recorded", "Couldn't measure this file's loudness (is it silent?), "
+                    "so it plays as recorded.")
+        gain, held = media_mod.auto_gain(asset.loudness, asset.peak, self.show_.auto_target)
+        tip = (f"This file measures {asset.loudness:.1f} LUFS. Auto level plays it at "
+               f"{ref:.0f} LUFS: {gain:+.1f} dB.\n")
+        want = ref - asset.loudness
+        if held == "peaks":
+            tip += (f"It would need {want:+.1f} dB, but its peaks would clip, so the boost stops at "
+                    f"{gain:+.1f} dB. Pick a lower Auto Level Target (Show menu) so every cue "
+                    "has room, or raise its Level yourself.\n")
+        elif held == "max":
+            tip += (f"It would need {want:+.1f} dB; Auto level boosts "
+                    f"{media_mod.AUTO_MAX_BOOST_DB:.0f} dB at most. Raise its Level for the rest.\n")
+        tip += "The Level setting adds on top. Untick Auto to keep this cue as recorded."
+        mark = {"peaks": " (peaks)", "max": " (max)"}.get(held, "")
+        return (f"{gain:+.1f} dB{mark}", tip)
+
+    def _sync_auto_menu(self):
+        if not hasattr(self, "a_auto"):              # menus not built yet
+            return
+        self.a_auto.setChecked(self.show_.auto_level)
+        target = min(media_mod.AUTO_TARGETS, key=lambda v: abs(v - self.show_.auto_target))
+        for db, a in self.auto_target_acts.items():
+            a.setChecked(db == target)
+
+    def set_auto_level(self, on: bool):
+        if self._edit_blocked():
+            self._sync_auto_menu()
+            return
+        self.show_.auto_level = bool(on)
+        self._auto_changed()
+        self.flash("Auto level on: audio cues play at the same loudness." if on else
+                   "Auto level off: audio cues play as recorded.")
+
+    def set_auto_target(self, db: float):
+        if self._edit_blocked():
+            self._sync_auto_menu()
+            return
+        self.show_.auto_target = float(db)
+        self._auto_changed()
+        on = "" if self.show_.auto_level else " (Auto level is off: Show ▸ Auto Level turns it on)"
+        self.flash(f"Auto level target: {db:+.0f} dB{on}")
+
+    def _auto_changed(self):
+        """New Auto level settings: playing audio cues change level now, rows and panel update."""
+        self._sync_auto_menu()
+        for cue in self.show_.all_cues():
+            if cue.kind != "audio":
+                continue
+            g = self.show_.parent_of(cue.id)
+            extra = g.level_db if g is not None else 0.0
+            for eng in self._engines():
+                if eng.is_playing(cue.id):
+                    eng.set_level(cue.id, cue.level_db + extra + self._auto_db(cue))
+            self._refresh_row(cue)
+        self.inspector.fill_auto()
+        self._changed()
+
     def _cue_edited(self, cue: Cue, level_only: bool):
         self._refresh_with_group(cue)
         g = self.show_.parent_of(cue.id)
@@ -3949,11 +4112,11 @@ class MainWindow(QMainWindow):
             if cue.is_group:
                 for ch in cue.children:
                     for eng in self._engines():
-                        eng.set_level(ch.id, ch.level_db + cue.level_db)
+                        eng.set_level(ch.id, ch.level_db + cue.level_db + self._auto_db(ch))
                     self.video.set_level(ch.id, ch.level_db + cue.level_db)
             else:
                 for eng in self._engines():
-                    eng.set_level(cue.id, cue.level_db + extra)
+                    eng.set_level(cue.id, cue.level_db + extra + self._auto_db(cue))
                 self.video.set_level(cue.id, cue.level_db + extra)
         if self._standby() is cue:
             self._current_changed(self.tree.currentItem(), None)
@@ -4643,6 +4806,8 @@ class MainWindow(QMainWindow):
         `extra_delay` pushes the whole thing later (used by auto-follow)."""
         top = self.show_.parent_of(cue.id) or cue
         self._stop_requested.discard(top.id)
+        if self._pause_t0 is not None:              # fired again during the pause: it plays
+            self._paused_ids -= {top.id, cue.id, *(c.id for c in top.children)}
         self._fired_at[top.id] = time.monotonic()
         if extra_delay == 0.0 and not honor_delay and top is cue:
             self._armed.discard(top.id)             # ▶ Play: an audition, no auto-follow
@@ -4832,7 +4997,8 @@ class MainWindow(QMainWindow):
                 self.flash("Ctrl combinations belong to the menus: pick a key, F-key, or Shift/Alt + key.",
                            error=True)
                 return False
-            if combo.key() in RESERVED_KEYS or combo.key() in GO_KEYS[self.settings.go_key][1]:
+            if combo.key() in RESERVED_KEYS or combo.key() in GO_KEYS[self.settings.go_key][1] or \
+                    (combo.key() == Qt.Key.Key_P and not mods):
                 self.flash(f"{seq.toString()} already does something in the app: pick another key.",
                            error=True)
                 return False
@@ -5047,7 +5213,7 @@ class MainWindow(QMainWindow):
             if g is None or not g.is_playlist or not g.children:
                 self._playlists.pop(gid, None)
                 continue
-            if now < run["hold"]:
+            if now < run["hold"] or self._is_paused(gid):
                 continue
             cid = run["order"][run["pos"]] if 0 <= run["pos"] < len(run["order"]) else None
             cur = st.get(cid) if cid else None
@@ -5209,7 +5375,7 @@ class MainWindow(QMainWindow):
             pairs = [(target, level + (g.level_db if g is not None else 0.0))]
         for c, db in pairs:
             for eng in self._engines():
-                eng.fade_to(c.id, db, fade)
+                eng.fade_to(c.id, db + self._auto_db(c), fade)
             self.video.fade_to(c.id, db, fade)
 
     def _fire_stop(self, cue: Cue, delay: float) -> bool:
@@ -5292,6 +5458,7 @@ class MainWindow(QMainWindow):
             for other in self._engines():           # a cue plays in one place at a time
                 if other is not engine and other.is_playing(cue.id):
                     other.stop_cue(cue.id, 0.03)
+            level += self._auto_db(cue)
             ok = engine.play(cue.id, asset, cue.start, cue.end, level,
                              cue.fade_in, cue.fade_out, outs=outs,
                              from_pos=from_pos, delay=delay, restart=restart)
@@ -5338,6 +5505,7 @@ class MainWindow(QMainWindow):
         for cid in list(self._pending):
             if cue_id is None or cid == cue_id:
                 self._pending.pop(cid).stop()
+                self._pending_left.pop(cid, None)
 
     def route_to_all(self, cue: Cue):
         """'Use for all audio/video cues' in the cue panel."""
@@ -5379,6 +5547,105 @@ class MainWindow(QMainWindow):
                 eng.stop_cue(c.id, fade)
             self.video.stop(fade, cue_id=c.id)
 
+    # ------------------------------------------------------------ pause
+
+    @property
+    def paused(self) -> bool:
+        return self._pause_t0 is not None
+
+    def toggle_pause(self):
+        if self.paused:
+            self.resume_show()
+        else:
+            self.pause_show()
+
+    def pause_show(self):
+        """Pause: everything playing fades out (Settings: Pause fade) and holds its place,
+        cues still in their delay wait too. GO still plays the next cue meanwhile."""
+        if self.paused:
+            return
+        st = self._statuses()
+        if not st:
+            self.flash("Nothing is playing to pause.")
+            return
+        fade = self.settings.pause_fade
+        now = time.monotonic()
+        self._pause_t0 = now
+        self._paused_ids = set(st)
+        for eng in self._engines():
+            eng.pause_all(fade)
+        self.video.pause_all(fade)
+        self._pending_left = {}
+        for cid, t in self._pending.items():          # cues waiting out a delay wait longer
+            self._pending_left[cid] = max(0.0, t.property("due") - now)
+            t.stop()
+        self._update_pause_ui()
+        key = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+        self.flash(f"Paused. P (or RESUME) carries on from the same spot; {key} still plays "
+                   "the next cue; Esc stops everything.", ms=10000)
+
+    def resume_show(self):
+        if not self.paused:
+            return
+        now = time.monotonic()
+        held = now - self._pause_t0
+        fade = self.settings.pause_fade
+        for eng in self._engines():
+            eng.resume_all(fade)
+        self.video.resume_all(fade)
+        ids = self._paused_ids
+        for d in (self._group_started, self._fired_at, self._strip_seen):
+            for cid in ids & set(d):
+                d[cid] += held                        # their clocks stood still
+        for cid in ids & set(self._followed):
+            if self._followed[cid] > self._pause_t0:
+                self._followed[cid] += held
+        for cid in ids & set(self._stop_runs):
+            t0, length = self._stop_runs[cid]
+            self._stop_runs[cid] = (t0 + held, length)
+        for gid in ids & set(self._playlists):
+            run = self._playlists[gid]
+            if run.get("hold", 0.0) > self._pause_t0:
+                run["hold"] += held
+        for cid, left in self._pending_left.items():
+            t = self._pending.get(cid)
+            if t is not None:
+                t.setProperty("due", now + left)
+                t.start(max(0, int(left * 1000)))
+        self._clear_pause()
+        self.flash(f"Resumed (after {fmt_time(held).split('.')[0]}).")
+
+    def _clear_pause(self):
+        self._pause_t0 = None
+        self._paused_ids = set()
+        self._pending_left = {}
+        self._update_pause_ui()
+
+    def _is_paused(self, cid: str) -> bool:
+        if not self.paused or cid not in self._paused_ids:
+            return False
+        if cid in self._pending_left:
+            return True
+        if any(eng.is_paused(cid) for eng in self._engines()) or self.video.is_paused(cid):
+            return True
+        cue = self.show_.find(cid)
+        return bool(cue is not None and (cue.is_group or cue.is_control))
+
+    def _update_pause_ui(self):
+        on = self.paused
+        self.pause_btn.word.setText("RESUME" if on else "PAUSE")
+        self.pause_btn.setAccessibleName("Resume" if on else "Pause")
+        self.pause_btn.setToolTip(
+            "Paused: P (or this button) carries on from the same spot, fading back in." if on else
+            "Pause everything playing (P): a quick fade, then it holds its place. P again carries on.")
+        if self.pause_btn.property("paused") != on:
+            self.pause_btn.setProperty("paused", on)
+            for w in [self.pause_btn, *self.pause_btn.findChildren(QLabel)]:
+                w.style().unpolish(w)
+                w.style().polish(w)
+        self.pause_act.setText("Resume\tP" if on else "Pause\tP")
+        self.now_caption.setText("⏸  PAUSED" if on else "▶  NOW PLAYING")
+
     def stop_all(self):
         now = time.monotonic()
         if now - self.last_esc < 1.0:
@@ -5406,6 +5673,7 @@ class MainWindow(QMainWindow):
         for eng in self._engines():
             eng.stop_all(fade)
         self.video.stop(fade)
+        self._clear_pause()
 
     def _video_closed(self, cue_id: str):
         """A video window was closed by hand: treat it like stopping that cue."""
@@ -5434,13 +5702,20 @@ class MainWindow(QMainWindow):
             st.update({cid: (v.elapsed, v.length, v.stopping) for cid, v in eng.status().items()})
         st.update(self.video.status())
         now = time.monotonic()
+        held = self._paused_ids if self._pause_t0 is not None else set()
+
+        def clock(cid):                                    # paused: time stands still
+            return self._pause_t0 if cid in held else now
         for cid, t in self._pending.items():               # video and stop cues still in their delay
-            st[cid] = (now - t.property("due"), None, False)
+            if cid in self._pending_left:
+                st[cid] = (-self._pending_left[cid], None, False)
+            else:
+                st[cid] = (now - t.property("due"), None, False)
         for cid, (t0, length) in list(self._stop_runs.items()):
-            if now - t0 >= length:
+            if clock(cid) - t0 >= length:
                 del self._stop_runs[cid]
             else:
-                st[cid] = (now - t0, length, False)
+                st[cid] = (clock(cid) - t0, length, False)
         for g in self.show_.cues:
             if not g.is_group:
                 continue
@@ -5452,7 +5727,7 @@ class MainWindow(QMainWindow):
                 if g.is_playlist and length is not None:
                     passes = playlist_passes(g)
                     length = None if passes is None else length * passes
-                st[g.id] = (now - started, length, bool(kids) and all(k[2] for k in kids))
+                st[g.id] = (clock(g.id) - started, length, bool(kids) and all(k[2] for k in kids))
         return st
 
     def _status_text(self, el, length, stopping, cue=None) -> str:
@@ -5469,6 +5744,8 @@ class MainWindow(QMainWindow):
 
     def _tick(self):
         st = self._statuses()
+        if self.paused and not (self._paused_ids & set(st)):
+            self._clear_pause()                       # everything it held has stopped
         self._run_playlists(st)
         now_running = set(st)
         lines = []
@@ -5482,9 +5759,13 @@ class MainWindow(QMainWindow):
                 aud = cid in self._auditioning
                 text = (self._playlist_text(cue, st) if cue.is_playlist else None) or \
                     self._status_text(el, length, stopping, cue)
+                paused = self._is_paused(cid)
+                if paused:
+                    text = "⏸ Paused" + (f" · {text}" if text and not text.startswith("▶") else
+                                         text[1:].replace(" Playing", "") if text else "")
                 item.setText(C_STATUS, ("🎧 " if aud else "") + text)
                 waiting = el < 0
-                state = "wait" if waiting else "fade" if stopping else "aud" if aud else "play"
+                state = "wait" if (waiting or paused) else "fade" if stopping else "aud" if aud else "play"
                 bg, fg = QBrush(theme.col(state + "_bg")), QBrush(theme.col(state + "_fg"))
                 bold = self.tree.font()
                 bold.setBold(True)
@@ -5495,7 +5776,9 @@ class MainWindow(QMainWindow):
                         continue                            # keep the color strip
                     item.setBackground(c, bg)
                 if item.parent() is None:                   # summary lines: main-list cues only
-                    if waiting:
+                    if paused:
+                        what = "paused"
+                    elif waiting:
                         what = f"in {-el:.1f} s"
                     elif stopping:
                         what = "fading"
@@ -5503,7 +5786,7 @@ class MainWindow(QMainWindow):
                         what = f"{fmt_time(length - el).split('.')[0]} left"
                     else:
                         what = fmt_time(el).split('.')[0]
-                    mark = "🎧" if aud else "◷" if waiting else "↘" if stopping else "▶"
+                    mark = "⏸" if paused else "🎧" if aud else "◷" if waiting else "↘" if stopping else "▶"
                     if cid != self.playing_strip.cue_id:        # the strip shows that one
                         lines.append(f"{mark} {cue.number}  {cue.name[:40]}  ·  {what}")
             else:
@@ -5578,7 +5861,8 @@ class MainWindow(QMainWindow):
         for c in self.show_.cues:
             if (c.then != "follow" or c.id not in st or c.id not in self._armed
                     or self._followed.get(c.id, 0.0) > now or c.id in self._stop_requested
-                    or self._waits_at_end(c)):            # those act once the cue has ended
+                    or self._waits_at_end(c)              # those act once the cue has ended
+                    or self._is_paused(c.id)):            # paused: its end isn't coming
                 continue
             el, length, stopping = st[c.id]
             if stopping or length is None:
@@ -5919,6 +6203,8 @@ class MainWindow(QMainWindow):
             f"Shift+{GO_KEYS[self.settings.go_key][0].split(' (')[0]} — Fade & GO: what's playing fades out "
             f"({self.settings.fade_go:.1f} s, set in Settings) while the next cue starts\n"
             "Esc — Stop all, with a fade\n"
+            f"P — Pause everything playing ({self.settings.pause_fade:.1f} s fade, set in Settings); "
+            "P again resumes\n"
             "Esc twice — Stop all instantly\n"
             "Up / Down — choose what GO fires next\n"
             "Ctrl+P — play the selected cue without moving\n"
@@ -6012,6 +6298,15 @@ class KeyFilter(QObject):
             return False
         key = ev.key()
         go_keys = GO_KEYS[self.w.settings.go_key][1]
+        if key == Qt.Key.Key_P and key not in go_keys and not (
+                ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+            if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None \
+                    or not self.w.keys_here() or isinstance(QApplication.focusWidget(), self.TYPING) \
+                    or isinstance(QApplication.focusWidget(), QKeySequenceEdit):
+                return False
+            if not ev.isAutoRepeat():
+                self.w.toggle_pause()
+            return True
         if key not in go_keys and key != Qt.Key.Key_Escape:
             return self._hotkey(ev)
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
