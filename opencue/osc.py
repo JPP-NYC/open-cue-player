@@ -43,14 +43,21 @@ def _read_str(data: bytes, i: int) -> tuple[str, int]:
     return s, (end + 4) & ~3
 
 
-def decode(data: bytes) -> list:
+MAX_BUNDLE_DEPTH = 8                              # real senders nest one or two deep
+
+
+def decode(data: bytes, _depth: int = 0) -> list:
     """A packet -> list of (address, args). Bundles are unpacked; junk gives []."""
     try:
         if data.startswith(b"#bundle\0"):
+            if _depth >= MAX_BUNDLE_DEPTH:
+                return []
             out, i = [], 16                       # "#bundle", then an 8-byte time tag
             while i + 4 <= len(data):
                 (size,) = struct.unpack(">i", data[i:i + 4])
-                out += decode(data[i + 4:i + 4 + size])
+                if size <= 0 or i + 4 + size > len(data):
+                    break                         # a bad size: never loop or read past the end
+                out += decode(data[i + 4:i + 4 + size], _depth + 1)
                 i += 4 + size
             return out
         address, i = _read_str(data, 0)
@@ -84,6 +91,8 @@ def decode(data: bytes) -> list:
                 args.append(None)
             elif t == "b":
                 (size,) = struct.unpack(">i", data[i:i + 4])
+                if size < 0 or i + 4 + size > len(data):
+                    break
                 args.append(data[i + 4:i + 4 + size])
                 i += 4 + size + (-size % 4)
             else:
@@ -164,7 +173,11 @@ class Server:
                 continue
             except OSError:
                 break
-            for address, args in decode(data):
+            try:
+                messages = decode(data)
+            except Exception:                     # a bad packet never kills the listener
+                continue
+            for address, args in messages:
                 try:
                     self.on_message(address, args, addr[0])
                 except Exception:                 # a bad handler never kills the listener
