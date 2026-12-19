@@ -17,6 +17,10 @@ playlist): it keeps sliding, and its beginning is cut instead (its Start trim
 grows), the way a clip slides off the left edge of an editor's timeline. With a
 cue selected, ← / → nudge it by 10 ms (Shift: 1 ms), the same way.
 
+Drag a bar's left or right edge to trim it, like a region in an editor: the
+right edge sets where it ends (End), the left edge cuts or brings back its
+beginning (Start) while the sound stays where it is in time. Edges snap too.
+
 The red line is where it's playing: drag it, or click the ruler or any empty
 spot, to jump there. When nothing plays, a click sets the green start point
 for ▶ Play, and a double-click plays from there.
@@ -42,6 +46,7 @@ LANE_H = 28
 LANE_GAP = 4
 SNAP_PX = 8                           # how close (pixels) a dragged cue must come to snap
 MIN_KEEP = 0.1                        # sliding past GO always leaves this much of a cue
+EDGE_PX = 6                           # px inside a bar's edge that grab the edge (trim)
 EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
 
 # Colors come from the look (theme.py): tl_bg, tl_lane, tl_audio, tl_video, tl_event, tl_sel…
@@ -50,7 +55,8 @@ GRAB = 6                              # px either side of the red line that grab
 
 class Lane:
     def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0,
-                 markers=None, peaks=None, src=None, normalize=False, start=0.0, cut_room=0.0):
+                 markers=None, peaks=None, src=None, normalize=False, start=0.0, cut_room=0.0,
+                 file_dur=None):
         self.cue_id, self.label, self.kind = cue_id, label, kind
         self.delay, self.length = delay, length      # delay = where the bar starts
         self.fade_in, self.fade_out = fade_in, fade_out
@@ -61,6 +67,11 @@ class Lane:
         self.normalize = normalize
         self.start = start                           # where in the file the cue starts (s)
         self.cut_room = cut_room                     # how much more of its start can be cut
+        self.file_dur = file_dur                     # the whole file's length (edges can be dragged)
+
+    @property
+    def trimmable(self) -> bool:
+        return not self.is_event and self.length is not None and bool(self.file_dur)
 
     @property
     def is_event(self) -> bool:
@@ -76,6 +87,7 @@ class Lane:
 class GroupTimeline(QWidget):
     delayChanged = Signal(str, float)     # cue id, new delay in seconds
     slid = Signal(str, float, float)      # slid past GO: cue id, new delay, new start in the file
+    endTrimmed = Signal(str, object)      # right edge dragged: cue id, new end in the file (None = its end)
     cueClicked = Signal(str)              # cue id
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
@@ -93,6 +105,7 @@ class GroupTimeline(QWidget):
         self._drag_delay = 0.0
         self._drag_scale = None
         self._drag_from = None                # the dragged lane as it was: (start, length, src, markers)
+        self._trim: tuple | None = None       # an edge being dragged: (lane, "l" / "r", x, how it was)
         self._moved = False
         self._snap_t: float | None = None     # where the dragged cue snapped (guide line)
         self._wave_cache: dict = {}           # cue id -> (key, QPixmap)
@@ -107,13 +120,14 @@ class GroupTimeline(QWidget):
         self.setToolTip("Drag a cue left or right to change when it starts: it snaps to the other\n"
                         "cues and their markers. Hold Shift for fine steps without snapping.\n"
                         "Drag it past GO and its beginning is cut, to line it up with the others.\n"
+                        "Drag a cue's left or right edge to trim it (the sound stays in place).\n"
                         "← / → nudge the selected cue by 10 ms (Shift: 1 ms). Click a cue to edit it.")
         self._fit_height()
 
     # ------------------------------------------------------------ data in
 
     def set_lanes(self, lanes: list[Lane]) -> None:
-        if self._drag is not None:
+        if self._drag is not None or self._trim is not None:
             return
         self.lanes = lanes
         keep = {ln.cue_id for ln in lanes}
@@ -186,6 +200,23 @@ class GroupTimeline(QWidget):
                 return ln
         return None
 
+    def _edge_at(self, pos: QPointF) -> tuple | None:
+        """(lane, "l" or "r") when the mouse is on the left or right edge of a bar."""
+        if self._in_labels(pos):
+            return None
+        for i, ln in enumerate(self.lanes):
+            if not ln.trimmable:
+                continue
+            r = self._bar(i, ln)
+            if not r.top() <= pos.y() <= r.bottom():
+                continue
+            zone = max(2.0, min(EDGE_PX, r.width() / 4))
+            if abs(pos.x() - r.right()) <= zone:
+                return ln, "r"
+            if abs(pos.x() - r.left()) <= zone:
+                return ln, "l"
+        return None
+
     def _row_at(self, pos: QPointF) -> Lane | None:
         i = int((pos.y() - RULER_H) // (self.lane_h + LANE_GAP))
         return self.lanes[i] if 0 <= i < len(self.lanes) and pos.y() >= RULER_H else None
@@ -247,6 +278,16 @@ class GroupTimeline(QWidget):
             self.setCursor(Qt.SizeHorCursor)
             self.update()
             return
+        edge = None if self.locked else self._edge_at(pos)
+        if edge is not None:
+            ln, side = edge
+            self._trim = (ln, side, pos.x(), ln.delay, ln.start, ln.length, ln.src, list(ln.markers))
+            self._drag_scale = self._total()
+            self.selected = ln.cue_id
+            self._moved = False
+            self._snap_t = None
+            self.setCursor(Qt.SizeHorCursor)
+            return
         ln = self._lane_at(pos)
         if ln is not None:
             self._drag = ln
@@ -266,6 +307,10 @@ class GroupTimeline(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self._trim is not None:
+            if e.buttons() & Qt.LeftButton:
+                self._trim_to(pos, bool(e.modifiers() & Qt.ShiftModifier))
+            return
         if e.buttons() & Qt.LeftButton and self._drag is None and self._drag_scale is not None:
             t = self._t(pos.x())                  # dragging the red line / green point
             if self._seek is not None:
@@ -280,6 +325,8 @@ class GroupTimeline(QWidget):
                 self.setCursor(Qt.SizeHorCursor)
             elif self.lanes and self._free_spot(pos):
                 self.setCursor(Qt.PointingHandCursor)
+            elif not self.locked and self._edge_at(pos) is not None:
+                self.setCursor(Qt.SizeHorCursor)
             else:
                 over = self._lane_at(pos) and not self.locked
                 self.setCursor(Qt.OpenHandCursor if over else Qt.ArrowCursor)
@@ -327,6 +374,56 @@ class GroupTimeline(QWidget):
         else:
             self.delayChanged.emit(ln.cue_id, delay)
 
+    def _snap_point(self, moving: Lane, raw: float) -> float | None:
+        """The nearest other cue's start, end or marker (or GO, or the green point)
+        within SNAP_PX of `raw`."""
+        reach = SNAP_PX / self._px_per_s()
+        best = None
+        for target in self._snap_targets(moving):
+            gap = abs(target - raw)
+            if gap <= reach and (best is None or gap < best[0]):
+                best = (gap, target)
+        return None if best is None else best[1]
+
+    def _trim_to(self, pos: QPointF, fine: bool) -> None:
+        """Drag an edge: the right one sets the end, the left one the start (and the
+        delay with it, so the sound stays in place). Fades stay at the edges."""
+        ln, side, x0, delay0, start0, len0, src0, marks0 = self._trim
+        if abs(pos.x() - x0) >= 3:
+            self._moved = True
+        if not self._moved:
+            return
+        raw = (delay0 if side == "l" else delay0 + len0) + (pos.x() - x0) / self._px_per_s()
+        snap = None if fine else self._snap_point(ln, raw)
+        self._snap_t = snap
+        if snap is not None:
+            raw = snap
+        else:
+            step = 0.001 if fine else 0.01
+            raw = round(raw / step) * step
+        keep = max(MIN_KEEP, ln.fade_in + ln.fade_out)
+        if side == "r":
+            length = min(max(keep, raw - delay0), ln.file_dur - start0)
+            delay, start = delay0, start0
+            end = start0 + length
+            self._apply_trim(ln, delay, start, length, src0, marks0, start0)
+            self.endTrimmed.emit(ln.cue_id, None if end >= ln.file_dur - 0.001 else round(end, 3))
+        else:
+            d = raw - delay0
+            d = max(d, -start0, ln.base - delay0)        # not before the file, nor before the base
+            d = min(d, len0 - keep)
+            delay, start = round(delay0 + d, 3), round(start0 + d, 3)
+            self._apply_trim(ln, delay, start, len0 - d, src0, marks0, start0)
+            self.slid.emit(ln.cue_id, delay, start)
+        self.update()
+
+    def _apply_trim(self, ln: Lane, delay, start, length, src0, marks0, start0) -> None:
+        ln.delay, ln.start, ln.length = delay, start, round(length, 3)
+        if src0 is not None:
+            ln.src = (src0[0], start, start + ln.length)
+        shift = start - start0
+        ln.markers = [(off - shift, name) for off, name in marks0 if 0 <= off - shift <= ln.length]
+
     def nudge(self, seconds: float) -> bool:
         """← / →: move the selected cue a little. Earlier than the base cuts its start."""
         if self.locked:
@@ -354,6 +451,16 @@ class GroupTimeline(QWidget):
         super().keyPressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._trim is not None:
+            ln = self._trim[0]
+            self._trim = None
+            self._drag_scale = None
+            self._snap_t = None
+            if not self._moved:
+                self.cueClicked.emit(ln.cue_id)     # a click on the edge: select the cue
+            self.setCursor(Qt.SizeHorCursor if self._edge_at(e.position()) else Qt.ArrowCursor)
+            self.update()
+            return
         if self._seek is not None:
             t, self._seek = self._seek, None
             self._drag_scale = None

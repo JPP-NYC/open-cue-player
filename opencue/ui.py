@@ -1324,6 +1324,7 @@ class Inspector(QFrame):
         self.goto_action.activated.connect(self._goto_action_changed)
         self.timeline.delayChanged.connect(self._timeline_delay)
         self.timeline.slid.connect(self._timeline_slid)
+        self.timeline.endTrimmed.connect(lambda cid, end: self.main.set_lane_end(cid, end))
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
@@ -3459,12 +3460,14 @@ class MainWindow(QMainWindow):
             if g.is_playlist:
                 lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
                                   ch.fade_in, ch.fade_out, base=t, markers=marks, peaks=peaks,
-                                  src=src, normalize=norm, start=ch.start, cut_room=room))
+                                  src=src, normalize=norm, start=ch.start, cut_room=room,
+                                  file_dur=dur if room or length else None))
                 t += ch.delay + (length if length is not None else 3.0)
             else:
                 lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
                                   length, ch.fade_in, ch.fade_out, markers=marks, peaks=peaks,
-                                  src=src, normalize=norm, start=ch.start, cut_room=room))
+                                  src=src, normalize=norm, start=ch.start, cut_room=room,
+                                  file_dur=dur if room or length else None))
         return lanes
 
     def set_lane_delay(self, cue_id: str, value: float, lanes: list):
@@ -3500,6 +3503,19 @@ class MainWindow(QMainWindow):
         child.delay = round(max(0.0, value), 3)
         if self.inspector.cue is child:
             self.inspector.reflect_delay(child)
+            self.inspector._reflect_values()
+            self.inspector._push_wave()
+        self._cue_edited(child, False)
+
+    def set_lane_end(self, cue_id: str, end):
+        """A bar's right edge was dragged in a timeline: the cue's End (None = the file's end)."""
+        child = self.show_.find(cue_id)
+        if child is None or self.show_mode or not child.has_media:
+            return
+        if end is not None:
+            end = round(max(child.start + max(MIN_KEEP, child.fade_in + child.fade_out), end), 3)
+        child.end = end
+        if self.inspector.cue is child:
             self.inspector._reflect_values()
             self.inspector._push_wave()
         self._cue_edited(child, False)
