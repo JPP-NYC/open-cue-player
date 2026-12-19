@@ -57,10 +57,29 @@ def window_closed(screen=0):
 
 assert v.available, v.unavailable_reason
 assert v.play("c1", path, 0, start=1.0, end=4.0, level_db=-6, fade_in=1.0, fade_out=0.5)
-wait(0.5)
+
+
+def file_pos(screen=0):
+    try:
+        return v.screens[screen].player.time_pos
+    except Exception:
+        return None
+
+
+def pos_between(lo, hi):
+    """The fade follows the position in the file, so sample by position, not by
+    the clock: a slow CI runner can take over half a second just to load the file."""
+    def check():
+        t = file_pos()
+        return t is not None and lo <= t <= hi and v._last_g is not None
+    return check
+
+
+assert wait(10, until=pos_between(1.4, 1.8)), ("never reached mid fade-in", file_pos())
 assert "c1" in v.status(), v.status()
 g_mid_fade = v._last_g[0]
-wait(1.0)
+assert wait(10, until=pos_between(2.1, 3.3)), ("never got past the fade-in", file_pos())
+wait(0.05)                     # let the next tick apply the gain at this position
 g_full = v._last_g[0]
 assert 0.0 < g_mid_fade < 1.0, g_mid_fade
 assert g_full == 1.0, g_full
