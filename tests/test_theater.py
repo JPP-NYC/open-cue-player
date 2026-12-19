@@ -32,7 +32,10 @@ from opencue.app import dark_palette                           # noqa: E402
 from opencue.checks import check_show                          # noqa: E402
 from opencue.engine import Voice, shaped                       # noqa: E402
 from opencue.model import Cue, Show, parse_time                # noqa: E402
+from opencue.remote import CMD_HEADER, RemoteServer            # noqa: E402
 from opencue.ui import C_STATUS, KeyFilter, MainWindow, Settings  # noqa: E402
+
+CMD = {CMD_HEADER: "1"}         # what the remote page sends with every command
 
 
 def dc(path, seconds, amp=0.5, rate=48000):
@@ -328,17 +331,41 @@ def main():
     state = json.loads(urllib.request.urlopen(base + "/state?pin=4321").read())
     assert state["standby"]["number"] == first.number, state
     assert state["countdown"]["label"] == "Intermission" and 80 < state["countdown"]["left"] <= 90
-    req = urllib.request.Request(base + "/cmd/go?pin=4321", method="POST")
+    req = urllib.request.Request(base + "/cmd/go?pin=4321", method="POST", headers=CMD)
     assert json.loads(urllib.request.urlopen(req).read())["ok"]
     assert wait(2, lambda: first.id in w._statuses())
     wait(0.4)
     state = json.loads(urllib.request.urlopen(base + "/state?pin=4321").read())
     assert state["playing"] and state["playing"][0]["number"] == first.number, state
-    req = urllib.request.Request(base + "/cmd/stop?pin=4321", method="POST")
+    req = urllib.request.Request(base + "/cmd/stop?pin=4321", method="POST", headers=CMD)
     urllib.request.urlopen(req)
     assert wait(3, lambda: not w._statuses())
     w._countdown = None
     print("ok  web remote: PIN, state for the stage display, GO and STOP from a phone")
+
+    got = []
+    rs = RemoteServer(free_port(), got.append, pin="2468", host="127.0.0.1")
+    rs.pin_wait = 0.5
+
+    def post(cmd, pin, headers=CMD):
+        req = urllib.request.Request(f"http://127.0.0.1:{rs.port}/cmd/{cmd}?pin={pin}",
+                                     method="POST", headers=headers)
+        try:
+            return urllib.request.urlopen(req).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    assert post("go", "2468", headers={}) == 403 and got == []   # a page from another site
+    assert post("go", "2468") == 200 and got == ["go"]
+    assert post("go", "1111") == 401
+    assert post("go", "1111") == 401      # the same wrong PIN again (a page still polling)
+    for p in ("1112", "1113", "1114", "1115"):    # 5 different wrong PINs ...
+        assert post("go", p) == 401
+    assert post("go", "2468") == 429 and got == ["go"]           # ... and it has to wait
+    time.sleep(0.6)
+    assert post("go", "2468") == 200 and got == ["go", "go"]
+    rs.close()
+    print("ok  web remote: no commands from other sites, and wrong PINs make a device wait")
 
     # ------------------------------------------------------------ load a group to a time
     w.tree.setCurrentItem(w.items[song.id])
@@ -360,6 +387,22 @@ def main():
     assert w.export_cue_sheet(str(TMP / "sheet.csv"))
     assert (TMP / "sheet.csv").read_text(encoding="utf-8-sig").startswith("#,Name")
     print("ok  cue sheet export: printable page and CSV")
+
+    # ------------------------------------------------------------ Start cues in a circle
+    st = w.show_.find(st.id)                 # the show's own copy (editing made new ones)
+    w.tree.setCurrentItem(w.items[st.id])
+    w.add_control_cue("start")
+    st2 = w._selected()
+    assert st2.kind == "start" and st.number and st2.number, (st.number, st2.number)
+    st2.stop_target, st.stop_target = st.number, st2.number      # each starts the other
+    said = []
+    flash = w.flash
+    w.flash = lambda msg, error=False, ms=6000: (said.append(msg), flash(msg, error, ms))
+    w.trigger_cue(st)                        # must not go round forever
+    assert any("circle" in m for m in said), said
+    del w.flash
+    assert quiet()
+    print("ok  Start cues that start each other stop after one round")
 
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Discard)
     w.close()
