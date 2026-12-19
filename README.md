@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.16.1
+# Open Cue Player — prototype 0.16.2
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,24 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.16.2: slide a track to sync it
+
+To line up tracks that play at the same time, without cropping a file or
+adding silence to it in another program:
+
+- **In a group's Timeline window** (group the tracks with Ctrl+G, then
+  Ctrl+Shift+T): drag a track right and it starts later. Drag it left
+  **past GO** and it keeps sliding: its beginning is cut instead (its Start
+  trim grows), like a clip sliding off the left edge of an editor. Its fades
+  and markers come along, and it still snaps to the other tracks.
+- **Fine nudges:** click a track in the timeline, then ← / → move it 10 ms,
+  and Shift + ← / → move it 1 ms. Left past GO cuts its start the same way.
+- **In the cue panel:** drag the bright part of the waveform (between the
+  yellow markers) to slide the whole excerpt along the song: same length,
+  same fades.
+
+The files are never changed: only the cue's Delay and Start / End move.
 
 ## Fixed in 0.16.1
 
@@ -563,7 +581,8 @@ networks if you use OSC.
 - **Try a cue without moving the GO marker:** ▶ Play (Ctrl+P). Set an
   audition output in Settings to hear it on headphones only.
 - **Groups:** Show ▸ Timeline Window (Ctrl+Shift+T) shows a group's cues
-  side by side, big. Drag a cue to change when it starts after GO.
+  side by side, big. Drag a cue to change when it starts after GO; drag it
+  past GO to cut its start and line it up with the others (← / → nudge it).
 - **Before the show:** Show ▸ Check Show (Ctrl+K), then Show Mode (Ctrl+L).
 - **Output / Screen:** the picker in the cue panel. "Use for all audio cues"
   (or "all video cues") applies it to every cue of that kind, and to new ones.
@@ -644,7 +663,7 @@ self-test lists what the player found:
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
-`tests.test_auto_level`, `tests.test_pause`, and
+`tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, and
 `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 

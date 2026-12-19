@@ -12,6 +12,11 @@ Dragging a bar snaps it to the other cues' starts and ends, to their markers
 In a playlist the cues follow each other: each bar starts where the one above
 ends (its `base`), and dragging it right adds a gap before it.
 
+To line a track up with the others, drag it past GO (or the cue above, in a
+playlist): it keeps sliding, and its beginning is cut instead (its Start trim
+grows), the way a clip slides off the left edge of an editor's timeline. With a
+cue selected, ← / → nudge it by 10 ms (Shift: 1 ms), the same way.
+
 The red line is where it's playing: drag it, or click the ruler or any empty
 spot, to jump there. When nothing plays, a click sets the green start point
 for ▶ Play, and a double-click plays from there.
@@ -36,6 +41,7 @@ RULER_H = 22
 LANE_H = 28
 LANE_GAP = 4
 SNAP_PX = 8                           # how close (pixels) a dragged cue must come to snap
+MIN_KEEP = 0.1                        # sliding past GO always leaves this much of a cue
 EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
 
 # Colors come from the look (theme.py): tl_bg, tl_lane, tl_audio, tl_video, tl_event, tl_sel…
@@ -44,7 +50,7 @@ GRAB = 6                              # px either side of the red line that grab
 
 class Lane:
     def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0,
-                 markers=None, peaks=None, src=None, normalize=False):
+                 markers=None, peaks=None, src=None, normalize=False, start=0.0, cut_room=0.0):
         self.cue_id, self.label, self.kind = cue_id, label, kind
         self.delay, self.length = delay, length      # delay = where the bar starts
         self.fade_in, self.fade_out = fade_in, fade_out
@@ -53,6 +59,8 @@ class Lane:
         self.peaks = peaks                           # the file's waveform, or None
         self.src = src                               # (file duration, start, end) for the waveform
         self.normalize = normalize
+        self.start = start                           # where in the file the cue starts (s)
+        self.cut_room = cut_room                     # how much more of its start can be cut
 
     @property
     def is_event(self) -> bool:
@@ -67,6 +75,7 @@ class Lane:
 
 class GroupTimeline(QWidget):
     delayChanged = Signal(str, float)     # cue id, new delay in seconds
+    slid = Signal(str, float, float)      # slid past GO: cue id, new delay, new start in the file
     cueClicked = Signal(str)              # cue id
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
@@ -83,6 +92,7 @@ class GroupTimeline(QWidget):
         self._drag_x = 0.0
         self._drag_delay = 0.0
         self._drag_scale = None
+        self._drag_from = None                # the dragged lane as it was: (start, length, src, markers)
         self._moved = False
         self._snap_t: float | None = None     # where the dragged cue snapped (guide line)
         self._wave_cache: dict = {}           # cue id -> (key, QPixmap)
@@ -92,10 +102,12 @@ class GroupTimeline(QWidget):
         self.empty_text = ("This group is empty.\n"
                            "Drag cues onto it in the list, or drop audio/video files on it.")
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)    # ← / → nudge the selected cue
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setToolTip("Drag a cue left or right to change when it starts: it snaps to the other\n"
                         "cues and their markers. Hold Shift for fine steps without snapping.\n"
-                        "Click a cue to edit it.")
+                        "Drag it past GO and its beginning is cut, to line it up with the others.\n"
+                        "← / → nudge the selected cue by 10 ms (Shift: 1 ms). Click a cue to edit it.")
         self._fit_height()
 
     # ------------------------------------------------------------ data in
@@ -195,19 +207,23 @@ class GroupTimeline(QWidget):
             out.extend(ln.delay + off for off, _name in ln.markers)
         return out
 
-    def _snapped(self, ln: Lane, raw: float) -> tuple[float, float] | None:
+    def _snapped(self, ln: Lane, raw: float, floor: float | None = None,
+                 anchors: list | None = None) -> tuple[float, float] | None:
         """(new delay, the time it lines up with) if one of the cue's own points
-        (start, end, markers) comes within SNAP_PX of a target."""
-        anchors = [0.0]
-        if ln.length is not None and not ln.is_event:
-            anchors.append(ln.length)
-        anchors.extend(off for off, _name in ln.markers)
+        (start, end, markers) comes within SNAP_PX of a target. `floor`: the
+        earliest delay allowed (below the base: the start gets cut)."""
+        floor = ln.base if floor is None else floor
+        if anchors is None:
+            anchors = [0.0]
+            if ln.length is not None and not ln.is_event:
+                anchors.append(ln.length)
+            anchors.extend(off for off, _name in ln.markers)
         reach = SNAP_PX / self._px_per_s()
         best = None
         for target in self._snap_targets(ln):
             for a in anchors:
                 d = target - a
-                if d < ln.base - 1e-9:
+                if d < floor - 1e-9:
                     continue
                 gap = abs(d - raw)
                 if gap <= reach and (best is None or gap < best[0]):
@@ -236,7 +252,10 @@ class GroupTimeline(QWidget):
             self._drag = ln
             self._drag_x = e.position().x()
             self._drag_delay = ln.delay
+            self._drag_from = (ln.start, ln.length, ln.src, list(ln.markers), ln.cut_room)
             self._drag_scale = self._total()
+            if self.selected != ln.cue_id:
+                self.selected = ln.cue_id
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.ClosedHandCursor)
@@ -273,19 +292,66 @@ class GroupTimeline(QWidget):
         if not self._moved:
             return
         fine = bool(e.modifiers() & Qt.ShiftModifier)
-        raw = max(self._drag.base, self._drag_delay + dx / self._px_per_s())
-        snap = None if fine else self._snapped(self._drag, raw)
+        ln = self._drag
+        start0, len0, src0, marks0, room0 = self._drag_from
+        floor = ln.base - room0                   # past the base, the start gets cut
+        raw = max(floor, self._drag_delay + dx / self._px_per_s())
+        anchors = [0.0] + ([len0] if len0 is not None and not ln.is_event else []) + \
+            [off for off, _name in marks0]
+        snap = None if fine else self._snapped(ln, raw, floor, anchors)
         if snap is not None:
-            new, self._snap_t = snap
+            pos, self._snap_t = snap
         else:
             step = 0.01 if fine else 0.05
-            new = round(round(raw / step) * step, 3)
-            new = max(self._drag.base, new)
+            pos = max(floor, round(round(raw / step) * step, 3))
             self._snap_t = None
-        if new != self._drag.delay:
-            self._drag.delay = new
-            self.delayChanged.emit(self._drag.cue_id, new)
+        self._place(ln, pos, start0, len0, src0, marks0)
         self.update()
+
+    def _place(self, ln: Lane, pos: float, start0: float, len0, src0, marks0) -> None:
+        """Put the cue whose content began at `start0` (in the file) at `pos` on the
+        timeline. Before the base it stays at the base with its beginning cut."""
+        cut = round(max(0.0, ln.base - pos), 3)
+        delay = round(max(ln.base, pos), 3)
+        start = round(start0 + cut, 3)
+        if delay == ln.delay and abs(start - ln.start) < 1e-9:
+            return
+        ln.delay = delay
+        if cut or abs(start - ln.start) > 1e-9:
+            ln.start = start
+            ln.length = None if len0 is None else round(len0 - cut, 3)
+            if src0 is not None:
+                ln.src = (src0[0], start, src0[2])
+            ln.markers = [(off - cut, name) for off, name in marks0 if off - cut >= 0]
+            self.slid.emit(ln.cue_id, delay, start)
+        else:
+            self.delayChanged.emit(ln.cue_id, delay)
+
+    def nudge(self, seconds: float) -> bool:
+        """← / →: move the selected cue a little. Earlier than the base cuts its start."""
+        if self.locked:
+            return False
+        ln = next((x for x in self.lanes if x.cue_id == self.selected), None)
+        if ln is None:
+            return False
+        pos = ln.delay + seconds
+        if pos < ln.base - ln.cut_room - 1e-9:
+            pos = ln.base - ln.cut_room
+        if abs(pos - ln.delay) < 1e-9:
+            return True
+        cut = max(0.0, ln.base - pos)
+        self._place(ln, pos, ln.start, ln.length, ln.src, list(ln.markers))
+        ln.cut_room = max(0.0, ln.cut_room - cut)
+        self.update()
+        return True
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Left, Qt.Key_Right) and self.selected is not None:
+            step = 0.001 if e.modifiers() & Qt.ShiftModifier else 0.01
+            if self.nudge(-step if e.key() == Qt.Key_Left else step):
+                e.accept()
+                return
+        super().keyPressEvent(e)
 
     def mouseReleaseEvent(self, e):
         if self._seek is not None:
@@ -297,6 +363,7 @@ class GroupTimeline(QWidget):
             return
         ln = self._drag
         self._drag = None
+        self._drag_from = None
         self._drag_scale = None
         self._snap_t = None
         self.setCursor(Qt.OpenHandCursor if self._lane_at(e.position()) else Qt.ArrowCursor)
@@ -428,6 +495,13 @@ class GroupTimeline(QWidget):
                     p.setPen(theme.col("tl_marker_text"))
                     p.drawText(QRectF(x + 3, r.top() + 1, 120, 14), Qt.AlignLeft | Qt.AlignVCenter,
                                name)
+            if self._drag is ln and self._drag_from is not None:
+                cut = ln.start - self._drag_from[0]
+                if cut > 1e-6:                          # slid past GO: say what's cut
+                    p.setFont(small)
+                    p.setPen(theme.col("tl_bar_text"))
+                    p.drawText(QRectF(r.left() + 6, r.top() + 1, 200, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                               f"✂ first {cut:.2f} s cut")
             if ln.length is None:                       # still image: runs until stopped
                 p.setPen(QPen(theme.col("text"), 1, Qt.DotLine))
                 p.drawLine(QPointF(r.right(), r.center().y()), QPointF(self.width() - 6, r.center().y()))

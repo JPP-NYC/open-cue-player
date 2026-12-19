@@ -117,12 +117,14 @@ class WaveformView(QWidget):
         self.message = "Select an audio cue to see its waveform"
         self._drag: str | None = None
         self._press: QPointF | None = None
+        self._slide: tuple | None = None      # sliding the bright part: (start, end, press x)
         self._marker_moved = False
         self.setToolTip("Click to set where ▶ Play starts listening. Double-click to play from there.\n"
                         "Drag the yellow markers to trim, the white squares to set fades.\n"
                         "Pink lines are your markers: click one to listen from it, drag it to move it,\n"
                         "double-click it to name it. Right-click to add or delete markers (M adds one).\n"
-                        "Ctrl+wheel zooms; the wheel moves along when zoomed in.")
+                        "Drag the bright part (between the yellow markers) to slide it along the file:\n"
+                        "same length, same fades. Ctrl+wheel zooms; the wheel moves along when zoomed in.")
 
     # ------------------------------------------------------------ data in
 
@@ -354,6 +356,11 @@ class WaveformView(QWidget):
             self._press = None if self._drag else e.position()
             if self._drag and self._drag.startswith("m:"):
                 self._press = e.position()          # a click (no move) listens from the marker
+            self._slide = None
+            if (not self._drag and self.loaded and not self.locked and self.duration
+                    and self._x(self.start) < e.position().x() < self._x(self.end)
+                    and self.end - self.start < self.duration - 1e-6):
+                self._slide = (self.start, self.end, e.position().x())   # maybe a slide
 
     def mouseDoubleClickEvent(self, e):
         if e.button() != Qt.LeftButton or not self.loaded:
@@ -378,6 +385,21 @@ class WaveformView(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self._slide is not None and e.buttons() & Qt.LeftButton:
+            s0, e0, x0 = self._slide
+            if abs(pos.x() - x0) >= 4 or self._press is None:
+                self._press = None                  # a slide, not a click
+                a = self._area()
+                v0, v1 = self._view()
+                d = (pos.x() - x0) / max(1.0, a.width()) * (v1 - v0)
+                d = min(max(d, -s0), self.duration - e0)
+                ns, ne = round(s0 + d, 3), round(e0 + d, 3)
+                if (ns, ne) != (self.start, self.end):
+                    self.start, self.end = ns, ne
+                    self.update()
+                    self.trimsChanged.emit(self.start, self.end, self.fade_in, self.fade_out)
+                self.setCursor(Qt.ClosedHandCursor)
+            return
         if not self._drag:
             hit = self._hit(pos)
             self.setCursor(Qt.SizeHorCursor if hit else
@@ -423,6 +445,7 @@ class WaveformView(QWidget):
             self.cursorMoved.emit(t)
         self._drag = None
         self._press = None
+        self._slide = None
         self._marker_moved = False
         if dragged_marker:
             self.markers.sort(key=lambda m: m["t"])

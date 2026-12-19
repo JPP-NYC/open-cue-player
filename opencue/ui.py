@@ -32,7 +32,7 @@ from opencue.history import History
 from opencue.model import (SHOW_EXT, Cue, Show, clean_markers, group_length, kind_for_path,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
-from opencue.timeline import GroupTimeline, Lane
+from opencue.timeline import MIN_KEEP, GroupTimeline, Lane
 from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
@@ -1323,6 +1323,7 @@ class Inspector(QFrame):
         self.goto.textChanged.connect(self._goto_preview)
         self.goto_action.activated.connect(self._goto_action_changed)
         self.timeline.delayChanged.connect(self._timeline_delay)
+        self.timeline.slid.connect(self._timeline_slid)
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
@@ -1633,6 +1634,9 @@ class Inspector(QFrame):
 
     def _timeline_delay(self, cue_id, value):
         self.main.set_lane_delay(cue_id, value, self.timeline.lanes)
+
+    def _timeline_slid(self, cue_id, value, start):
+        self.main.set_lane_slide(cue_id, value, start, self.timeline.lanes)
 
     def reflect_delay(self, cue: Cue):
         """Show a delay changed elsewhere (a timeline drag) without reloading the panel."""
@@ -3435,6 +3439,9 @@ class MainWindow(QMainWindow):
             dur = self.media.duration(ch)
             length = ch.play_length(dur)
             marks, peaks, src, norm = [], None, None, False
+            room = 0.0                     # how much of its start sliding past GO may cut
+            if ch.has_media and length is not None and not ch.path.lower().endswith(tuple(STILL_EXTS)):
+                room = max(0.0, round(length - max(MIN_KEEP, ch.fade_in + ch.fade_out), 3))
             if ch.has_media:
                 end = ch.effective_end(dur)
                 marks = [(m["t"] - ch.start, m.get("name", "")) for m in ch.markers
@@ -3452,12 +3459,12 @@ class MainWindow(QMainWindow):
             if g.is_playlist:
                 lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
                                   ch.fade_in, ch.fade_out, base=t, markers=marks, peaks=peaks,
-                                  src=src, normalize=norm))
+                                  src=src, normalize=norm, start=ch.start, cut_room=room))
                 t += ch.delay + (length if length is not None else 3.0)
             else:
                 lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
                                   length, ch.fade_in, ch.fade_out, markers=marks, peaks=peaks,
-                                  src=src, normalize=norm))
+                                  src=src, normalize=norm, start=ch.start, cut_room=room))
         return lanes
 
     def set_lane_delay(self, cue_id: str, value: float, lanes: list):
@@ -3473,6 +3480,28 @@ class MainWindow(QMainWindow):
         child.delay = value
         if self.inspector.cue is child:
             self.inspector.reflect_delay(child)
+        self._cue_edited(child, False)
+
+    def set_lane_slide(self, cue_id: str, value: float, start: float, lanes: list):
+        """A bar was slid past GO (or nudged): its start on the timeline -> the cue's
+        delay, and how much of its beginning is cut -> its Start trim."""
+        child = self.show_.find(cue_id)
+        if child is None or self.show_mode or not child.has_media:
+            return
+        dur = self.media.duration(child)
+        end = child.effective_end(dur)
+        if end is not None:
+            start = min(start, end - max(MIN_KEEP, child.fade_in + child.fade_out))
+        child.start = round(max(0.0, start), 3)
+        g = self.show_.parent_of(cue_id)
+        if g is not None and g.is_playlist:
+            base = next((ln.base for ln in lanes if ln.cue_id == cue_id), 0.0)
+            value = value - base
+        child.delay = round(max(0.0, value), 3)
+        if self.inspector.cue is child:
+            self.inspector.reflect_delay(child)
+            self.inspector._reflect_values()
+            self.inspector._push_wave()
         self._cue_edited(child, False)
 
     def _group_of(self, cue: Cue | None) -> Cue | None:
