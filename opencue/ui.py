@@ -342,6 +342,15 @@ def fmt_len(t):
     return f"{int(m)}:{s:04.1f}"
 
 
+def human_bytes(n: int) -> str:
+    """1500 -> "1.5 KB", 3_400_000_000 -> "3.4 GB" (1000s, the way Finder counts)."""
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return f"{n} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1000
+    return ""
+
+
 # ======================================================================
 # Settings
 # ======================================================================
@@ -423,6 +432,8 @@ class Settings:
                          lambda s, v: s.q.setValue("show/last", v))
     channels = property(lambda s: s._get("audio/channels", 2, int),
                         lambda s, v: s.q.setValue("audio/channels", v))
+    cache_limit_gb = property(lambda s: max(0, s._get("cache/limit_gb", 0, int)),
+                              lambda s, v: s.q.setValue("cache/limit_gb", int(v)))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
     @property
@@ -483,6 +494,10 @@ class MediaManager(QObject):
         self.visual_pool = ThreadPoolExecutor(max_workers=1)   # one video at a time
         self.frame_pool = ThreadPoolExecutor(max_workers=1)
         self._frame_want: dict[str, float] = {}
+        self.cache_limit = 0                       # bytes, 0 = no limit (Settings ▸ Disk cache)
+        self.keep: set[str] = set()                # the open show's files: never trimmed
+        self.cache_pool = ThreadPoolExecutor(max_workers=1)
+        self._trim_queued = False
         self._done.connect(self._on_done)
         self._visual_done.connect(self._on_visual_done)
 
@@ -561,7 +576,29 @@ class MediaManager(QObject):
             self.audio[path] = res
         else:
             self.video[path] = res
+        if not self.pending:
+            self.trim_cache()                     # a new decode may have pushed it over
         self.changed.emit(path)
+
+    def in_use(self) -> set[str]:
+        """Every file the open show uses or that is loaded right now."""
+        return (self.keep | set(self.audio) | set(self.video) | self.pending
+                | set(self.visuals) | self.visual_pending)
+
+    def trim_cache(self) -> None:
+        """Keep the disk cache under the size limit, in the background, never
+        removing what the open show uses."""
+        if self.cache_limit <= 0 or self._trim_queued:
+            return
+        self._trim_queued = True
+        self.cache_pool.submit(self._trim_work, self.in_use(), self.rate, self.cache_limit)
+
+    def _trim_work(self, paths, rate, limit):
+        try:
+            self._trim_queued = False
+            media_mod.trim_cache(limit, media_mod.keys_in_use(paths, rate))
+        except Exception:                                # noqa: BLE001
+            pass                                         # the cache is only a cache
 
     def state(self, cue: Cue) -> str:
         if cue.path in self.pending:
@@ -583,6 +620,7 @@ class MediaManager(QObject):
         stays mapped into memory while it is listed here, so without this every
         show opened since start-up kept its audio (and video frames) loaded."""
         keep = {c.path for c in show.media_cues()}
+        self.keep = keep
         for d in (self.audio, self.video, self.errors, self.visuals, self.visual_errors):
             for path in [p for p in d if p not in keep]:
                 del d[path]
@@ -597,7 +635,7 @@ class MediaManager(QObject):
         self.errors.clear()
 
     def shutdown(self):
-        for pool in (self.pool, self.visual_pool, self.frame_pool):
+        for pool in (self.pool, self.visual_pool, self.frame_pool, self.cache_pool):
             pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -2661,9 +2699,41 @@ class SettingsDialog(QDialog):
                                  "you change it here.")
         form.addRow("", self.windowed)
 
-        self.cache_btn = QPushButton("Clear decoded-audio cache")
+        # ---- the decoded-audio cache
+        self.cache_info = QLabel()
+        self.cache_info.setWordWrap(True)
+        self.cache_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cache_info.setToolTip("Every audio file is decoded once into a large uncompressed copy, "
+                                   "so GO is instant\nand memory stays low. The copies are shared by "
+                                   "all shows. A file is decoded again\nwhen it changes or when the "
+                                   "sample rate changes; the old copy stays until it's removed.")
+        form.addRow("Disk cache", self.cache_info)
+        cache_row = QHBoxLayout()
+        reveal = QPushButton({"darwin": "Show in Finder", "win32": "Show in Explorer"}
+                             .get(sys.platform, "Open folder"))
+        reveal.clicked.connect(self._reveal_cache)
+        self.cache_btn = QPushButton("Clear cache…")
+        self.cache_btn.setToolTip("Delete the decoded copies, except the ones the open show uses.\n"
+                                  "Other shows' files are decoded again when they are next opened.")
         self.cache_btn.clicked.connect(self._clear_cache)
-        form.addRow("Disk cache", self.cache_btn)
+        cache_row.addWidget(reveal)
+        cache_row.addWidget(self.cache_btn)
+        cache_row.addStretch(1)
+        form.addRow("", cache_row)
+        self.cache_limit = QComboBox()
+        self.cache_limit.addItem("No limit", 0)
+        for gb in (2, 5, 10, 20, 50, 100):
+            self.cache_limit.addItem(f"{gb} GB", gb)
+        i = self.cache_limit.findData(settings.cache_limit_gb)
+        if i < 0:
+            self.cache_limit.addItem(f"{settings.cache_limit_gb} GB", settings.cache_limit_gb)
+            i = self.cache_limit.count() - 1
+        self.cache_limit.setCurrentIndex(i)
+        self.cache_limit.setToolTip("Past this size, the copies that haven't been used for the longest "
+                                    "are deleted\n(they are decoded again if a show needs them). "
+                                    "The open show's files are always kept.")
+        form.addRow("Cache size limit", self.cache_limit)
+        self._show_cache_size()
 
         # ---- show control: MIDI and OSC
         head = QLabel("Show control (MIDI and OSC)")
@@ -2795,9 +2865,40 @@ class SettingsDialog(QDialog):
                            "GO" if key == "go" else "STOP"):
             self.trig_labels[key].setText("listening… play a note or press a button")
 
+    def _show_cache_size(self):
+        d = media_mod.cache_dir()
+        try:
+            size, n = media_mod.cache_size()
+        except OSError:
+            size, n = 0, 0
+        home = str(Path.home())
+        where = str(d)
+        if where.startswith(home + os.sep):
+            where = "~" + where[len(home):]
+        self.cache_info.setText(f"{human_bytes(size)} in {n} decoded file{'s' if n != 1 else ''}\n{where}")
+
+    def _reveal_cache(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(media_mod.cache_dir())))
+
+    def _in_use_keys(self) -> set:
+        media = getattr(self.parent(), "media", None)
+        if media is None:
+            return set()
+        return media_mod.keys_in_use(media.in_use(), media.rate)
+
     def _clear_cache(self):
-        freed = media_mod.clear_cache()
-        QMessageBox.information(self, "Cache", f"Freed {freed / 1e6:.0f} MB. Files will be decoded again when needed.")
+        size, _n = media_mod.cache_size()
+        if QMessageBox.question(
+                self, "Clear cache",
+                f"Delete the decoded copies ({human_bytes(size)})?\n\nThe open show's files are kept. "
+                f"Other shows' files are decoded again the next time they are opened, which can take "
+                f"a while for long tracks.") != QMessageBox.StandardButton.Yes:
+            return
+        freed = media_mod.clear_cache(self._in_use_keys())
+        self._show_cache_size()
+        QMessageBox.information(self, "Clear cache", f"Freed {human_bytes(freed)}.")
 
     def apply(self) -> tuple[bool, bool]:
         """Save; return (audio_changed, rate_changed)."""
@@ -2819,6 +2920,7 @@ class SettingsDialog(QDialog):
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
         s.video_keep_black = self.keep_black.isChecked()
+        s.cache_limit_gb = self.cache_limit.currentData() or 0
         if self.windowed.isChecked() != s.video_windowed:    # only a real change is kept
             s.video_windowed = self.windowed.isChecked()
         before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port, s.remote_on, s.remote_port,
@@ -3149,6 +3251,7 @@ class MainWindow(QMainWindow):
         self.undo_timer.timeout.connect(self._commit_undo)
 
         self.media = MediaManager(settings.rate)
+        self.media.cache_limit = settings.cache_limit_gb * 1000 ** 3
         self.media.changed.connect(self._media_changed)
         self.media.visualReady.connect(self._visual_ready)
         self.engine = self._make_engine(start=False)    # opened once the window is up
@@ -3237,6 +3340,7 @@ class MainWindow(QMainWindow):
     def _forget_unused_media(self, show) -> None:
         """A new show is in: let go of the old show's decoded audio and video frames."""
         self.media.prune(show)
+        self.media.trim_cache()
         keep = {c.path for c in show.media_cues()}
         cache = self.inspector._thumb_cache
         for path in [p for p in cache if p not in keep]:
@@ -6995,6 +7099,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         audio_changed, rate_changed = dlg.apply()
+        self.media.cache_limit = self.settings.cache_limit_gb * 1000 ** 3
         if audio_changed:
             self._stop_requested.update(self._top_running)
             self.engine.stop()
