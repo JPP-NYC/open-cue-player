@@ -573,6 +573,52 @@ def test_looks_complete():
     print("ok  Looks: every look has every color, the High contrast fonts are there")
 
 
+def test_auto_level():
+    from opencue.history import describe
+    t = np.arange(10 * RATE) / RATE
+    for amp_db, want in ((-20.0, -20.0), (-6.0, -6.0)):
+        x = (10 ** (amp_db / 20) * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+        got = media.measure_loudness(np.stack([x, x], axis=1), RATE)
+        assert abs(got - want) < 0.15, (amp_db, got)            # BS.1770: 1 kHz stereo sine
+    x = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    one = media.measure_loudness(np.stack([x, np.zeros_like(x)], axis=1), RATE)
+    assert abs(one - (-3.01)) < 0.15, one                       # 0 dBFS in one channel
+    assert media.measure_loudness(np.zeros((RATE * 3, 2), np.float32), RATE) is None
+    # 2 s of tone then 8 s of silence: the gate ignores the silence (ungated: about -27)
+    y = np.zeros_like(x)
+    y[:2 * RATE] = 0.1 * np.sin(2 * np.pi * 1000 * t[:2 * RATE])
+    assert abs(media.measure_loudness(np.stack([y, y], axis=1), RATE) - (-20.0)) < 0.5
+
+    ref = media.AUTO_REFERENCE_LUFS
+    assert media.auto_gain(None, 0.5) == (0.0, "")
+    g, held = media.auto_gain(ref + 8, 1.0)                     # loud: turned down, even if it peaks
+    assert abs(g + 8) < 1e-9 and held == ""
+    g, held = media.auto_gain(ref - 6, 0.25)                    # quiet with room: boosted all the way
+    assert abs(g - 6) < 1e-9 and held == ""
+    g, held = media.auto_gain(ref - 6, 10 ** (-3 / 20))         # quiet, peaks at -3 dBFS: +2 dB only
+    assert abs(g - 2) < 1e-6 and held == "peaks"
+    g, held = media.auto_gain(ref - 6, 0.25, -6.0)              # a lower target needs no boost
+    assert abs(g) < 1e-9 and held == ""
+    assert media.auto_gain(ref - 40, 0.001) == (media.AUTO_MAX_BOOST_DB, "max")
+
+    a = tone(str(TMP / "auto.wav"), seconds=3.0, rate=RATE, channels=2, amp=0.25)
+    asset = media.load_audio(a, RATE)
+    assert asset.loudness is not None and abs(asset.peak - 0.25) < 1e-3
+    assert media.load_audio(a, RATE).loudness == asset.loudness     # from the cache
+
+    show = Show(cues=[Cue(kind="audio", path=a, number="1")])
+    old = show.snapshot()
+    assert Show.from_snapshot(old, None).auto_level is False         # older shows: off
+    show.auto_level, show.auto_target = True, -6.0
+    show.cues[0].auto_level = False
+    back = Show.from_snapshot(show.snapshot(), None)
+    assert back.auto_level and back.auto_target == -6.0 and back.cues[0].auto_level is False
+    assert describe(old, Show(cues=show.cues, auto_level=True).snapshot()).startswith("edit cue 1")
+    assert describe(Show(cues=[]).snapshot(), Show(cues=[], auto_level=True).snapshot()) \
+        == "change Auto level"
+    print("ok  Auto level: BS.1770 loudness, gating, gain rules (no clipping), saved in the show")
+
+
 def test_app_icon_files():
     import struct
     icons = ROOT / "opencue" / "icons"

@@ -73,6 +73,7 @@ class Cue:
     markers: list = field(default_factory=list)  # audio / video: spots in the file,
                                    # [{"t": seconds in the file, "name": ""}], in time order
     pin: bool = False              # while it plays, the strip at the top stays on this cue
+    auto_level: bool = True        # audio: follow the show's Auto level (False = as recorded)
     children: list = field(default_factory=list)   # group: the cues inside it
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -203,6 +204,8 @@ class Show:
     default_screen: int | None = None  # given to new video cues (None = not chosen yet)
     network: list = field(default_factory=list)   # devices for Network cues:
                                                   # {"name", "type", "host", "port"}
+    auto_level: bool = False       # Auto level: audio cues play at the same loudness
+    auto_target: float = 0.0       # ... this many dB from the reference (0, -3, -6...)
 
     @property
     def folder(self) -> Path | None:
@@ -309,7 +312,8 @@ class Show:
                     d["path"] = os.path.abspath(c.path)
             return d
         cues = [encode(c) for c in self.cues]
-        defaults = {"output": self.default_output, "screen": self.default_screen}
+        defaults = {"output": self.default_output, "screen": self.default_screen,
+                    "auto_level": self.auto_level, "auto_target": self.auto_target}
         return json.dumps({"app": "Open Cue Player", "format": FORMAT_VERSION,
                            "defaults": defaults, "network": self.network, "cues": cues},
                           indent=2)
@@ -364,9 +368,14 @@ class Show:
         cues = [decode(d, False) for d in data.get("cues", [])]
         defaults = data.get("defaults", {})
         network = [dict(d) for d in data.get("network", []) if isinstance(d, dict)]
+        try:
+            target = max(-24.0, min(0.0, float(defaults.get("auto_target", 0.0))))
+        except (TypeError, ValueError):
+            target = 0.0
         return cls(cues=cues, file=file,
                    default_output=str(defaults.get("output", "1+2")),
-                   default_screen=defaults.get("screen"), network=network)
+                   default_screen=defaults.get("screen"), network=network,
+                   auto_level=bool(defaults.get("auto_level", False)), auto_target=target)
 
 
 def make_show_file(chosen: str) -> str:

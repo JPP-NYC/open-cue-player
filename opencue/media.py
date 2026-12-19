@@ -56,6 +56,12 @@ class AudioAsset:
     data: np.ndarray        # memmap, shape (frames, 2), float32
     peaks: np.ndarray       # shape (PEAK_BINS,), 0..1, for the small waveforms
     wave: "np.ndarray | None" = None   # shape (bins, 2, 3): min, max, RMS per channel (cue panel)
+    loudness: "float | None" = None    # integrated loudness, LUFS (None: silent or not measured)
+
+    @property
+    def peak(self) -> float:
+        """The loudest sample, 0..1 (and above for files that clip)."""
+        return float(self.peaks.max()) if len(self.peaks) else 0.0
 
     @property
     def duration(self) -> float:
@@ -180,6 +186,122 @@ def compute_wave(data: np.ndarray, rate: int) -> np.ndarray:
     return out
 
 
+# ------------------------------------------------------------------ loudness (Auto level)
+
+AUTO_REFERENCE_LUFS = -18.0   # Auto level's "0 dB": a file this loud plays as recorded
+AUTO_CEILING_DB = -1.0        # a boost never takes a file's peaks above this (no clipping)
+AUTO_MAX_BOOST_DB = 12.0
+AUTO_MAX_CUT_DB = -30.0
+AUTO_TARGETS = (0.0, -3.0, -6.0, -9.0, -12.0)
+
+
+def _biquad(b, a, n: int) -> np.ndarray:
+    """Impulse response (n samples) of one biquad filter."""
+    b0, b1, b2 = (x / a[0] for x in b)
+    a1, a2 = a[1] / a[0], a[2] / a[0]
+    x = np.zeros(n)
+    x[0] = 1.0
+    y = np.zeros(n)
+    x1 = x2 = y1 = y2 = 0.0
+    for i in range(n):
+        xi = x[i]
+        yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        y[i] = yi
+        x2, x1, y2, y1 = x1, xi, y1, yi
+    return y
+
+
+def k_weighting_ir(rate: int, n: int = 8192) -> np.ndarray:
+    """The K-weighting filter of ITU-R BS.1770 (a +4 dB shelf above ~1.5 kHz,
+    then a high-pass at 38 Hz), as an impulse response for FFT filtering."""
+    import math
+    # high shelf
+    g, q, fc = 4.0, 1 / math.sqrt(2), 1500.0
+    A = 10 ** (g / 40)
+    w0 = 2 * math.pi * fc / rate
+    al = math.sin(w0) / (2 * q)
+    c = math.cos(w0)
+    shelf_b = (A * ((A + 1) + (A - 1) * c + 2 * math.sqrt(A) * al),
+               -2 * A * ((A - 1) + (A + 1) * c),
+               A * ((A + 1) + (A - 1) * c - 2 * math.sqrt(A) * al))
+    shelf_a = ((A + 1) - (A - 1) * c + 2 * math.sqrt(A) * al,
+               2 * ((A - 1) - (A + 1) * c),
+               (A + 1) - (A - 1) * c - 2 * math.sqrt(A) * al)
+    # high pass
+    q, fc = 0.5, 38.0
+    w0 = 2 * math.pi * fc / rate
+    al = math.sin(w0) / (2 * q)
+    c = math.cos(w0)
+    hp_b = ((1 + c) / 2, -(1 + c), (1 + c) / 2)
+    hp_a = (1 + al, -2 * c, 1 - al)
+    h1 = _biquad(shelf_b, shelf_a, n)
+    h2 = _biquad(hp_b, hp_a, n)
+    return np.convolve(h1, h2)[:n]
+
+
+def measure_loudness(data: np.ndarray, rate: int) -> float | None:
+    """Integrated loudness in LUFS (ITU-R BS.1770 / EBU R128, gated), or None
+    for silence.  `data` is (frames, 2) float32, read in pieces (memmap-friendly)."""
+    frames = len(data)
+    seg = max(1, int(round(rate * 0.1)))          # 100 ms; blocks are 4 of them (400 ms)
+    nseg = frames // seg
+    if nseg < 4:
+        return None
+    ir = k_weighting_ir(rate)
+    taps = len(ir)
+    chunk = seg * 400                              # 40 s of audio per FFT pass
+    nfft = 1
+    while nfft < chunk + taps - 1:
+        nfft *= 2
+    H = np.fft.rfft(ir, nfft)
+    energy = np.zeros(nseg)                        # mean square per 100 ms, L + R
+    tail = np.zeros((taps - 1, 2))
+    used = nseg * seg
+    pos = 0
+    while pos < used:
+        n = min(chunk, used - pos)
+        x = np.asarray(data[pos:pos + n], dtype=np.float64)
+        y = np.fft.irfft(np.fft.rfft(x, nfft, axis=0) * H[:, None], nfft, axis=0)
+        y[:taps - 1] += tail                       # overlap-add from the previous piece
+        tail = y[n:n + taps - 1].copy()
+        sq = (y[:n] ** 2).sum(axis=1)
+        k0 = pos // seg
+        energy[k0:k0 + n // seg] = sq[: (n // seg) * seg].reshape(-1, seg).mean(axis=1)
+        pos += n
+    blocks = (energy[:-3] + energy[1:-2] + energy[2:-1] + energy[3:]) / 4
+    with np.errstate(divide="ignore"):
+        loud = -0.691 + 10 * np.log10(blocks)
+    keep = blocks[loud > -70.0]                    # absolute gate
+    if not len(keep):
+        return None
+    rel = -0.691 + 10 * np.log10(keep.mean()) - 10.0
+    with np.errstate(divide="ignore"):
+        keep = keep[-0.691 + 10 * np.log10(keep) > rel]   # relative gate
+    if not len(keep):
+        return None
+    return float(-0.691 + 10 * np.log10(keep.mean()))
+
+
+def auto_gain(loudness: float | None, peak: float, target_db: float = 0.0) -> tuple[float, str]:
+    """The gain (dB) Auto level gives a file, and what held a boost back:
+    "" (nothing), "peaks" (it would clip) or "max" (AUTO_MAX_BOOST_DB).
+
+    The file is brought to AUTO_REFERENCE_LUFS + target_db.  Turning a file down
+    always works; a boost stops where the loudest sample would reach
+    AUTO_CEILING_DB, so Auto level never makes a file clip."""
+    import math
+    if loudness is None:
+        return 0.0, ""
+    want = AUTO_REFERENCE_LUFS + float(target_db) - loudness
+    if want <= 0:
+        return max(want, AUTO_MAX_CUT_DB), ""
+    room = max(0.0, AUTO_CEILING_DB - 20 * math.log10(peak)) if peak > 0 else math.inf
+    g = min(want, room, AUTO_MAX_BOOST_DB)
+    if g >= want - 0.05:
+        return g, ""
+    return g, "peaks" if room <= AUTO_MAX_BOOST_DB else "max"
+
+
 def load_audio(path: str, rate: int) -> AudioAsset:
     """Decode (or reuse the cached decode of) an audio file."""
     if not os.path.isfile(path):
@@ -229,8 +351,20 @@ def load_audio(path: str, rate: int) -> AudioAsset:
             os.replace(tmp, wave_f)
     except Exception:
         wave = None                              # the simple waveform still works
+    loud_f = cdir / f"{key}.loudness.json"       # added in 0.16 (Auto level)
+    loudness = None
+    try:
+        if loud_f.exists():
+            loudness = json.loads(loud_f.read_text())["lufs"]
+        else:
+            loudness = measure_loudness(data, rate)
+            tmp = loud_f.with_name(loud_f.name + ".part")
+            tmp.write_text(json.dumps({"lufs": loudness}))
+            os.replace(tmp, loud_f)
+    except Exception:
+        loudness = None                          # Auto level leaves this file as it is
     return AudioAsset(source=os.path.abspath(path), rate=rate, frames=frames,
-                      data=data, peaks=peaks, wave=wave)
+                      data=data, peaks=peaks, wave=wave, loudness=loudness)
 
 
 def probe_duration(path: str) -> float | None:

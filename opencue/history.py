@@ -21,7 +21,7 @@ FIELD_NAMES = {
     "shuffle": "shuffle", "stop_target": "target", "path": "file", "kind": "type",
     "notes": "notes", "fade_level": "fade level", "color": "color", "flagged": "flag",
     "params": "message", "hotkey": "hotkey", "midi_trigger": "MIDI trigger",
-    "markers": "markers", "pin": "pin",
+    "markers": "markers", "pin": "pin", "auto_level": "auto level",
 }
 
 
@@ -82,6 +82,10 @@ def describe(before: str, after: str) -> str:
         return "move cue"
     if da.get("network") != db.get("network"):
         return "change network devices"
+    auto_a = {k: da.get("defaults", {}).get(k) for k in ("auto_level", "auto_target")}
+    auto_b = {k: db.get("defaults", {}).get(k) for k in ("auto_level", "auto_target")}
+    if auto_a != auto_b:
+        return "change Auto level"
     if da != db:
         return "change show defaults"
     if added or removed:
