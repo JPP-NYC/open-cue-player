@@ -107,7 +107,7 @@ THEMES = {"dark": _DARK, "booth": _BOOTH, "contrast": _CONTRAST}
 _LINES = {"dark": (1, 2), "booth": (1, 2), "contrast": (2, 3)}
 
 _state = {"name": "dark", "scale": 100, "version": 0, "base_pt": None, "base_family": None,
-          "fonts": None}
+          "fonts": None, "mono": None}
 _qcolors: dict[str, QColor] = {}
 
 
@@ -203,7 +203,22 @@ def ui_family() -> str | None:
 def mono_family() -> str:
     if _state["name"] == "contrast" and "Atkinson Hyperlegible Mono" in _load_fonts():
         return "Atkinson Hyperlegible Mono"
-    return "monospace"
+    return system_mono()
+
+
+def system_mono() -> str:
+    """The system's own fixed-width font (Menlo on a Mac, DejaVu Sans Mono on most
+    Linux). A made-up name like "monospace" makes Qt on macOS look up every font
+    alias on first use, which is slow and prints a warning."""
+    if _state.get("mono") is None:
+        _state["mono"] = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+    return _state["mono"]
+
+
+def mono_named(family: str) -> str:
+    """`family` if it is installed, otherwise the system's fixed-width font.
+    (Checks the family list, so a missing name never triggers Qt's alias lookup.)"""
+    return family if family in QFontDatabase.families() else system_mono()
 
 
 def font(delta: float = 0.0, bold: bool = False, mono: bool = False, size: float | None = None) -> QFont:

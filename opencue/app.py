@@ -65,6 +65,7 @@ def main(argv=None) -> int:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
+    _opengl_setup()
     app = QApplication(argv)
     app.setApplicationName("OpenCuePlayer")
     app.setOrganizationName("OpenCuePlayer")
@@ -104,7 +105,55 @@ def main(argv=None) -> int:
             f"show {t_show - t_win:.1f} s, audio {win.audio_seconds:.1f} s)")
         print(f"Open Cue Player {__version__} {win.startup_report}", file=sys.stderr)
     QTimer.singleShot(0, report)
+    _quit_on_ctrl_c(win)
     return app.exec()
+
+
+def _opengl_setup() -> None:
+    """Mac video windows are Qt OpenGL windows asking for a "core" context. Make
+    that the app-wide default, before Qt starts, so their context can share with
+    Qt's own; otherwise macOS logs "Could not create NSOpenGLContext with shared
+    context" and each window gets a separate one."""
+    from opencue.video import default_mode
+    if default_mode() != "embedded":
+        return                      # Linux / Windows: mpv opens its own windows
+    from PySide6.QtCore import QCoreApplication, Qt
+    from PySide6.QtGui import QSurfaceFormat
+    fmt = QSurfaceFormat()
+    fmt.setVersion(3, 2)
+    fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+
+
+def _quit_on_ctrl_c(win) -> None:
+    """Ctrl+C in the terminal closes the window the normal way (asking first if
+    cues are playing or the show is unsaved). Without this, Python raises
+    KeyboardInterrupt inside whatever Qt callback runs next and prints a traceback."""
+    import signal
+    from PySide6.QtCore import QTimer
+
+    busy = []
+
+    def on_sigint(*_):
+        if busy:                    # already asking "Quit anyway?"
+            return
+        busy.append(True)
+        try:
+            if win.isVisible():
+                win.close()
+        finally:
+            busy.clear()
+        if not win.isVisible():     # (still visible: the user chose to keep going)
+            from PySide6.QtWidgets import QApplication
+            QApplication.quit()
+
+    signal.signal(signal.SIGINT, on_sigint)
+    # Python only runs signal handlers between bytecodes, and Qt's event loop is C++:
+    # wake the interpreter now and then so Ctrl+C is noticed.
+    tick = QTimer(win)
+    tick.timeout.connect(lambda: None)
+    tick.start(250)
 
 
 if __name__ == "__main__":

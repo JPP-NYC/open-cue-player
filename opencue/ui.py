@@ -159,7 +159,7 @@ def tool_icon(name: str):
             p.drawLine(QPointF(9, y), QPointF(18, y))
         p.drawPolyline(QPolygonF([QPointF(6, 4), QPointF(4, 4), QPointF(4, 18), QPointF(6, 18)]))
     elif name == "playlist":                # the letters "Pl", as asked for
-        f = QFont("DejaVu Sans Mono")           # its "l" has a tail, so it can't read as "I"
+        f = QFont(theme.mono_named("DejaVu Sans Mono"))   # its "l" has a tail, so it can't read as "I"
         f.setStyleHint(QFont.StyleHint.Monospace)
         f.setPixelSize(13)
         f.setBold(True)
