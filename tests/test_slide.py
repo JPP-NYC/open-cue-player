@@ -150,6 +150,60 @@ def main():
     wait(0.2)
     print("ok  Show Mode: no nudging")
 
+    # ------------------------------------------------------------ trim with the edges (0.16.3)
+    def edge(cue, side):
+        i = next(k for k, x in enumerate(tl.lanes) if x.cue_id == cue.id)
+        r = tl._bar(i, tl.lanes[i])
+        return QPoint(int(r.right()) - 2 if side == "r" else int(r.left()) + 2, int(r.center().y()))
+
+    def drag(p_from, p_to, mods=Qt.KeyboardModifier.NoModifier):
+        QTest.mousePress(tl, Qt.MouseButton.LeftButton, mods, p_from)
+        QTest.mouseMove(tl, (p_from + p_to) / 2)
+        QTest.mouseMove(tl, p_to)
+        QTest.mouseRelease(tl, Qt.MouseButton.LeftButton, mods, p_to)
+        wait(0.6)
+
+    band = w.show_.find(band.id)
+    assert band.start == 0 and band.end is None and band.delay == 0
+    band.fade_out = 1.0
+    w._refresh_with_group(band)
+    wait(0.3)
+    pps = tl._px_per_s()
+    assert tl._edge_at(edge(band, "r")) == (lane(band), "r")
+    p = edge(band, "r")
+    drag(p, p - QPoint(int(2.0 * pps), 0))                     # right edge: 8 s -> about 6 s
+    band = w.show_.find(band.id)
+    assert band.end is not None and abs(band.end - 6.0) < 0.06, band.end
+    assert band.start == 0 and band.delay == 0 and band.fade_out == 1.0
+    assert abs(lane(band).length - band.end) < 1e-6
+    p = edge(band, "r")
+    drag(p, p + QPoint(int(5.0 * pps), 0))                     # past the file's end: back to its end
+    band = w.show_.find(band.id)
+    assert band.end is None, band.end
+    p = edge(band, "l")
+    drag(p, p + QPoint(int(1.0 * pps), 0))                     # left edge: cut 1 s, sound stays put
+    band = w.show_.find(band.id)
+    assert abs(band.start - 1.0) < 0.06 and abs(band.delay - band.start) < 1e-6, (band.start, band.delay)
+    p = edge(band, "l")
+    drag(p, p - QPoint(int(3.0 * pps), 0))                     # back left: not before the file starts
+    band = w.show_.find(band.id)
+    assert band.start == 0 and band.delay == 0, (band.start, band.delay)
+    p = edge(band, "r")
+    drag(p, p - QPoint(int(30 * pps), 0))                      # never shorter than the fades
+    band = w.show_.find(band.id)
+    assert abs((band.end - band.start) - max(MIN_KEEP, band.fade_in + band.fade_out)) < 1e-6, band.end
+    tw.grab().save(str(SHOTS / "slide-3-trim.png"))
+    w.set_show_mode(True, ask=False)
+    wait(0.2)
+    before = (band.start, band.end, band.delay)
+    p = edge(band, "r")
+    drag(p, p + QPoint(int(2 * pps), 0))
+    assert (band.start, band.end, band.delay) == before           # Show Mode: no trimming
+    w.set_show_mode(False, ask=False)
+    wait(0.2)
+    print("ok  trim with the edges: right edge = End, left edge = Start with the sound in place; "
+          "limits; Show Mode")
+
     # ------------------------------------------------------------ cue panel: slide the excerpt
     tw.close()
     w.select_cue(band.id)

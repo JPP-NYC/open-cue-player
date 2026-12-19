@@ -82,7 +82,8 @@ class TimelineWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.hint = QLabel("Drag a cue to move it in time: it snaps to the other cues' starts and ends, "
                            "to their markers (pink) and to the green point. Shift = fine steps, no snapping. "
-                           "Drag it past GO to cut its start and line it up; ← / → nudge the selected cue "
+                           "Drag it past GO to cut its start and line it up; drag its left or right edge "
+                           "to trim it. ← / → nudge the selected cue "
                            "by 10 ms (Shift: 1 ms). Click a cue to edit it in the main window. "
                            "Markers are added in the cue's waveform (M).")
         self.hint.setWordWrap(True)
@@ -97,6 +98,7 @@ class TimelineWindow(QWidget):
         tl = self.timeline
         tl.delayChanged.connect(self._delay_changed)
         tl.slid.connect(self._slid)
+        tl.endTrimmed.connect(lambda cid, end: self.group() is not None and self.main.set_lane_end(cid, end))
         tl.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         tl.seekRequested.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.playFrom.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))

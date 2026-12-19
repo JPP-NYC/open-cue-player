@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.16.2
+# Open Cue Player — prototype 0.16.3
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -11,6 +11,20 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.16.3: trim a track by its edges
+
+In a group's timeline (the Timeline window, or the group's own panel), drag a
+track's **edges**, like a region in an audio editor:
+
+- the **right edge** sets where it ends (its End);
+- the **left edge** cuts or brings back its beginning (its Start), while the
+  sound stays where it is in time: what's left plays at the same moment.
+
+The edges snap to the other tracks, the green point and GO (Shift = fine
+steps, no snapping). Fades stay at the edges, and a track never gets shorter
+than its fades. The mouse pointer turns into ↔ over an edge. Locked in Show
+Mode; Undo works.
 
 ## New in 0.16.2: slide a track to sync it
 
@@ -582,7 +596,8 @@ networks if you use OSC.
   audition output in Settings to hear it on headphones only.
 - **Groups:** Show ▸ Timeline Window (Ctrl+Shift+T) shows a group's cues
   side by side, big. Drag a cue to change when it starts after GO; drag it
-  past GO to cut its start and line it up with the others (← / → nudge it).
+  past GO to cut its start and line it up with the others (← / → nudge it);
+  drag its edges to trim it.
 - **Before the show:** Show ▸ Check Show (Ctrl+K), then Show Mode (Ctrl+L).
 - **Output / Screen:** the picker in the cue panel. "Use for all audio cues"
   (or "all video cues") applies it to every cue of that kind, and to new ones.
