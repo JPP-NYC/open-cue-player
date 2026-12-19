@@ -251,6 +251,29 @@ def _make_view_class():
     return VideoView
 
 
+def match_audio_device(devices: list, name: str) -> str:
+    """mpv's name for the sound device the audio settings call `name`
+    (PortAudio's name), or "auto" (the system default).
+
+    `devices` is mpv's audio-device-list: [{"name": "coreaudio/<uid>",
+    "description": "MOTU M4"}, ...]. PortAudio and mpv describe a device
+    the same way on macOS; Windows' MME cuts names at 31 characters, so a
+    description that starts with the name counts too."""
+    if not name:
+        return "auto"
+    want = name.strip().casefold()
+    exact, prefix = None, None
+    for d in devices or []:
+        dev, desc = d.get("name", ""), (d.get("description") or "").strip().casefold()
+        if not dev or dev == "auto" or not desc:
+            continue
+        if desc == want and exact is None:
+            exact = dev
+        elif prefix is None and desc.startswith(want):
+            prefix = dev
+    return exact or prefix or "auto"
+
+
 def _curve(x: float) -> float:
     x = min(1.0, max(0.0, x))
     return x * x
@@ -357,6 +380,7 @@ class _Screen:
         self.dead = False
         self.player = p
         self.last_g = None
+        self.apply_audio_device()
         if o.mode == "embedded":
             try:
                 self.view = _video_view(self)
@@ -365,6 +389,21 @@ class _Screen:
                 o.error.emit(f"Could not open the video output: {exc}")
                 return False
         return True
+
+    def apply_audio_device(self) -> None:
+        """Send the video's sound where the audio settings say (the show output,
+        or the audition device for the ▶ Play preview), not to the system default."""
+        p = self.player
+        if p is None:
+            return
+        o = self.owner
+        name = o.audition_device if self.index < 0 else o.show_device
+        try:
+            dev = match_audio_device(p.audio_device_list, name) if name else "auto"
+            if p.audio_device != dev:
+                p.audio_device = dev
+        except Exception:
+            pass                         # an old libmpv: the system default it is
 
     def close(self) -> None:
         self.cue = None
@@ -675,6 +714,8 @@ class VideoOutput(QObject):
         self.manual_black = False    # "Show black screen" from the menu
         self.screen_count = 1
         self.go_keys = ("SPACE",)
+        self.show_device = ""        # sound device names (PortAudio's): "" = system default
+        self.audition_device = ""
         self.mode = default_mode()   # "native" or "embedded" (see the top of this file)
         self.screens: dict[int, _Screen] = {}
         self._timer = QTimer(self)
@@ -710,6 +751,16 @@ class VideoOutput(QObject):
                     s.close()             # reopens with the new placement next time
                 elif not keep_black and not self.manual_black:
                     s.hide_black()
+
+    def set_audio_devices(self, show: str, audition: str) -> None:
+        """Where video soundtracks play: `show` for the screens, `audition`
+        for the ▶ Play preview window. Takes effect at once."""
+        if (show, audition) == (self.show_device, self.audition_device):
+            return
+        self.show_device, self.audition_device = show, audition
+        for s in self.screens.values():
+            if not s.dead:
+                s.apply_audio_device()
 
     def _screen(self, index: int) -> _Screen:
         if index not in self.screens:

@@ -42,6 +42,24 @@ def get_sd():
     return _SD
 
 
+def rescan_devices() -> bool:
+    """Ask PortAudio for the device list again.
+
+    PortAudio reads the list once, when it starts, so an interface plugged in
+    later (or AirPods that connect) is not offered and a saved one that was
+    off at start-up is not found. Restarting PortAudio is only allowed with
+    every stream closed: stop the engines first. Returns False if it failed."""
+    sd = get_sd()
+    if sd is None:
+        return False
+    try:
+        sd._terminate()
+        sd._initialize()
+        return True
+    except Exception:
+        return False
+
+
 def db_to_gain(db: float) -> float:
     if db <= -60.0:
         return 0.0
@@ -62,6 +80,23 @@ def fade_curve(x: np.ndarray) -> np.ndarray:
 
 
 _serial = itertools.count(1)
+
+
+def _close_stream(stream) -> None:
+    """Stop and close a PortAudio stream. Each step on its own: when the
+    device is gone (macOS raises on stop), close must still run, or the
+    stream and its device stay open until the app quits."""
+    if stream is None:
+        return
+    try:
+        if not stream.stopped:
+            stream.abort()       # stop() waits for the buffers to play: it can hang on a lost device
+    except Exception:
+        pass
+    try:
+        stream.close()
+    except Exception:
+        pass
 
 
 @dataclass
@@ -277,6 +312,7 @@ class AudioEngine:
         self.device_name = ""
         self.peak = np.zeros(channels, dtype=np.float32)   # for the meter
         self.underruns = 0
+        self.last_callback = time.monotonic()    # the sound card asked for audio (stall check)
         self._cmds: queue.SimpleQueue = queue.SimpleQueue()
         self._voices: list[Voice] = []
         self._status: dict[str, VoiceStatus] = {}
@@ -297,16 +333,21 @@ class AudioEngine:
             return
         wanted = self.channels
         for channels in ([wanted, 2] if wanted > 2 else [wanted]):
+            stream = None
             try:
-                self._stream = sd.OutputStream(
+                stream = sd.OutputStream(
                     samplerate=self.rate, blocksize=self.blocksize,
                     device=self.device, channels=channels, dtype="float32",
                     # big buffers ask the driver for its "safe" latency too
                     latency="low" if self.blocksize <= 512 else "high",
                     callback=self._callback)
-                self._stream.start()
-                dev = sd.query_devices(self._stream.device)
-                self.device_name = dev["name"]
+                self.last_callback = time.monotonic()
+                stream.start()
+                self._stream = stream
+                try:
+                    self.device_name = sd.query_devices(stream.device)["name"]
+                except Exception:
+                    self.device_name = "the audio output"
                 self.channels = channels
                 self.peak = np.zeros(channels, dtype=np.float32)
                 if channels != wanted:
@@ -314,28 +355,46 @@ class AudioEngine:
                                     f"so only outputs 1+2 are in use.")
                 return
             except Exception as exc:
+                # Close what was opened: a stream left behind keeps the
+                # device (and on macOS its CoreAudio I/O thread) busy.
                 self._stream = None
+                _close_stream(stream)
                 self.error = f"Could not open the audio output: {exc}"
         self._start_clock()
 
     def stop(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+        stream, self._stream = self._stream, None
+        _close_stream(stream)
         self._clock_run = False
         if self._clock is not None:
             self._clock.join(timeout=1.0)
             self._clock = None
         self._voices.clear()
         self._status = {}
+        while True:              # commands nobody will run: they hold voices (and files)
+            try:
+                self._cmds.get_nowait()
+            except queue.Empty:
+                break
 
     @property
     def silent(self) -> bool:
         return self._stream is None
+
+    @property
+    def stalled(self) -> bool:
+        """The sound card stopped asking for audio (unplugged, switched off,
+        or taken by another app). Cues then look like they play but nothing
+        is heard, so the window says so."""
+        if self._stream is None:
+            return False
+        try:
+            if not self._stream.active:
+                return True
+        except Exception:
+            return True
+        period = self.blocksize / self.rate
+        return time.monotonic() - self.last_callback > max(1.5, 20 * period)
 
     def _start_clock(self) -> None:
         """No sound card: keep time so cues still 'play' (silently)."""
@@ -427,6 +486,7 @@ class AudioEngine:
     # ------------------------------------------------------------ callback
 
     def _callback(self, outdata, frames, time_info, status) -> None:
+        self.last_callback = time.monotonic()
         if status and getattr(status, "output_underflow", False):
             self.underruns += 1
         voices = self._voices
