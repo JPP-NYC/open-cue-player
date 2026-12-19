@@ -246,6 +246,97 @@ def test_fade_to_level():
     print("ok  fade a playing cue to a level (smooth, in dB), to silence, and back")
 
 
+def test_pause_resume():
+    p = tone(str(TMP / "dcpause.wav"), seconds=4.0, rate=RATE, channels=2, amp=0.5)
+    a = media.load_audio(p, RATE)
+    e = AudioEngine(rate=RATE, blocksize=480)
+    e.play("a", a, 0.0, None, 0.0, 0.0, 0.0)
+    e.play("late", a, 0.0, None, 0.0, 0.0, 0.0, delay=1.0)    # still waiting out its delay
+    run(e, 0.5)
+    e.pause_all(0.2)
+    out = run(e, 0.4)[:, 0]
+    assert np.all(np.diff(out) <= 1e-7) and out[0] > 0.45      # smooth fade down...
+    assert np.all(out[int(0.21 * RATE):] == 0.0)               # ...then silent
+    st = e.status()
+    assert st["a"].paused and e.is_paused("a") and st["late"].paused
+    held_at, late_wait = st["a"].elapsed, st["late"].elapsed
+    assert 0.6 < held_at < 0.75, held_at                       # 0.5 s + part of the fade
+    run(e, 0.5)                                                # time passes, nothing moves
+    assert e.status()["a"].elapsed == held_at and e.status()["late"].elapsed == late_wait
+
+    e.play("go", a, 0.0, None, -6.0, 0.0, 0.0)                 # GO while paused: plays
+    out = run(e, 0.1)[:, 0]
+    assert abs(out[-1] - 0.5 * 10 ** (-6 / 20)) < 1e-3 and not e.status()["go"].paused
+    e.stop_cue("go", 0.0)
+    run(e, 0.05)
+
+    e.resume_all(0.2)
+    out = run(e, 0.4)[:, 0]
+    assert np.all(np.diff(out[: int(0.2 * RATE)]) >= -1e-7)    # fades back in
+    assert abs(out[-1] - 0.5) < 1e-3
+    st = e.status()
+    assert not st["a"].paused and abs(st["a"].elapsed - (held_at + 0.4)) < 0.02
+    assert abs(st["late"].elapsed - (late_wait + 0.4)) < 0.02  # its delay carried on
+
+    e.pause_all(0.0)                                           # no fade: silent at once
+    run(e, 0.05)
+    e.stop_all(1.0)                                            # Esc while paused: gone now
+    run(e, 0.05)
+    assert e.status() == {}
+    print("ok  Pause: fade out and hold (delays too), GO still plays, resume where it was, Esc")
+
+
+def test_video_pause_logic():
+    try:
+        from opencue import video
+    except ImportError as e:       # a build machine without Qt's graphics libraries
+        print(f"skip video pause check ({e})")
+        return
+
+    class FakePlayer:                                          # what _Screen touches in mpv
+        def __init__(self):
+            self.pause, self.volume, self.time_pos, self.duration = False, 100.0, 5.0, 60.0
+            self.idle_active = False
+            self.contrast = self.saturation = self.brightness = 0
+
+    class Owner:
+        keep_black = manual_black = False
+
+    clock = [100.0]
+    real = video.time.monotonic
+    video.time.monotonic = lambda: clock[0]
+    try:
+        s = video._Screen(Owner(), 0)
+        s.player = FakePlayer()
+        s.cue = dict(id="v", start=0.0, end=None, fade_in=0.0, fade_out=0.0, gain=1.0, still=False,
+                     t0=99.0, stop=None, loaded=True, t_go=99.0)
+        s.tick(clock[0])
+        assert abs(s.player.volume - 100.0) < 1e-6
+        assert s.pause(0.4) and s.is_paused() and not s.pause(0.4)
+        clock[0] += 0.2
+        s.tick(clock[0])
+        assert 0 < s.player.volume < 100 and not s.player.pause      # sound fading, still running
+        assert s.player.contrast == 0                                # the picture doesn't dim
+        clock[0] += 0.3
+        s.tick(clock[0])
+        assert s.player.volume == 0.0 and s.player.pause is True      # silent, frame frozen
+        s.resume(0.4)
+        assert s.player.pause is False and s.is_paused() is False
+        clock[0] += 0.2
+        s.tick(clock[0])
+        assert 0 < s.player.volume < 100
+        clock[0] += 0.3
+        s.tick(clock[0])
+        assert abs(s.player.volume - 100.0) < 1e-6 and "pause" not in s.cue
+        s.pause(0.0)                                                 # no fade: frozen at once
+        assert s.player.pause is True
+        s.stop(0.0)                                                  # Esc while paused
+        assert s.cue is None and s.player.pause is False
+    finally:
+        video.time.monotonic = real
+    print("ok  Video pause: sound fades, picture freezes, resume fades back in, stop while paused")
+
+
 def test_show_roundtrip():
     src = tone(str(TMP / "walkin.wav"), seconds=1.0)
     show = Show()

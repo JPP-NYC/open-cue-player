@@ -30,6 +30,7 @@ _DARK = dict(
     sb_bg="#3a3416", sb_fg="#fff3c4", wait_bg="#2a3240", wait_fg="#e8ebf1",
     aud_bg="#3b2a55", aud_fg="#f0e6ff",
     go_bg="#1f7a3e", go_fg="#ffffff", go_line="", stop_bg="#b3261e", stop_fg="#ffffff", stop_line="",
+    pause_bg="#2f3540", pause_fg="#ffffff", pause_line="#4a5262", resume_bg="#f0a04b", resume_fg="#1a1206",
     banner_bg="#7f1d1d", banner_fg="#ffffff", chip_bg="#c2410c", chip_fg="#ffffff",
     badge_err="#b71c1c", badge_warn="#8a6d00", badge_fg="#ffffff",
     now_bg="#132a45", now_line="#4c8fd6", now_text="#ffffff", now_cap="#8cc8ff", now_num="#b9d3ee",
@@ -57,6 +58,7 @@ _BOOTH = dict(
     aud_bg="#2a1418", aud_fg="#e8a0a0",
     go_bg="#14291a", go_fg="#8fd69c", go_line="#3f8a4f", stop_bg="#2e1010", stop_fg="#ff9a8a",
     stop_line="#a3352b",
+    pause_bg="#1a1410", pause_fg="#d9a066", pause_line="#6b4a26", resume_bg="#3d2a12", resume_fg="#ffc37a",
     banner_bg="#2e1010", banner_fg="#ff9a8a", chip_bg="#3d2a12", chip_fg="#ffc37a",
     badge_err="#5a1a14", badge_warn="#3d2a12", badge_fg="#ffc37a",
     now_bg="#17110b", now_line="#6b4a26", now_text="#ffc37a", now_cap="#ffc37a", now_num="#a07a52",
@@ -83,6 +85,7 @@ _CONTRAST = dict(
     sb_bg="#ffd400", sb_fg="#000000", wait_bg="#333333", wait_fg="#ffffff",
     aud_bg="#c58aff", aud_fg="#000000",
     go_bg="#3ddc84", go_fg="#000000", go_line="", stop_bg="#ff5c5c", stop_fg="#000000", stop_line="",
+    pause_bg="#000000", pause_fg="#ffffff", pause_line="#ffffff", resume_bg="#ff9e1b", resume_fg="#000000",
     banner_bg="#b00020", banner_fg="#ffffff", chip_bg="#ff9e1b", chip_fg="#000000",
     badge_err="#ff5c5c", badge_warn="#ffd400", badge_fg="#000000",
     now_bg="#00e5ff", now_line="#00e5ff", now_text="#000000", now_cap="#000000", now_num="#000000",
@@ -284,6 +287,9 @@ def stylesheet() -> str:
     stop_line = f"{bw}px solid {h['stop_line']}" if "stop_line" in h else "0"
     go_down = col("go_bg").darker(135).name()
     stop_down = col("stop_bg").darker(135).name()
+    pause_line = f"{bw}px solid {h['pause_line']}" if "pause_line" in h else "0"
+    pause_down = col("pause_bg").darker(135).name()
+    resume_down = col("resume_bg").darker(135).name()
     img = _images()
     tick = img["tick"]
     sw = px(16)
@@ -374,6 +380,13 @@ QPushButton#stopBtn {{ background:{h['stop_bg']}; border:{stop_line}; border-rad
 QPushButton#stopBtn:hover {{ background:{h['stop_bg']}; }}
 QPushButton#stopBtn:pressed {{ background:{stop_down}; }}
 QPushButton#stopBtn QLabel {{ color:{h['stop_fg']}; background:transparent; }}
+QPushButton#pauseBtn {{ background:{h['pause_bg']}; border:{pause_line}; border-radius:8px; padding:0; }}
+QPushButton#pauseBtn:hover {{ background:{h['pause_bg']}; }}
+QPushButton#pauseBtn:pressed {{ background:{pause_down}; }}
+QPushButton#pauseBtn QLabel {{ color:{h['pause_fg']}; background:transparent; }}
+QPushButton#pauseBtn[paused="true"] {{ background:{h['resume_bg']}; }}
+QPushButton#pauseBtn[paused="true"]:pressed {{ background:{resume_down}; }}
+QPushButton#pauseBtn[paused="true"] QLabel {{ color:{h['resume_fg']}; }}
 QFrame#nowBox {{ background:{h['now_bg']}; border:{bb}px solid {h['now_line']}; border-radius:8px; }}
 QFrame#nowBox QLabel {{ color:{h['now_text']}; background:transparent; }}
 QFrame#nowBox QLabel#nowCap {{ color:{h['now_cap']}; }}

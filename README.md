@@ -12,7 +12,18 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## New in 0.16: Auto level
+## New in 0.16: Pause, and Auto level
+
+- **PAUSE** (the button next to STOP, or the **P** key): everything playing
+  fades out quickly and holds its place. The button turns into **RESUME**;
+  P again fades it all back in from the same spot.
+  - The fade is set in File ▸ Settings ▸ Pause fade (0.5 s by default, 0 for
+    an instant cut).
+  - Everything waits: audio, video (the picture freezes, its sound fades),
+    cues still in their delay, groups, playlists and auto-follow (↓).
+  - GO still works while paused: the next cue plays, the paused ones stay
+    paused until you resume. Esc stops everything, paused cues included.
+  - Works in Show Mode, from a video window, and in Show ▸ Pause.
 
 - **Auto level** (Show ▸ Auto Level): one switch, and every audio cue plays at
   the same loudness. No more riding the fader between a loud modern track and
@@ -509,6 +520,8 @@ networks if you use OSC.
   default) while the cue marked ▶ starts.
 - **Stop:** **Esc** fades everything out (1 s by default).
   **Esc twice** stops instantly.
+- **Pause:** **P** (or PAUSE) fades out and holds everything; **P** again
+  resumes from the same spot.
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
@@ -557,6 +570,8 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Buffer size:** 512 is a good start. If you hear crackles, use 1024.
 - **Fade & GO fade:** how long Shift+Space takes to fade out what's
   playing (2 s).
+- **Pause fade:** how long P takes to fade out what's playing before it holds,
+  and to bring it back (0.5 s).
 - **Double-GO protection:** a second Space within 0.3 s is ignored.
 - **Keep a black screen up between video cues:** off by default (the video
   window closes). Turn it on when a projector is in the room.
@@ -576,7 +591,7 @@ Press **F1** in the app for all keyboard shortcuts.
   version needs macOS 15 and an Apple silicon Mac. Running from the source
   code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
   by hand; the downloads are easier.
-- Coming next: pause / resume, multiple cue lists.
+- Coming next: multiple cue lists.
 
 ## Reporting problems
 

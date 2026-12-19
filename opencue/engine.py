@@ -70,6 +70,7 @@ class VoiceStatus:
     elapsed: float       # seconds since the trimmed start
     length: float        # trimmed length in seconds
     stopping: bool
+    paused: bool = False  # held by Pause (or fading out into the pause)
 
 
 class Voice:
@@ -77,7 +78,8 @@ class Voice:
                  "level", "target", "fade_in", "fade_out", "outs",
                  "declick_left", "declick_total", "wait",
                  "ramp_from", "ramp_to", "ramp_left", "ramp_total",
-                 "stop_left", "stop_total", "done")
+                 "stop_left", "stop_total", "done",
+                 "pause_x", "pause_step", "held")
 
     def __init__(self, cue_id, asset: AudioAsset, start_s, end_s,
                  level_db, fade_in_s, fade_out_s, outs=(0, 1), from_s=None,
@@ -112,9 +114,40 @@ class Voice:
         self.stop_left = -1          # -1 = not stopping
         self.stop_total = 0
         self.done = False
+        self.pause_x = 1.0           # Pause: 1 = full level, 0 = silent (shaped by fade_curve)
+        self.pause_step = 0.0        # per frame: < 0 fading into the pause, > 0 coming back
+        self.held = False            # paused: the position (and any delay) stands still
+
+    def pause(self, frames: int) -> None:
+        """Fade out over `frames`, then hold the position until resume()."""
+        if self.done or self.held:
+            return
+        if self.wait > 0 or frames <= 0:      # not started yet (silent), or no fade
+            self.held = True
+            self.pause_step = 0.0
+            if self.wait <= 0:
+                self.pause_x = 0.0
+            return
+        self.pause_step = -1.0 / frames
+
+    def resume(self, frames: int) -> None:
+        """Carry on from where it was held, fading back in over `frames`."""
+        if self.done or not (self.held or self.pause_step < 0):
+            return
+        self.held = False
+        if self.pause_x < 1.0:
+            self.pause_step = 1.0 / max(1, frames) if frames > 0 else 0.0
+            if frames <= 0:
+                self.pause_x = 1.0
+        else:
+            self.pause_step = 0.0
+
+    @property
+    def paused(self) -> bool:
+        return self.held or self.pause_step < 0
 
     def begin_stop(self, frames: int) -> None:
-        if frames <= 0 or self.wait > 0:      # not started yet: just cancel it
+        if frames <= 0 or self.wait > 0 or self.held:   # not started yet, or paused (silent)
             self.done = True
             return
         if self.stop_left >= 0:
@@ -129,7 +162,7 @@ class Voice:
         self.stop_total = frames
 
     def render(self, out: np.ndarray, n: int) -> None:
-        if self.done:
+        if self.done or self.held:
             return
         if self.wait > 0:                     # still in its delay: start partway into the block
             skip = min(n, self.wait)
@@ -142,6 +175,8 @@ class Voice:
         m = min(n, self.end - p0)
         if self.stop_left >= 0:
             m = min(m, self.stop_left)
+        if self.pause_step < 0:               # fading into the pause: stop where it reaches 0
+            m = min(m, max(1, int(np.ceil(self.pause_x / -self.pause_step))))
         if m <= 0:
             self.done = True
             return
@@ -188,6 +223,20 @@ class Voice:
             ramp = np.clip((done_so_far + np.arange(m, dtype=np.float64)) / self.declick_total, 0.0, 1.0)
             g = ramp * (self.level if g is None else g)
             self.declick_left = max(0, self.declick_left - m)
+        if self.pause_step != 0.0:            # Pause / resume fade
+            xs = np.clip(self.pause_x + self.pause_step * (1 + np.arange(m, dtype=np.float64)),
+                         0.0, 1.0)
+            g = fade_curve(xs) * (self.level if g is None else g)
+            self.pause_x = float(xs[-1])
+            if self.pause_step < 0 and self.pause_x <= 0.0:
+                self.pause_step = 0.0
+                self.held = True
+                if self.stop_left >= 0:       # was fading out anyway: it ends here
+                    self.done = True
+            elif self.pause_step > 0 and self.pause_x >= 1.0:
+                self.pause_step = 0.0
+        elif self.pause_x < 1.0:              # (resumed with no fade time)
+            g = fade_curve(np.full(m, self.pause_x)) * (self.level if g is None else g)
 
         # Route: a stereo pair gets left/right, a single output gets the mono sum.
         if len(self.outs) == 2:
@@ -211,7 +260,7 @@ class Voice:
         r = self.asset.rate
         # elapsed is negative while the cue is still waiting out its delay
         return VoiceStatus(self.cue_id, (self.pos - self.start - self.wait) / r,
-                           (self.end - self.start) / r, self.stop_left >= 0)
+                           (self.end - self.start) / r, self.stop_left >= 0, self.paused)
 
 
 class AudioEngine:
@@ -348,6 +397,19 @@ class AudioEngine:
     def set_level(self, cue_id: str, level_db: float) -> None:
         self._cmds.put(("level", cue_id, db_to_gain(level_db)))
 
+    def pause_all(self, fade: float = 0.0) -> None:
+        """Pause: everything playing (or waiting out a delay) fades out and holds
+        its place.  Cues started after this keep playing."""
+        self._cmds.put(("pause", int(max(0.0, fade) * self.rate)))
+
+    def resume_all(self, fade: float = 0.0) -> None:
+        """Carry on with every paused cue, fading back in."""
+        self._cmds.put(("resume", int(max(0.0, fade) * self.rate)))
+
+    def is_paused(self, cue_id: str) -> bool:
+        st = self._status.get(cue_id)
+        return bool(st and st.paused)
+
     def fade_to(self, cue_id: str, level_db: float, seconds: float) -> None:
         """Fade a playing cue to a new level (a Fade cue)."""
         frames = int(max(0.0, seconds) * self.rate)
@@ -392,6 +454,12 @@ class AudioEngine:
                     if v.cue_id == cmd[1]:
                         v.target = cmd[2]
                         v.ramp_left = 0
+            elif op == "pause":
+                for v in voices:
+                    v.pause(cmd[1])
+            elif op == "resume":
+                for v in voices:
+                    v.resume(cmd[1])
             elif op == "ramp":
                 for v in voices:
                     if v.cue_id == cmd[1]:
