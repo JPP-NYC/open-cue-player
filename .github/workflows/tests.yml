@@ -90,6 +90,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_pause
 
+      - name: Slide to sync
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_slide
+
       - name: Video output
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4
