@@ -3361,7 +3361,11 @@ class MainWindow(QMainWindow):
         if self.engine.started:
             return
         self.statusBar().showMessage("Starting audio…")
-        QApplication.processEvents()
+        # Draw just the status bar. Not QApplication.processEvents(): this runs in
+        # the event loop's first pass, and on macOS pumping events here, before
+        # the app has finished launching, left the window without its menu bar
+        # and deaf to clicks and keys for minutes (it never became the active app).
+        self.statusBar().repaint()
         t0 = time.perf_counter()
         self.engine.device = self._show_device()
         self.engine.start()
