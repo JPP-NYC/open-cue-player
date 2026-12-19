@@ -3103,6 +3103,7 @@ class MainWindow(QMainWindow):
         self._stop_requested: set[str] = set()       # stopped by hand: don't treat as "finished"
         self._fired_at: dict[str, float] = {}        # main-list cue id -> when it was last fired
         self._stop_runs: dict[str, tuple] = {}       # stop cue id -> (start, fade length)
+        self._starting: set[str] = set()             # Start cues firing their target right now
         self._armed: set[str] = set()                # started by GO/auto: ↓ and ⇊ apply
         self._followed: dict[str, float] = {}        # ↓ scheduled: no new ↓ for this cue before…
         self._auto_fired: set[str] = set()           # started by ↓ or ⇊, not by GO itself
@@ -6106,8 +6107,17 @@ class MainWindow(QMainWindow):
                 if target is None or target is cue:
                     self.flash(f"Start cue {cue.number}: there's no cue {target_txt or '(set one)'} "
                                "to start.", error=True)
+                elif cue.id in self._starting:
+                    # Start cues that start each other (3 starts 4, 4 starts 3), with
+                    # no pre-wait between them, would go round forever: stop here.
+                    self.flash(f"Start cue {cue.number}: these Start cues start each other "
+                               "in a circle, so it stopped here.", error=True)
                 else:
-                    self.trigger_cue(target)
+                    self._starting.add(cue.id)
+                    try:
+                        self.trigger_cue(target)
+                    finally:
+                        self._starting.discard(cue.id)
             elif cue.kind == "devamp":
                 fade = 0.0
                 target = self.find_cue(target_txt, numbers_only=True) if target_txt else None

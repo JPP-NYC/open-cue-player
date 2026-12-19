@@ -10,8 +10,15 @@ two pages on the local network, with nothing to install on the other device:
                                           and its notes, the countdown
 
 A PIN can be set: then every page and command needs it (the remote asks for it
-once; the stage display takes it in the address: /stage?pin=1234). The
-"Accept control from" list in Settings applies here too.
+once; the stage display takes it in the address: /stage?pin=1234). PIN_TRIES
+different wrong PINs from one address make it wait PIN_WAIT seconds, so a PIN
+can't be found by trying them all. The "Accept control from" list in Settings
+applies here too.
+
+Commands only come from the remote page: they must carry the CMD_HEADER header.
+A web page from any other site, open on this computer or on a phone on the same
+network, can't send it (the browser would have to ask this server first, and it
+never says yes), so it can't fire cues behind the operator's back.
 
 The server runs in a background thread. It never touches the window: commands
 go through `on_command(name)` (the window hands it a Qt signal, so they run on
@@ -24,10 +31,14 @@ from __future__ import annotations
 import hmac
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 COMMANDS = ("go", "fadego", "stop", "panic", "pause", "next", "prev", "devamp")
+CMD_HEADER = "X-Open-Cue-Remote"   # every command must carry it, set to "1"
+PIN_TRIES = 5                      # different wrong PINs from one address ...
+PIN_WAIT = 30.0                    # ... before it has to wait this many seconds
 
 
 class RemoteServer:
@@ -38,6 +49,9 @@ class RemoteServer:
         self.pin = str(pin or "").strip()
         self.allowed = allowed
         self.state: dict = {}
+        self.pin_wait = PIN_WAIT
+        self._fails: dict[str, tuple[int, str, float]] = {}   # ip -> (wrong PINs, last, wait until)
+        self._fails_lock = threading.Lock()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -47,15 +61,21 @@ class RemoteServer:
                 pass
 
             def _ok_client(self, query) -> bool:
-                if not owner.allowed(self.client_address[0]):
+                ip = self.client_address[0]
+                if not owner.allowed(ip):
                     self._send(403, "text/plain", b"Not allowed from this address "
                                                   b"(File > Settings > Show control).")
                     return False
                 if owner.pin:
+                    if owner._waiting(ip):
+                        self._send(429, "application/json", b'{"error": "wait"}')
+                        return False
                     given = (self.headers.get("X-Pin") or (query.get("pin") or [""])[0]).strip()
                     if not hmac.compare_digest(given.encode(), owner.pin.encode()):
+                        owner._wrong_pin(ip, given)
                         self._send(401, "application/json", b'{"error": "pin"}')
                         return False
+                    owner._right_pin(ip)
                 return True
 
             def _send(self, code: int, ctype: str, body: bytes):
@@ -90,6 +110,9 @@ class RemoteServer:
                 if len(parts) != 2 or parts[0] != "cmd" or parts[1] not in COMMANDS:
                     self._send(404, "text/plain", b"Not found")
                     return
+                if self.headers.get(CMD_HEADER) != "1":     # not from the remote page
+                    self._send(403, "text/plain", b"Commands only come from the remote page.")
+                    return
                 if not self._ok_client(query):
                     return
                 try:
@@ -103,6 +126,27 @@ class RemoteServer:
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="web-remote",
                                        daemon=True)
         self.thread.start()
+
+    def _waiting(self, ip: str) -> bool:
+        with self._fails_lock:
+            return time.monotonic() < self._fails.get(ip, (0, "", 0.0))[2]
+
+    def _wrong_pin(self, ip: str, given: str) -> None:
+        """No PIN, or the same wrong PIN again (a page still polling with an old
+        one), doesn't count; PIN_TRIES different ones make the address wait."""
+        with self._fails_lock:
+            n, last, until = self._fails.get(ip, (0, "", 0.0))
+            if not given or given == last:
+                return
+            n += 1
+            if n >= PIN_TRIES:
+                self._fails[ip] = (0, "", time.monotonic() + self.pin_wait)
+            else:
+                self._fails[ip] = (n, given, until)
+
+    def _right_pin(self, ip: str) -> None:
+        with self._fails_lock:
+            self._fails.pop(ip, None)
 
     def close(self):
         try:
@@ -156,6 +200,7 @@ button { flex: 1; font-size: 1.3em; font-weight: 700; padding: 18px 6px; border-
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const WAIT = "Too many wrong PINs: wait 30 seconds, then try again.";
 let pin = localStorage.getItem("ocp-pin") || "";
 function q() { return pin ? "?pin=" + encodeURIComponent(pin) : ""; }
 function needPin() { $("pinbox").style.display = "block"; }
@@ -165,8 +210,9 @@ $("pinok").addEventListener("click", () => {
 });
 function cmd(name) {
   if (navigator.vibrate) navigator.vibrate(30);
-  fetch("/cmd/" + name + q(), {method: "POST"}).then((r) => {
+  fetch("/cmd/" + name + q(), {method: "POST", headers: {"X-Open-Cue-Remote": "1"}}).then((r) => {
     if (r.status === 401) needPin();
+    else if (r.status === 429) $("msg").textContent = WAIT;
     else if (r.status === 403) $("msg").textContent = "This device isn't allowed to control the show.";
   }).catch(() => { $("msg").textContent = "Can't reach the show computer."; });
 }
@@ -187,6 +233,7 @@ function show(s) {
 function poll() {
   fetch("/state" + q()).then((r) => {
     if (r.status === 401) { needPin(); return null; }
+    if (r.status === 429) { $("msg").textContent = WAIT; return null; }
     if (r.status === 403) { $("msg").textContent = "This device isn't allowed (Settings on the show computer)."; return null; }
     return r.json();
   }).then((s) => { if (s) show(s); }).catch(() => { $("msg").textContent = "Can't reach the show computer."; });
@@ -243,6 +290,7 @@ function show(s) {
 function poll() {
   fetch("/state" + q).then((r) => {
     if (r.status === 401) { $("msg").textContent = "Add ?pin=… to the address (the PIN set on the show computer)."; return null; }
+    if (r.status === 429) { $("msg").textContent = "Too many wrong PINs: wait 30 seconds."; return null; }
     if (r.status === 403) { $("msg").textContent = "This screen isn't allowed (Settings on the show computer)."; return null; }
     return r.json();
   }).then((s) => { if (s) show(s); }).catch(() => { $("msg").textContent = "Can't reach the show computer."; });
