@@ -82,6 +82,14 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_show_tools
 
+      - name: Auto level
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_auto_level
+
+      - name: Pause
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_pause
+
       - name: Video output
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4
