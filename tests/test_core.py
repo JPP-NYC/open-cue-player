@@ -402,6 +402,27 @@ def test_qlab_fades_notes_colors():
     print("ok  QLab import: fade to a level, fade to silence, notes, colors, flags")
 
 
+def test_qlab_memo_wait_start_devamp():
+    from opencue import qlab
+    tone(str(TMP / "vamp.wav"), seconds=0.5)
+    raw = [
+        {"$cls": "AudioCue", "uniqueID": "A", "number": "1", "name": "vamp.wav",
+         "fileTarget": {"relativePath": "vamp.wav"}, "armed": False},
+        {"$cls": "MemoCue", "number": "2", "name": "Standby curtain"},
+        {"$cls": "WaitCue", "number": "3", "duration": 2.5, "continueMode": 2},
+        {"$cls": "StartCue", "number": "4", "cueTargetUniqueID": "A"},
+        {"$cls": "DevampCue", "number": "5", "cueTargetUniqueID": "A"},
+    ]
+    ws = qlab.Workspace(path=TMP / "ws2.qlab5", name="t", version="5", lists=[("Main", raw)])
+    a, memo, wait, start, dv = qlab.convert(ws).show.cues
+    assert a.kind == "audio" and a.armed is False
+    assert (memo.kind, memo.name) == ("memo", "Standby curtain")
+    assert (wait.kind, wait.fade_out, wait.then, wait.name) == ("wait", 2.5, "follow", "Wait 2.5 s")
+    assert (start.kind, start.stop_target) == ("start", "1")
+    assert (dv.kind, dv.stop_target) == ("devamp", "1")
+    print("ok  QLab import: memo, wait, start and devamp cues, and disarmed cues")
+
+
 def test_check_show():
     from opencue.checks import check_show
     wav = tone(str(TMP / "check.wav"), seconds=2.0)

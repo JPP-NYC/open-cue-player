@@ -79,6 +79,17 @@ def fade_curve(x: np.ndarray) -> np.ndarray:
     return x * x
 
 
+def shaped(x: np.ndarray, shape: str) -> np.ndarray:
+    """A cue's own fade in / out shape (Cue.fade_shape), 0..1 in -> 0..1 out."""
+    if shape == "linear":
+        return x
+    if shape == "scurve":
+        return x * x * (3.0 - 2.0 * x)
+    if shape == "equal":
+        return np.sin(x * (np.pi / 2.0))
+    return x * x
+
+
 _serial = itertools.count(1)
 
 
@@ -106,6 +117,7 @@ class VoiceStatus:
     length: float        # trimmed length in seconds
     stopping: bool
     paused: bool = False  # held by Pause (or fading out into the pause)
+    vamping: bool = False  # looping its vamp until a Devamp
 
 
 class Voice:
@@ -114,11 +126,11 @@ class Voice:
                  "declick_left", "declick_total", "wait",
                  "ramp_from", "ramp_to", "ramp_left", "ramp_total",
                  "stop_left", "stop_total", "done",
-                 "pause_x", "pause_step", "held")
+                 "pause_x", "pause_step", "held", "shape", "loop_a", "loop_b")
 
     def __init__(self, cue_id, asset: AudioAsset, start_s, end_s,
                  level_db, fade_in_s, fade_out_s, outs=(0, 1), from_s=None,
-                 delay_s=0.0):
+                 delay_s=0.0, shape="smooth", vamp=None):
         r = asset.rate
         self.serial = next(_serial)
         self.cue_id = cue_id
@@ -152,6 +164,23 @@ class Voice:
         self.pause_x = 1.0           # Pause: 1 = full level, 0 = silent (shaped by fade_curve)
         self.pause_step = 0.0        # per frame: < 0 fading into the pause, > 0 coming back
         self.held = False            # paused: the position (and any delay) stands still
+        self.shape = shape           # fade in / out shape (see shaped())
+        self.loop_a = self.loop_b = -1   # vamp: from loop_b back to loop_a, until devamp()
+        if vamp is not None:
+            a = max(self.start, int(vamp[0] * r))
+            b = min(self.end - 1, int(vamp[1] * r))
+            if b - a >= int(0.05 * r):
+                self.loop_a, self.loop_b = a, b
+                if self.pos >= b:          # started past the loop: it doesn't vamp
+                    self.loop_a = self.loop_b = -1
+
+    @property
+    def vamping(self) -> bool:
+        return self.loop_b > 0
+
+    def devamp(self) -> None:
+        """Stop looping: at the end of this pass it plays on to its end."""
+        self.loop_a = self.loop_b = -1
 
     def pause(self, frames: int) -> None:
         """Fade out over `frames`, then hold the position until resume()."""
@@ -206,6 +235,17 @@ class Voice:
                 return
             out = out[skip:]
             n -= skip
+        if self.loop_b <= 0:
+            self._render(out, n)
+            return
+        while n > 0 and not (self.done or self.held):   # vamp: wrap at the loop's end
+            m = n if self.loop_b <= 0 or self.pos >= self.loop_b else min(n, self.loop_b - self.pos)
+            self._render(out, m)
+            out, n = out[m:], n - m
+            if self.loop_b > 0 and self.pos >= self.loop_b and not self.done:
+                self.pos = self.loop_a
+
+    def _render(self, out: np.ndarray, n: int) -> None:
         p0 = self.pos
         m = min(n, self.end - p0)
         if self.stop_left >= 0:
@@ -239,12 +279,12 @@ class Voice:
         idx = None
         if self.fade_in and p0 < self.start + self.fade_in:
             idx = np.arange(p0, p0 + m, dtype=np.float64)
-            ramp = fade_curve(np.clip((idx - self.start) / self.fade_in, 0.0, 1.0))
+            ramp = shaped(np.clip((idx - self.start) / self.fade_in, 0.0, 1.0), self.shape)
             g = ramp * (self.level if g is None else g)
         if self.fade_out and p0 + m > self.end - self.fade_out:
             if idx is None:
                 idx = np.arange(p0, p0 + m, dtype=np.float64)
-            ramp = fade_curve(np.clip((self.end - idx) / self.fade_out, 0.0, 1.0))
+            ramp = shaped(np.clip((self.end - idx) / self.fade_out, 0.0, 1.0), self.shape)
             g = ramp * (self.level if g is None else g)
         if self.stop_left >= 0:
             left = self.stop_left - np.arange(m, dtype=np.float64)
@@ -295,7 +335,8 @@ class Voice:
         r = self.asset.rate
         # elapsed is negative while the cue is still waiting out its delay
         return VoiceStatus(self.cue_id, (self.pos - self.start - self.wait) / r,
-                           (self.end - self.start) / r, self.stop_left >= 0, self.paused)
+                           (self.end - self.start) / r, self.stop_left >= 0, self.paused,
+                           self.loop_b > 0)
 
 
 class AudioEngine:
@@ -422,7 +463,7 @@ class AudioEngine:
     def play(self, cue_id: str, asset: AudioAsset, start: float, end: float | None,
              level_db: float, fade_in: float, fade_out: float,
              outs=(0, 1), from_pos: float | None = None, delay: float = 0.0,
-             restart: bool = True) -> bool:
+             restart: bool = True, shape: str = "smooth", vamp=None) -> bool:
         """Start a cue (after `delay` seconds, timed to the sample).
         Returns False if its outputs don't exist on this device (it then
         plays on outputs 1+2 instead)."""
@@ -434,7 +475,7 @@ class AudioEngine:
         first = from_pos if from_pos is not None and from_pos > start else start
         asset.pretouch(int(first * asset.rate))
         voice = Voice(cue_id, asset, start, end, level_db, fade_in, fade_out,
-                      outs=outs, from_s=from_pos, delay_s=delay)
+                      outs=outs, from_s=from_pos, delay_s=delay, shape=shape, vamp=vamp)
         self.last_serial = voice.serial
         if restart:   # GO on a playing cue: quick fade of the old one
             self._cmds.put(("stop", cue_id, int(0.03 * self.rate)))
@@ -464,6 +505,15 @@ class AudioEngine:
     def resume_all(self, fade: float = 0.0) -> None:
         """Carry on with every paused cue, fading back in."""
         self._cmds.put(("resume", int(max(0.0, fade) * self.rate)))
+
+    def devamp(self, cue_id: str | None = None) -> None:
+        """A Devamp cue: the cue (None = every cue) stops looping its vamp and
+        plays on to its end."""
+        self._cmds.put(("devamp", cue_id))
+
+    def is_vamping(self, cue_id: str) -> bool:
+        st = self._status.get(cue_id)
+        return bool(st and st.vamping)
 
     def is_paused(self, cue_id: str) -> bool:
         st = self._status.get(cue_id)
@@ -520,6 +570,10 @@ class AudioEngine:
             elif op == "resume":
                 for v in voices:
                     v.resume(cmd[1])
+            elif op == "devamp":
+                for v in voices:
+                    if cmd[1] is None or v.cue_id == cmd[1]:
+                        v.devamp()
             elif op == "ramp":
                 for v in voices:
                     if v.cue_id == cmd[1]:

@@ -114,6 +114,7 @@ class WaveformView(QWidget):
         self.play_pos: float | None = None
         self.cursor: float | None = None      # listening point
         self.markers: list[dict] = []         # [{"t": seconds in the file, "name": ""}]
+        self.vamp: tuple | None = None        # (from, to): the vamp loop, drawn as a band
         self.message = "Select an audio cue to see its waveform"
         self._drag: str | None = None
         self._press: QPointF | None = None
@@ -259,6 +260,11 @@ class WaveformView(QWidget):
 
     def set_cursor(self, t: float | None) -> None:
         self.cursor = t
+        self.update()
+
+    def set_vamp(self, t0: float | None, t1: float | None) -> None:
+        """Show the vamp loop (from t0 back from t1) as a band; None hides it."""
+        self.vamp = (t0, t1) if t0 is not None and t1 is not None and t1 > t0 else None
         self.update()
 
     def set_markers(self, markers: list) -> None:
@@ -545,6 +551,18 @@ class WaveformView(QWidget):
             c = h[name]
             p.drawRect(QRectF(c.x() - 5, c.y() - 5, 10, 10))
 
+        vamp = self.vamp
+        if vamp is not None:                 # the vamp loop: a band with ⟲ at its top
+            x0, x1 = self._x(vamp[0]), self._x(vamp[1])
+            band = QColor(theme.col("marker"))
+            band.setAlpha(45)
+            p.fillRect(QRectF(x0, a.top(), x1 - x0, a.height()), band)
+            p.setPen(QPen(theme.col("marker"), 1.0, Qt.DashLine))
+            p.drawLine(QPointF(x0, a.top()), QPointF(x0, a.bottom()))
+            p.drawLine(QPointF(x1, a.top()), QPointF(x1, a.bottom()))
+            p.setPen(theme.col("marker"))
+            p.setFont(f)
+            p.drawText(QRectF(x0, a.bottom() - 16, max(30.0, x1 - x0), 16), Qt.AlignCenter, "⟲ vamp")
         self._paint_markers(p, a, f)
 
         # listening point
@@ -787,6 +805,7 @@ class PlayingStrip(QWidget):
         self.length: float | None = None
         self.stopping = False
         self.more = 0
+        self.vamping = False
         self._pix: QPixmap | None = None
         self._pix_key = None
         self.restyle()
@@ -814,7 +833,9 @@ class PlayingStrip(QWidget):
         self.markers, self.normalize, self.pinned = list(markers), normalize, pinned
         self.update()
 
-    def set_progress(self, elapsed: float, length: float | None, stopping: bool, more: int) -> None:
+    def set_progress(self, elapsed: float, length: float | None, stopping: bool, more: int,
+                     vamping: bool = False) -> None:
+        self.vamping = vamping
         self.elapsed, self.length, self.stopping, self.more = elapsed, length, stopping, more
         self.update()
 
@@ -844,7 +865,9 @@ class PlayingStrip(QWidget):
             return
 
         # the time left, big, on the right (orange while it fades out)
-        if self.length:
+        if self.vamping:                       # looping until a Devamp: no time left to count
+            t = "⟲ vamp"
+        elif self.length:
             t = "−" + fmt_time(max(0.0, self.length - self.elapsed)).split(".")[0]
         else:
             t = fmt_time(self.elapsed).split(".")[0]

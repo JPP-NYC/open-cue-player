@@ -163,3 +163,34 @@ def describe_midi(params: dict) -> str:
         what = f" cue {lst + '/' if lst else ''}{cue}" if cue else (f" list {lst}" if lst else "")
         return f"MSC {m[4:].upper()}{what} (device {params.get('dev', 1)})"
     return f"MIDI {params.get('hex', '').strip() or 'bytes'}"
+
+
+def parse_allow(text: str) -> tuple[list, list]:
+    """'192.168.1.20, 10.0.0.0/24' -> (networks, bad entries). Commas, spaces or
+    new lines between entries."""
+    import ipaddress
+    nets, bad = [], []
+    for part in str(text or "").replace(",", " ").split():
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            bad.append(part)
+    return nets, bad
+
+
+def ip_allowed(ip: str, allow_text: str) -> bool:
+    """May this address control the show (OSC in, web remote)? An empty list lets
+    everyone in; this computer itself (127.0.0.1, ::1) is always allowed."""
+    import ipaddress
+    nets, bad = parse_allow(allow_text)
+    if not nets and not bad:
+        return True
+    try:
+        addr = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        addr = addr.ipv4_mapped
+    return any(addr.version == n.version and addr in n for n in nets)
