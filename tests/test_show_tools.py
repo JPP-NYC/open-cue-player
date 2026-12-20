@@ -67,7 +67,9 @@ def main():
         return until is None
 
     def voice(cid, engine=None):
-        return next((v for v in list((engine or w.engine)._voices) if v.cue_id == cid), None)
+        # (a voice a GO or STOP stopped waits silently for UNDO: not this cue's sound)
+        return next((v for v in list((engine or w.engine)._voices)
+                     if v.cue_id == cid and v.parked is None), None)
 
     def quiet():
         w.panic()

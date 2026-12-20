@@ -110,6 +110,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_fade_others
 
+      - name: UNDO (take back the last GO or STOP)
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_undo_go ../scratch/white.mp4
+
       - name: Video output
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4
