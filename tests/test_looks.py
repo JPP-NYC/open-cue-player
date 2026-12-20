@@ -18,7 +18,7 @@ os.environ["OPENCUE_SETTINGS"] = str(TMP / "settings.ini")   # never the real pr
 
 import numpy as np                                    # noqa: E402
 import soundfile as sf                                # noqa: E402
-from PySide6.QtGui import QPalette                    # noqa: E402
+from PySide6.QtGui import QAction, QPalette           # noqa: E402
 from PySide6.QtWidgets import QApplication            # noqa: E402
 
 from opencue import theme                             # noqa: E402
@@ -66,6 +66,9 @@ def main():
     s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     assert s.look == "dark" and s.text_scale == 100
     w = MainWindow(s)
+    # Settings stays in File on a Mac too (Qt would move it to the app menu),
+    # so "File ▸ Settings" in messages and the README is right everywhere.
+    assert w.a_settings.menuRole() == QAction.MenuRole.NoRole
     app.installEventFilter(KeyFilter(w))
     w.resize(1300, 900)
     w.show()

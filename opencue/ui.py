@@ -3634,6 +3634,10 @@ class MainWindow(QMainWindow):
         self.a_findmedia = act(m, "Find Missing Media…", lambda: self.find_missing_media())
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
+        # Keep Settings in the File menu on a Mac too: by default Qt moves it to the
+        # application menu (as "Preferences…"), but the app's messages and the README
+        # all say File ▸ Settings. Cmd+, still opens it.
+        self.a_settings.setMenuRole(QAction.MenuRole.NoRole)
         self.a_reconnect = act(m, "Reconnect Audio Output", self.reconnect_audio)
         self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
                                     "started) and reopens the outputs chosen in Settings")
