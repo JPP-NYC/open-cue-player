@@ -659,6 +659,14 @@ networks if you use OSC.
   **Esc twice** stops instantly.
 - **Pause:** **P** (or PAUSE) fades out and holds everything; **P** again
   resumes from the same spot.
+- **NOW PLAYING** splits what is playing into a **VIDEO** lane (one row per
+  screen) and an **AUDIO** lane (one row per cue, oldest first). The big
+  waveform strip leads the lane of its cue. Each row has its own buttons:
+  **Pause** (it holds its place; ▶ carries on), **↘ Fade** (fades it out over
+  the Fade & GO time) and **■ Stop** (the Stop fade; Alt+click stops at once).
+  A cue paused on its own stays paused when the big PAUSE / RESUME is used.
+  More than three cues in a lane fold into "+ N more" (hover it for the list).
+  Click a row to select its cue in the list.
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.

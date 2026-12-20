@@ -501,11 +501,20 @@ class AudioEngine:
     def pause_all(self, fade: float = 0.0) -> None:
         """Pause: everything playing (or waiting out a delay) fades out and holds
         its place.  Cues started after this keep playing."""
-        self._cmds.put(("pause", int(max(0.0, fade) * self.rate)))
+        self._cmds.put(("pause", int(max(0.0, fade) * self.rate), None))
 
-    def resume_all(self, fade: float = 0.0) -> None:
-        """Carry on with every paused cue, fading back in."""
-        self._cmds.put(("resume", int(max(0.0, fade) * self.rate)))
+    def resume_all(self, fade: float = 0.0, keep=()) -> None:
+        """Carry on with every paused cue, fading back in; cues in `keep` (paused
+        one by one) stay paused."""
+        self._cmds.put(("resume", int(max(0.0, fade) * self.rate), None, frozenset(keep)))
+
+    def pause_cue(self, cue_id: str, fade: float = 0.0) -> None:
+        """Pause one cue: it fades out and holds its place; the rest play on."""
+        self._cmds.put(("pause", int(max(0.0, fade) * self.rate), cue_id))
+
+    def resume_cue(self, cue_id: str, fade: float = 0.0) -> None:
+        """Carry on with one paused cue, fading back in."""
+        self._cmds.put(("resume", int(max(0.0, fade) * self.rate), cue_id, frozenset()))
 
     def devamp(self, cue_id: str | None = None) -> None:
         """A Devamp cue: the cue (None = every cue) stops looping its vamp and
@@ -567,10 +576,12 @@ class AudioEngine:
                         v.ramp_left = 0
             elif op == "pause":
                 for v in voices:
-                    v.pause(cmd[1])
+                    if cmd[2] is None or v.cue_id == cmd[2]:
+                        v.pause(cmd[1])
             elif op == "resume":
                 for v in voices:
-                    v.resume(cmd[1])
+                    if (cmd[2] is None or v.cue_id == cmd[2]) and v.cue_id not in cmd[3]:
+                        v.resume(cmd[1])
             elif op == "devamp":
                 for v in voices:
                     if cmd[1] is None or v.cue_id == cmd[1]:

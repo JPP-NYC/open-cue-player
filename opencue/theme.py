@@ -34,7 +34,7 @@ _DARK = dict(
     banner_bg="#7f1d1d", banner_fg="#ffffff", chip_bg="#c2410c", chip_fg="#ffffff",
     badge_err="#b71c1c", badge_warn="#8a6d00", badge_fg="#ffffff",
     now_bg="#132a45", now_line="#4c8fd6", now_text="#ffffff", now_cap="#8cc8ff", now_num="#b9d3ee",
-    now_track="#0c1b2c", now_fill="#8cc8ff", now_fading="#f0a04b", now_play="#ff6b6b",
+    now_track="#0c1b2c", now_fill="#8cc8ff", now_fading="#f0a04b", now_play="#ff6b6b", now_video="#c3a8ff",
     sbx_bg="#2e2a14", sbx_line="#f5c542", sbx_text="#fff6d6", sbx_cap="#f5c542", sbx_hint="#d8cfa8",
     wave_bg="#181a20", wave="#5aa9e6", wave_off="#3a4250", wave_peak="#3d78b8", wave_core="#8cc8ff",
     wave_mid="#3a4250", trim="#f5c542", fade_line="#ffffff",
@@ -62,7 +62,7 @@ _BOOTH = dict(
     banner_bg="#2e1010", banner_fg="#ff9a8a", chip_bg="#3d2a12", chip_fg="#ffc37a",
     badge_err="#5a1a14", badge_warn="#3d2a12", badge_fg="#ffc37a",
     now_bg="#17110b", now_line="#6b4a26", now_text="#ffc37a", now_cap="#ffc37a", now_num="#a07a52",
-    now_track="#0d0a08", now_fill="#ffc37a", now_fading="#e8964f", now_play="#ff8a70",
+    now_track="#0d0a08", now_fill="#ffc37a", now_fading="#e8964f", now_play="#ff8a70", now_video="#d98ab8",
     sbx_bg="#2a1f10", sbx_line="#d9a066", sbx_text="#ffe0b8", sbx_cap="#ffe0b8", sbx_hint="#c49a6c",
     wave_bg="#0d0a08", wave="#a8743c", wave_off="#2a2018", wave_peak="#6b4a26", wave_core="#a8743c",
     wave_mid="#2a2018", trim="#d9a066", fade_line="#d9a066",
@@ -89,7 +89,7 @@ _CONTRAST = dict(
     banner_bg="#b00020", banner_fg="#ffffff", chip_bg="#ff9e1b", chip_fg="#000000",
     badge_err="#ff5c5c", badge_warn="#ffd400", badge_fg="#000000",
     now_bg="#00e5ff", now_line="#00e5ff", now_text="#000000", now_cap="#000000", now_num="#000000",
-    now_track="#00a6b8", now_fill="#000000", now_fading="#000000", now_play="#ffffff",
+    now_track="#00a6b8", now_fill="#000000", now_fading="#000000", now_play="#ffffff", now_video="#000000",
     sbx_bg="#ffd400", sbx_line="#ffd400", sbx_text="#000000", sbx_cap="#000000", sbx_hint="#000000",
     wave_bg="#000000", wave="#ffffff", wave_off="#5c5c5c", wave_peak="#8f8f8f", wave_core="#ffffff",
     wave_mid="#5c5c5c", trim="#ffd400", fade_line="#ffd400",
@@ -411,6 +411,18 @@ QFrame#sbBox QLabel#sbCap {{ color:{h['sbx_cap']}; }}
 QFrame#sbBox QLabel#sbHint, QFrame#sbBox QLabel#sbDetails {{ color:{h['sbx_hint']}; }}
 QFrame#sbBox QLabel[role="dim"] {{ color:{h['sbx_hint']}; }}
 QFrame#nowBox QLabel[role="dim"] {{ color:{h['now_num']}; }}
+QFrame#nowBox QLabel#laneVideo {{ color:{h['now_video']}; }}
+QFrame#nowBox QLabel#laneAudio {{ color:{h['now_cap']}; }}
+QFrame#nowBox QWidget#laneHead {{ border-bottom:1px solid {h['now_line']}; }}
+QFrame#nowBox QLabel#laneWhere {{ color:{h['now_text']}; background:{h['tl_video']};
+    border-radius:3px; padding:0px 4px; }}
+QFrame#nowBox QLabel#laneWord {{ color:{h['now_fading']}; }}
+QFrame#nowBox QLabel#laneWord[state="paused"] {{ color:{h['now_num']}; }}
+QFrame#nowBox QToolButton#laneBtn {{ color:{h['text']}; background:{h['button']};
+    border:1px solid {h['border']}; border-radius:4px; padding:0px 5px; }}
+QFrame#nowBox QToolButton#laneBtn:hover {{ background:{h['button_hover']}; }}
+QFrame#nowBox QToolButton#laneBtn:disabled {{ color:{h['disabled']}; }}
+QFrame#nowBox QToolButton#laneBtn[role="stop"] {{ color:{h['icon_stop']}; }}
 """
 
 
