@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 TMP = Path(tempfile.mkdtemp(prefix="opencue-vedit-"))
 for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
     os.environ[var] = str(TMP / var.lower())
+os.environ["OPENCUE_SETTINGS"] = str(TMP / "settings.ini")   # never the real preferences
 
 from PySide6.QtCore import QPoint, Qt                          # noqa: E402
 from PySide6.QtTest import QTest                               # noqa: E402

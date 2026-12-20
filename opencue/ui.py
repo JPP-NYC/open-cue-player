@@ -357,7 +357,12 @@ def human_bytes(n: int) -> str:
 
 class Settings:
     def __init__(self):
-        self.q = QSettings("OpenCuePlayer", "OpenCuePlayer")
+        # OPENCUE_SETTINGS=<file.ini> keeps settings in that file instead: the
+        # tests use it, so a test run never changes the real preferences (on a
+        # Mac QSettings ignores XDG_CONFIG_HOME and writes to ~/Library/Preferences).
+        path = os.environ.get("OPENCUE_SETTINGS")
+        self.q = (QSettings(path, QSettings.Format.IniFormat) if path
+                  else QSettings("OpenCuePlayer", "OpenCuePlayer"))
 
     def _get(self, key, default, typ):
         v = self.q.value(key, default)
