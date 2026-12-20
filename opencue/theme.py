@@ -382,6 +382,15 @@ QLabel[role="ok"] {{ color:{h['ok']}; }}
 QLabel#banner {{ background:{h['banner_bg']}; color:{h['banner_fg']}; padding:6px; border-radius:4px; }}
 QLabel#modeChip {{ background:{h['chip_bg']}; color:{h['chip_fg']}; font-weight:bold;
     padding:2px 8px; border-radius:4px; }}
+#modeToggle QPushButton {{ background:{h['field']}; color:{h['dim']}; border:{bw}px solid {h['border']};
+    padding:2px 10px; font-weight:bold; }}
+#modeToggle QPushButton[seg="left"] {{ border-top-left-radius:4px; border-bottom-left-radius:4px; border-right:0; }}
+#modeToggle QPushButton[seg="right"] {{ border-top-right-radius:4px; border-bottom-right-radius:4px; }}
+#modeToggle QPushButton:hover {{ color:{h['text']}; }}
+#modeToggle QPushButton[seg="left"]:checked {{ background:{h['accent']}; color:{h['accent_text']};
+    border-color:{h['accent']}; }}
+#modeToggle QPushButton[seg="right"]:checked {{ background:{h['chip_bg']}; color:{h['chip_fg']};
+    border-color:{h['chip_bg']}; }}
 QPushButton#problemBadge {{ color:{h['badge_fg']}; font-weight:bold; border-radius:4px; padding:2px 8px;
     border:0; background:{h['badge_warn']}; }}
 QPushButton#problemBadge[sev="error"] {{ background:{h['badge_err']}; }}

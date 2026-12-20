@@ -3905,7 +3905,38 @@ class MainWindow(QMainWindow):
         self.mode_chip.hide()
         self.tools_row.addWidget(self.mode_chip)
         self.tools_row.addStretch()
+        self._build_mode_toggle()
         self._update_undo_actions()
+
+    def _build_mode_toggle(self):
+        """Edit | Show switch at the right of the footer (status bar)."""
+        box = QWidget()
+        box.setObjectName("modeToggle")
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 2, 6, 2)
+        row.setSpacing(0)
+        self.mode_edit_btn = QPushButton("✎ Edit")
+        self.mode_show_btn = QPushButton("🔒 Show")
+        self.mode_edit_btn.setProperty("seg", "left")
+        self.mode_show_btn.setProperty("seg", "right")
+        self.mode_edit_btn.setToolTip("Edit Mode: cues can be changed, moved and deleted")
+        self.mode_show_btn.setToolTip("Show Mode: lock editing for the show  (Ctrl+L)")
+        for b in (self.mode_edit_btn, self.mode_show_btn):
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # Space must stay GO
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(b)
+        self.mode_edit_btn.clicked.connect(lambda: self.set_show_mode(False))
+        self.mode_show_btn.clicked.connect(lambda: self.set_show_mode(True))
+        self.statusBar().addPermanentWidget(box)
+        self._sync_mode_toggle()
+
+    def _sync_mode_toggle(self):
+        if not hasattr(self, "mode_show_btn"):
+            return
+        on = self.show_mode
+        self.mode_show_btn.setChecked(on)
+        self.mode_edit_btn.setChecked(not on)
 
     # ------------------------------------------------------------- helpers
 
@@ -5062,6 +5093,7 @@ class MainWindow(QMainWindow):
     def set_show_mode(self, on: bool, ask: bool = True):
         if on == self.show_mode:
             self.a_lock.setChecked(on)
+            self._sync_mode_toggle()
             return
         if not on and ask:
             r = QMessageBox.question(
@@ -5071,6 +5103,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             if r != QMessageBox.StandardButton.Yes:
                 self.a_lock.setChecked(True)
+                self._sync_mode_toggle()
                 return
         if on:
             self._finish_typing()
@@ -5102,6 +5135,7 @@ class MainWindow(QMainWindow):
                                else "Show Mode: lock editing for the show  (Ctrl+L)")
         self.tree.set_locked(on)
         self.mode_chip.setVisible(on)
+        self._sync_mode_toggle()
         self._update_undo_actions()
         self._update_title()
         self.inspector.set_cue(self._selected())
