@@ -850,9 +850,24 @@ class VideoOutput(QObject):
             self._timer.start()
         return ids
 
-    def resume_all(self, fade: float = 0.0) -> None:
+    def resume_all(self, fade: float = 0.0, keep=()) -> None:
+        """Carry on with every paused video, except cues in `keep` (paused one by one)."""
         for s in self.screens.values():
-            if s.cue is not None:
+            if s.cue is not None and s.cue["id"] not in keep:
+                s.resume(fade)
+        self._timer.start()
+
+    def pause_cue(self, cue_id: str, fade: float = 0.0) -> bool:
+        """Pause one video: its sound fades out, then the picture freezes."""
+        ok = any([s.pause(fade) for s in self.screens.values()
+                  if s.cue is not None and s.cue["id"] == cue_id])
+        if ok:
+            self._timer.start()
+        return ok
+
+    def resume_cue(self, cue_id: str, fade: float = 0.0) -> None:
+        for s in self.screens.values():
+            if s.cue is not None and s.cue["id"] == cue_id:
                 s.resume(fade)
         self._timer.start()
 

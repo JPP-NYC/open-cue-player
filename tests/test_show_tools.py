@@ -226,6 +226,7 @@ def main():
     assert insp.wave.locked and w.tree.locked
     assert w.tree.dragDropMode() == QAbstractItemView.DragDropMode.NoDragDrop
     assert not w.mode_chip.isHidden() and "SHOW MODE" in w.windowTitle()
+    assert w.mode_show_btn.isChecked() and not w.mode_edit_btn.isChecked()   # footer toggle
     before = [(c.id, c.then, c.color) for c in w.show_.cues]
     w.add_stop_cue()
     w.delete_cue()
@@ -256,6 +257,9 @@ def main():
     answer(QMessageBox.StandardButton.No)
     w.set_show_mode(False)
     assert w.show_mode and w.a_lock.isChecked()
+    answer(QMessageBox.StandardButton.No)
+    w.mode_edit_btn.click()                                      # footer toggle asks too
+    assert w.show_mode and w.mode_show_btn.isChecked() and not w.mode_edit_btn.isChecked()
     answer(QMessageBox.StandardButton.Yes)
     w.set_show_mode(False)
     wait(0.1)
@@ -263,6 +267,13 @@ def main():
     assert w.a_add.isEnabled() and insp.name.isEnabled() and not insp.notes.isReadOnly()
     assert w.tree.dragDropMode() == QAbstractItemView.DragDropMode.InternalMove
     assert not insp.wave.locked and w.mode_chip.isHidden()
+    assert w.mode_edit_btn.isChecked() and not w.mode_show_btn.isChecked()
+    w.mode_show_btn.click()                                      # footer toggle locks
+    assert w.show_mode and w.a_lock.isChecked()
+    answer(QMessageBox.StandardButton.Yes)
+    w.mode_edit_btn.click()
+    wait(0.1)
+    assert not w.show_mode and w.mode_edit_btn.isChecked()
     n = len(w.show_.cues)
     w.add_stop_cue()
     assert len(w.show_.cues) == n + 1

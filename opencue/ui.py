@@ -37,6 +37,7 @@ from opencue.timeline import MIN_KEEP, GroupTimeline, Lane
 from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
+from opencue.nowplaying import NowEntry, NowLanes
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
@@ -3272,6 +3273,7 @@ class MainWindow(QMainWindow):
         self._strip_seen: dict[str, float] = {}      # playing cue id -> when it started (strip)
         self._pause_t0: float | None = None          # Pause: when it was pressed (None = not paused)
         self._paused_ids: set[str] = set()           # cues held by the pause
+        self._held: dict[str, float] = {}            # cue id -> when it was paused on its own
         self._pending_left: dict[str, float] = {}    # paused cues still in their delay -> time left
         self.timeline_win: TimelineWindow | None = None
         self.aud_engine: AudioEngine | None = None   # audition on another sound device
@@ -3525,21 +3527,32 @@ class MainWindow(QMainWindow):
         top.addWidget(self.stop_btn)
         top.addWidget(self.pause_btn)
 
-        # NOW PLAYING: the cue still sounding (the playing strip), then the others
+        # NOW PLAYING: a VIDEO lane (one row per screen) and an AUDIO lane (one row per
+        # cue), the playing strip leading its cue's lane, each row with Pause/Fade/Stop;
+        # then other cues running (Stop, Fade, Wait cues)
         self.now_box = QFrame()
         self.now_box.setObjectName("nowBox")
         nb = QVBoxLayout(self.now_box)
         nb.setContentsMargins(14, 8, 14, 10)
         nb.setSpacing(4)
+        cap_row = QHBoxLayout()
         self.now_caption = QLabel("▶  NOW PLAYING")
         self.now_caption.setObjectName("nowCap")
+        self.now_clock = QLabel("")                  # the countdown, if one runs
+        self.now_clock.setProperty("role", "dim")
+        self.now_clock.setToolTip("The countdown (Tools ▸ Countdown)")
+        cap_row.addWidget(self.now_caption)
+        cap_row.addStretch()
+        cap_row.addWidget(self.now_clock)
         self.playing_strip = PlayingStrip()
+        self.now_lanes = NowLanes(self.playing_strip)
+        self.now_lanes.action.connect(self._lane_action)
         self.running_label = QLabel("")
         self.running_label.setObjectName("nowOthers")
         self.running_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.running_label.hide()
-        nb.addWidget(self.now_caption)
-        nb.addWidget(self.playing_strip)
+        nb.addLayout(cap_row)
+        nb.addWidget(self.now_lanes)
         nb.addWidget(self.running_label)
         nb.addStretch()
 
@@ -3816,7 +3829,9 @@ class MainWindow(QMainWindow):
         self.next_notes.setFont(theme.font(0.5))
         self.next_details.setFont(theme.font(-1, mono=True))
         self.running_label.setFont(theme.font(-0.5))
+        self.now_clock.setFont(theme.font(-1))
         self.playing_strip.restyle()
+        self.now_lanes.restyle()
         self.meter.restyle()
         self.tree.restyle()
         for icon, b in self.tool_buttons.items():
@@ -3890,7 +3905,38 @@ class MainWindow(QMainWindow):
         self.mode_chip.hide()
         self.tools_row.addWidget(self.mode_chip)
         self.tools_row.addStretch()
+        self._build_mode_toggle()
         self._update_undo_actions()
+
+    def _build_mode_toggle(self):
+        """Edit | Show switch at the right of the footer (status bar)."""
+        box = QWidget()
+        box.setObjectName("modeToggle")
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 2, 6, 2)
+        row.setSpacing(0)
+        self.mode_edit_btn = QPushButton("✎ Edit")
+        self.mode_show_btn = QPushButton("🔒 Show")
+        self.mode_edit_btn.setProperty("seg", "left")
+        self.mode_show_btn.setProperty("seg", "right")
+        self.mode_edit_btn.setToolTip("Edit Mode: cues can be changed, moved and deleted")
+        self.mode_show_btn.setToolTip("Show Mode: lock editing for the show  (Ctrl+L)")
+        for b in (self.mode_edit_btn, self.mode_show_btn):
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # Space must stay GO
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(b)
+        self.mode_edit_btn.clicked.connect(lambda: self.set_show_mode(False))
+        self.mode_show_btn.clicked.connect(lambda: self.set_show_mode(True))
+        self.statusBar().addPermanentWidget(box)
+        self._sync_mode_toggle()
+
+    def _sync_mode_toggle(self):
+        if not hasattr(self, "mode_show_btn"):
+            return
+        on = self.show_mode
+        self.mode_show_btn.setChecked(on)
+        self.mode_edit_btn.setChecked(not on)
 
     # ------------------------------------------------------------- helpers
 
@@ -5047,6 +5093,7 @@ class MainWindow(QMainWindow):
     def set_show_mode(self, on: bool, ask: bool = True):
         if on == self.show_mode:
             self.a_lock.setChecked(on)
+            self._sync_mode_toggle()
             return
         if not on and ask:
             r = QMessageBox.question(
@@ -5056,6 +5103,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             if r != QMessageBox.StandardButton.Yes:
                 self.a_lock.setChecked(True)
+                self._sync_mode_toggle()
                 return
         if on:
             self._finish_typing()
@@ -5087,6 +5135,7 @@ class MainWindow(QMainWindow):
                                else "Show Mode: lock editing for the show  (Ctrl+L)")
         self.tree.set_locked(on)
         self.mode_chip.setVisible(on)
+        self._sync_mode_toggle()
         self._update_undo_actions()
         self._update_title()
         self.inspector.set_cue(self._selected())
@@ -5673,6 +5722,8 @@ class MainWindow(QMainWindow):
         self._stop_requested.discard(top.id)
         if self._pause_t0 is not None:              # fired again during the pause: it plays
             self._paused_ids -= {top.id, cue.id, *(c.id for c in top.children)}
+        for cid in (top.id, cue.id, *(c.id for c in top.children)):
+            self._held.pop(cid, None)               # fired again while paused on its own: it plays
         self._fired_at[top.id] = time.monotonic()
         if extra_delay == 0.0 and not honor_delay and top is cue:
             self._armed.discard(top.id)             # ▶ Play: an audition, no auto-follow
@@ -6531,7 +6582,7 @@ class MainWindow(QMainWindow):
         cues still in their delay wait too. GO still plays the next cue meanwhile."""
         if self.paused:
             return
-        st = self._statuses()
+        st = {cid: v for cid, v in self._statuses().items() if cid not in self._held}
         if not st:
             self.flash("Nothing is playing to pause.")
             return
@@ -6558,8 +6609,8 @@ class MainWindow(QMainWindow):
         held = now - self._pause_t0
         fade = self.settings.pause_fade
         for eng in self._engines():
-            eng.resume_all(fade)
-        self.video.resume_all(fade)
+            eng.resume_all(fade, keep=self._held)    # cues paused on their own stay paused
+        self.video.resume_all(fade, keep=self._held)
         ids = self._paused_ids
         for d in (self._group_started, self._fired_at, self._strip_seen):
             for cid in ids & set(d):
@@ -6582,6 +6633,78 @@ class MainWindow(QMainWindow):
         self._clear_pause()
         self.flash(f"Resumed (after {fmt_time(held).split('.')[0]}).")
 
+    def toggle_cue_pause(self, cue: Cue | None):
+        """The ⏸ on a NOW PLAYING row: pause this one cue, or carry on with it."""
+        if cue is None:
+            return
+        if self._is_paused(cue.id):
+            self.resume_cue(cue)
+        else:
+            self.pause_cue(cue)
+
+    def pause_cue(self, cue: Cue):
+        """Pause one playing audio or video cue: it fades out (Settings: Pause fade)
+        and holds its place. Everything else plays on."""
+        if not cue.has_media or cue.id in self._held or self._is_paused(cue.id):
+            return
+        st = self._statuses().get(cue.id)
+        if st is None or st[0] < 0:
+            return
+        fade = self.settings.pause_fade
+        if cue.kind == "video":
+            if not self.video.pause_cue(cue.id, fade):
+                return
+        else:
+            for eng in self._engines():
+                eng.pause_cue(cue.id, fade)
+        self._held[cue.id] = time.monotonic()
+        self.flash(f"Paused {cue.number} {cue.name}. ▶ on its NOW PLAYING row carries on.")
+
+    def resume_cue(self, cue: Cue):
+        """Carry on with one paused cue (paused on its own, or by the big PAUSE)."""
+        now = time.monotonic()
+        if cue.id in self._held:
+            t0 = self._held.pop(cue.id)
+        elif self._pause_t0 is not None and cue.id in self._paused_ids:
+            t0 = self._pause_t0
+            self._paused_ids.discard(cue.id)
+        else:
+            return
+        held = now - t0
+        fade = self.settings.pause_fade
+        if cue.kind == "video":
+            self.video.resume_cue(cue.id, fade)
+        else:
+            for eng in self._engines():
+                eng.resume_cue(cue.id, fade)
+        for d in (self._fired_at, self._strip_seen):
+            if cue.id in d:
+                d[cue.id] += held                      # its clock stood still
+        if self._followed.get(cue.id, 0.0) > t0:
+            self._followed[cue.id] += held
+        if self.paused and not (self._paused_ids & set(self._statuses())):
+            self._clear_pause()                        # nothing else was held by the pause
+
+    def _lane_action(self, cid: str, what: str):
+        """A button on a NOW PLAYING row (or a click on the row)."""
+        cue = self.show_.find(cid)
+        if cue is None:
+            return
+        if what == "pause":
+            self.toggle_cue_pause(cue)
+        elif what == "fade":
+            self.stop_cue(cue, self.settings.fade_go)
+            self.flash(f"Fading out {cue.number} {cue.name} ({self.settings.fade_go:.1f} s).")
+        elif what == "stop":
+            self.stop_cue(cue, self.settings.stop_fade)
+        elif what == "stop_now":
+            self.stop_cue(cue, 0.0)
+        elif what == "select":
+            item = self.items.get(cid)
+            if item is not None:
+                self.tree.setCurrentItem(item)
+                self.tree.scrollToItem(item)
+
     def _clear_pause(self):
         self._pause_t0 = None
         self._paused_ids = set()
@@ -6589,6 +6712,8 @@ class MainWindow(QMainWindow):
         self._update_pause_ui()
 
     def _is_paused(self, cid: str) -> bool:
+        if cid in self._held:
+            return True
         if not self.paused or cid not in self._paused_ids:
             return False
         if cid in self._pending_left:
@@ -6640,6 +6765,7 @@ class MainWindow(QMainWindow):
         for eng in self._engines():
             eng.stop_all(fade)
         self.video.stop(fade)
+        self._held.clear()
         self._clear_pause()
 
     def _video_closed(self, cue_id: str):
@@ -6774,7 +6900,8 @@ class MainWindow(QMainWindow):
                     if c == C_PLAYHEAD and cue.color:
                         continue                            # keep the color strip
                     item.setBackground(c, bg)
-                if item.parent() is None:                   # summary lines: main-list cues only
+                if item.parent() is None and not cue.has_media and not cue.is_group:
+                    # summary lines for main-list cues the lanes don't show (Stop, Fade, Wait…)
                     if paused:
                         what = "paused"
                     elif waiting:
@@ -6786,8 +6913,7 @@ class MainWindow(QMainWindow):
                     else:
                         what = fmt_time(el).split('.')[0]
                     mark = "⏸" if paused else "🎧" if aud else "◷" if waiting else "↘" if stopping else "▶"
-                    if cid != self.playing_strip.cue_id:        # the strip shows that one
-                        lines.append(f"{mark} {cue.number}  {cue.name[:40]}  ·  {what}")
+                    lines.append(f"{mark} {cue.number}  {cue.name[:40]}  ·  {what}")
             else:
                 for c in range(len(COLS)):
                     item.setBackground(c, QBrush())
@@ -6795,6 +6921,8 @@ class MainWindow(QMainWindow):
                     item.setData(c, Qt.ItemDataRole.FontRole, None)
         stopped = self._running - now_running
         self._running = now_running
+        for cid in stopped:
+            self._held.pop(cid, None)
         self._vamp_live -= stopped
         for cid in stopped:
             cue = self.show_.find(cid)
@@ -6809,8 +6937,10 @@ class MainWindow(QMainWindow):
                 self.flash(f"⏱ {cd[0]}: time's up.", ms=10000)
             elif cd[1] > 0:
                 self._countdown_said = False
-            lines.insert(0, f"⏱ {cd[0]}  ·  {fmt_time(cd[1]).split('.')[0]} left"
-                         if cd[1] > 0 else f"⏱ {cd[0]}  ·  time's up")
+        clock = "" if cd is None else (f"⏱ {cd[0]}  ·  {fmt_time(cd[1]).split('.')[0]} left"
+                                       if cd[1] > 0 else f"⏱ {cd[0]}  ·  time's up")
+        if clock != self.now_clock.text():
+            self.now_clock.setText(clock)
         others = "\n".join(lines[:3]) + (f"\n… and {len(lines) - 3} more" if len(lines) > 3 else "")
         if others != self.running_label.text():
             self.running_label.setText(others)
@@ -6837,9 +6967,31 @@ class MainWindow(QMainWindow):
             self._stall_seen = not self._stall_seen
             self._update_banner()
 
+    def _now_entries(self, st: dict) -> list[NowEntry]:
+        """Every audio and video cue playing (or waiting out its delay), for the
+        NOW PLAYING lanes: video by screen, audio oldest first."""
+        now = time.monotonic()
+        out = []
+        for c in self.show_.all_cues():
+            if not c.has_media or c.id not in st:
+                continue
+            el, length, stopping = st[c.id]
+            state = ("paused" if self._is_paused(c.id) else "wait" if el < 0 else
+                     "fade" if stopping else "vamp" if self._vamping(c) else "play")
+            video = c.kind == "video"
+            screen = c.screen if c.screen is not None else (self.show_.default_screen or 0)
+            out.append(NowEntry(
+                id=c.id, kind="video" if video else "audio", number=c.number,
+                name=c.name or os.path.basename(c.path or ""), elapsed=el, length=length,
+                state=state, where=f"Screen {screen + 1}" if video else "",
+                audition=c.id in self._auditioning, pinned=c.pin))
+        seen = self._strip_seen
+        out.sort(key=lambda e: (e.where, seen.get(e.id, now - e.elapsed)))   # waiting: last
+        return out
+
     def _update_strip(self, st: dict):
-        """The playing strip at the top: a pinned cue that plays, else the earliest
-        cue still playing (show cues before ▶ Play auditions)."""
+        """The NOW PLAYING lanes, and the playing strip: a pinned cue that plays, else
+        the earliest cue still playing (show cues before ▶ Play auditions)."""
         now = time.monotonic()
         for cid in [c for c in self._strip_seen if c not in st]:
             del self._strip_seen[cid]
@@ -6849,10 +7001,13 @@ class MainWindow(QMainWindow):
                 continue
             self._strip_seen.setdefault(c.id, now - st[c.id][0])
             playing.append(c)
+        entries = self._now_entries(st)
         if not playing:
             self.playing_strip.clear()
+            self.now_lanes.update_entries(entries, None)
             return
         c = min(playing, key=lambda x: (not x.pin, x.id in self._auditioning, self._strip_seen[x.id]))
+        self.now_lanes.update_entries(entries, next((e for e in entries if e.id == c.id), None))
         dur = self.media.duration(c)
         peaks, norm = None, False
         if c.kind == "audio":

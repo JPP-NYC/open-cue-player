@@ -90,6 +90,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_pause
 
+      - name: NOW PLAYING lanes (per-cue pause, fade, stop)
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_now_lanes ../scratch/white.mp4
+
       - name: Slide to sync
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_slide

@@ -106,7 +106,8 @@ def main():
     assert w.playing_strip.cue_id == c1.id
     w.go()
     wait(0.4)
-    assert w.running_label.isVisible() and c2.name in w.running_label.text()   # the second one
+    assert c2.id in w.now_lanes.visible_rows()                      # the second one: its row
+    assert c2.name in w.now_lanes.visible_rows()[c2.id].name._full
     w.grab().save(str(SHOTS / "looks-1-dark.png"))
     print("ok  status words with icons; NOW PLAYING and STANDBY boxes; playing rows in the look's blue")
 
@@ -182,6 +183,7 @@ def main():
     assert not row.font(C_NAME).bold()
     assert row.background(C_NAME).style().name == "NoBrush"
     assert w.playing_strip.cue_id is None and not w.running_label.isVisible()
+    assert not w.now_lanes.visible_rows()
     print("ok  stopped rows lose their colors")
 
     # ------------------------------------------------------------ the stereo waveform (0.15)
