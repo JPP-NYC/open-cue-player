@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 TMP = Path(tempfile.mkdtemp(prefix="opencue-pause-"))
 for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
     os.environ[var] = str(TMP / var.lower())
+os.environ["OPENCUE_SETTINGS"] = str(TMP / "settings.ini")   # never the real preferences
 
 import numpy as np                                    # noqa: E402
 import soundfile as sf                                # noqa: E402
@@ -53,6 +54,7 @@ def main():
     app.setOrganizationName("OpenCuePlayer")
     dark_palette(app)
     s = Settings()
+    s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     assert s.pause_fade == 0.5
     s.pause_fade = 0.2
     w = MainWindow(s)

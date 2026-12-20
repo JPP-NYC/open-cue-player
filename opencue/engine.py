@@ -391,6 +391,7 @@ class AudioEngine:
                     self.device_name = "the audio output"
                 self.channels = channels
                 self.peak = np.zeros(channels, dtype=np.float32)
+                self.error = None          # the wider attempt failed, this one works
                 if channels != wanted:
                     self.warning = (f"This output can't open {wanted} channels, "
                                     f"so only outputs 1+2 are in use.")

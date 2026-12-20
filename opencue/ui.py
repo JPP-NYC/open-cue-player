@@ -342,13 +342,27 @@ def fmt_len(t):
     return f"{int(m)}:{s:04.1f}"
 
 
+def human_bytes(n: int) -> str:
+    """1500 -> "1.5 KB", 3_400_000_000 -> "3.4 GB" (1000s, the way Finder counts)."""
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return f"{n} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1000
+    return ""
+
+
 # ======================================================================
 # Settings
 # ======================================================================
 
 class Settings:
     def __init__(self):
-        self.q = QSettings("OpenCuePlayer", "OpenCuePlayer")
+        # OPENCUE_SETTINGS=<file.ini> keeps settings in that file instead: the
+        # tests use it, so a test run never changes the real preferences (on a
+        # Mac QSettings ignores XDG_CONFIG_HOME and writes to ~/Library/Preferences).
+        path = os.environ.get("OPENCUE_SETTINGS")
+        self.q = (QSettings(path, QSettings.Format.IniFormat) if path
+                  else QSettings("OpenCuePlayer", "OpenCuePlayer"))
 
     def _get(self, key, default, typ):
         v = self.q.value(key, default)
@@ -369,6 +383,10 @@ class Settings:
                          lambda s, v: s.q.setValue("show/stop_fade", v))
     fade_go = property(lambda s: s._get("show/fade_go", 2.0, float),
                        lambda s, v: s.q.setValue("show/fade_go", v))
+    fade_others_new = property(lambda s: s._get("show/fade_others_new", True, bool),
+                               lambda s, v: s.q.setValue("show/fade_others_new", bool(v)))
+    fade_others_time = property(lambda s: s._get("show/fade_others_time", 3.0, float),
+                                lambda s, v: s.q.setValue("show/fade_others_time", v))
     pause_fade = property(lambda s: s._get("show/pause_fade", 0.5, float),
                           lambda s, v: s.q.setValue("show/pause_fade", v))
     double_go = property(lambda s: s._get("show/double_go", 0.3, float),
@@ -423,6 +441,8 @@ class Settings:
                          lambda s, v: s.q.setValue("show/last", v))
     channels = property(lambda s: s._get("audio/channels", 2, int),
                         lambda s, v: s.q.setValue("audio/channels", v))
+    cache_limit_gb = property(lambda s: max(0, s._get("cache/limit_gb", 0, int)),
+                              lambda s, v: s.q.setValue("cache/limit_gb", int(v)))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
     @property
@@ -483,6 +503,10 @@ class MediaManager(QObject):
         self.visual_pool = ThreadPoolExecutor(max_workers=1)   # one video at a time
         self.frame_pool = ThreadPoolExecutor(max_workers=1)
         self._frame_want: dict[str, float] = {}
+        self.cache_limit = 0                       # bytes, 0 = no limit (Settings ▸ Disk cache)
+        self.keep: set[str] = set()                # the open show's files: never trimmed
+        self.cache_pool = ThreadPoolExecutor(max_workers=1)
+        self._trim_queued = False
         self._done.connect(self._on_done)
         self._visual_done.connect(self._on_visual_done)
 
@@ -561,7 +585,29 @@ class MediaManager(QObject):
             self.audio[path] = res
         else:
             self.video[path] = res
+        if not self.pending:
+            self.trim_cache()                     # a new decode may have pushed it over
         self.changed.emit(path)
+
+    def in_use(self) -> set[str]:
+        """Every file the open show uses or that is loaded right now."""
+        return (self.keep | set(self.audio) | set(self.video) | self.pending
+                | set(self.visuals) | self.visual_pending)
+
+    def trim_cache(self) -> None:
+        """Keep the disk cache under the size limit, in the background, never
+        removing what the open show uses."""
+        if self.cache_limit <= 0 or self._trim_queued:
+            return
+        self._trim_queued = True
+        self.cache_pool.submit(self._trim_work, self.in_use(), self.rate, self.cache_limit)
+
+    def _trim_work(self, paths, rate, limit):
+        try:
+            self._trim_queued = False
+            media_mod.trim_cache(limit, media_mod.keys_in_use(paths, rate))
+        except Exception:                                # noqa: BLE001
+            pass                                         # the cache is only a cache
 
     def state(self, cue: Cue) -> str:
         if cue.path in self.pending:
@@ -583,6 +629,7 @@ class MediaManager(QObject):
         stays mapped into memory while it is listed here, so without this every
         show opened since start-up kept its audio (and video frames) loaded."""
         keep = {c.path for c in show.media_cues()}
+        self.keep = keep
         for d in (self.audio, self.video, self.errors, self.visuals, self.visual_errors):
             for path in [p for p in d if p not in keep]:
                 del d[path]
@@ -597,7 +644,7 @@ class MediaManager(QObject):
         self.errors.clear()
 
     def shutdown(self):
-        for pool in (self.pool, self.visual_pool, self.frame_pool):
+        for pool in (self.pool, self.visual_pool, self.frame_pool, self.cache_pool):
             pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -961,6 +1008,17 @@ class Inspector(QFrame):
         self.vamp_to = secs()
         for w_ in (self.vamp_from, self.vamp_to):
             w_.setFixedWidth(110)
+        self.fade_others_box = QCheckBox("Fade out other audio")
+        self.fade_others_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.fade_others_box.setToolTip(
+            "When this cue starts, any other audio already playing fades out over this\n"
+            "time and stops (like Fade && GO, but just for audio and set on this cue).\n"
+            "Untick it for sound effects that play over the music.\n"
+            "Cues started with it (its group, ⇊) keep playing. Video isn't touched.\n"
+            "Settings sets whether new audio cues start with this ticked.")
+        self.fade_others_time = secs(60)
+        self.fade_others_time.setFixedWidth(90)
+        self.fade_others_time.setToolTip(self.fade_others_box.toolTip())
         self.devamp_btn = QPushButton("Devamp now")
         self.devamp_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.devamp_btn.setToolTip("While it plays: stop looping and play on to the end")
@@ -1345,6 +1403,8 @@ class Inspector(QFrame):
         vr.addWidget(self.vamp_to)
         vr.addWidget(self.devamp_btn)
         vr.addStretch()
+        vr.addWidget(self.fade_others_box)
+        vr.addWidget(self.fade_others_time)
         g.addLayout(vr, 5, 2, 1, 5)
         g.addLayout(th, 6, 0, 1, 7)
         g.addWidget(self.view_stack, 7, 0, 1, 7)
@@ -1365,10 +1425,13 @@ class Inspector(QFrame):
                            self.zoom_label]
         # audio cues only: fade shape and vamp
         self.audio_only = [self.lbl_shape, self.shape, self.vamp_box, self.vamp_from,
-                           self.lbl_vamp_to, self.vamp_to, self.devamp_btn]
+                           self.lbl_vamp_to, self.vamp_to, self.devamp_btn,
+                           self.fade_others_box, self.fade_others_time]
 
         self.group_mode.activated.connect(self._group_opts_changed)
         self.shape.activated.connect(self._shape_changed)
+        self.fade_others_box.clicked.connect(self._fade_others_changed)
+        self.fade_others_time.valueChanged.connect(self._fade_others_changed)
         self.vamp_box.clicked.connect(self._vamp_toggled)
         self.vamp_from.valueChanged.connect(self._vamp_edited)
         self.vamp_to.valueChanged.connect(self._vamp_edited)
@@ -1948,6 +2011,15 @@ class Inspector(QFrame):
         c.fade_shape = self.shape.currentData()
         self.edited.emit(c, False)
 
+    def _fade_others_changed(self, *_a):
+        c = self.cue
+        if self._loading or c is None or c.kind != "audio":
+            return
+        c.fade_others = self.fade_others_box.isChecked()
+        c.fade_others_time = float(self.fade_others_time.value())
+        self.fade_others_time.setEnabled(c.fade_others and not self.main.show_mode)
+        self.edited.emit(c, False)
+
     def _fill_vamp(self):
         c = self.cue
         was, self._loading = self._loading, True
@@ -2203,7 +2275,8 @@ class Inspector(QFrame):
                 self.hotkey, self.learn_btn, self.unlearn_btn, *self._send_widgets,
                 self.route,
                 self.route_all, self.replace_btn, self.marker_btn, self.pin_box,
-                self.shape, self.vamp_box, self.vamp_from, self.vamp_to, self.cart_box]
+                self.shape, self.vamp_box, self.vamp_from, self.vamp_to, self.cart_box,
+                self.fade_others_box, self.fade_others_time]
 
     def apply_lock(self):
         """Show Mode: look but don't touch. ▶ Play / Stop, the flag and the
@@ -2373,6 +2446,9 @@ class Inspector(QFrame):
         self.fade_in.setValue(cue.fade_in)
         self.fade_out.setValue(cue.fade_out)
         self.shape.setCurrentIndex(max(0, self.shape.findData(cue.fade_shape)))
+        self.fade_others_box.setChecked(cue.fade_others)
+        self.fade_others_time.setValue(cue.fade_others_time)
+        self.fade_others_time.setEnabled(cue.fade_others and not self.main.show_mode)
         self._fill_vamp()
         is_still = cue.path.lower().endswith(tuple(STILL_EXTS))
         for w in (self.start, self.end, self.reset_btn):
@@ -2619,6 +2695,25 @@ class SettingsDialog(QDialog):
                                 "over this time while the next cue starts.")
         form.addRow("Fade && GO (Shift+GO) fade", self.fade_go)
 
+        self.fade_others_new = QCheckBox("on, fading over")
+        self.fade_others_new.setChecked(settings.fade_others_new)
+        self.fade_others_time = QDoubleSpinBox()
+        self.fade_others_time.setRange(0, 30)
+        self.fade_others_time.setSingleStep(0.5)
+        self.fade_others_time.setSuffix(" s")
+        self.fade_others_time.setValue(settings.fade_others_time)
+        tip = ("New audio cues start with \"Fade out other audio\" ticked: when one starts, any\n"
+               "other audio already playing fades out over this time and stops. Each cue has its\n"
+               "own box and time in its panel (untick it for sound effects that play over music).\n"
+               "This only sets what new cues start with; cues already in a show keep theirs.")
+        for w_ in (self.fade_others_new, self.fade_others_time):
+            w_.setToolTip(tip)
+        fo_row = QHBoxLayout()
+        fo_row.addWidget(self.fade_others_new)
+        fo_row.addWidget(self.fade_others_time)
+        fo_row.addStretch()
+        form.addRow("New audio cues fade out other audio", fo_row)
+
         self.pause_fade = QDoubleSpinBox()
         self.pause_fade.setRange(0, 5)
         self.pause_fade.setSingleStep(0.1)
@@ -2661,9 +2756,41 @@ class SettingsDialog(QDialog):
                                  "you change it here.")
         form.addRow("", self.windowed)
 
-        self.cache_btn = QPushButton("Clear decoded-audio cache")
+        # ---- the decoded-audio cache
+        self.cache_info = QLabel()
+        self.cache_info.setWordWrap(True)
+        self.cache_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cache_info.setToolTip("Every audio file is decoded once into a large uncompressed copy, "
+                                   "so GO is instant\nand memory stays low. The copies are shared by "
+                                   "all shows. A file is decoded again\nwhen it changes or when the "
+                                   "sample rate changes; the old copy stays until it's removed.")
+        form.addRow("Disk cache", self.cache_info)
+        cache_row = QHBoxLayout()
+        reveal = QPushButton({"darwin": "Show in Finder", "win32": "Show in Explorer"}
+                             .get(sys.platform, "Open folder"))
+        reveal.clicked.connect(self._reveal_cache)
+        self.cache_btn = QPushButton("Clear cache…")
+        self.cache_btn.setToolTip("Delete the decoded copies, except the ones the open show uses.\n"
+                                  "Other shows' files are decoded again when they are next opened.")
         self.cache_btn.clicked.connect(self._clear_cache)
-        form.addRow("Disk cache", self.cache_btn)
+        cache_row.addWidget(reveal)
+        cache_row.addWidget(self.cache_btn)
+        cache_row.addStretch(1)
+        form.addRow("", cache_row)
+        self.cache_limit = QComboBox()
+        self.cache_limit.addItem("No limit", 0)
+        for gb in (2, 5, 10, 20, 50, 100):
+            self.cache_limit.addItem(f"{gb} GB", gb)
+        i = self.cache_limit.findData(settings.cache_limit_gb)
+        if i < 0:
+            self.cache_limit.addItem(f"{settings.cache_limit_gb} GB", settings.cache_limit_gb)
+            i = self.cache_limit.count() - 1
+        self.cache_limit.setCurrentIndex(i)
+        self.cache_limit.setToolTip("Past this size, the copies that haven't been used for the longest "
+                                    "are deleted\n(they are decoded again if a show needs them). "
+                                    "The open show's files are always kept.")
+        form.addRow("Cache size limit", self.cache_limit)
+        self._show_cache_size()
 
         # ---- show control: MIDI and OSC
         head = QLabel("Show control (MIDI and OSC)")
@@ -2795,9 +2922,40 @@ class SettingsDialog(QDialog):
                            "GO" if key == "go" else "STOP"):
             self.trig_labels[key].setText("listening… play a note or press a button")
 
+    def _show_cache_size(self):
+        d = media_mod.cache_dir()
+        try:
+            size, n = media_mod.cache_size()
+        except OSError:
+            size, n = 0, 0
+        home = str(Path.home())
+        where = str(d)
+        if where.startswith(home + os.sep):
+            where = "~" + where[len(home):]
+        self.cache_info.setText(f"{human_bytes(size)} in {n} decoded file{'s' if n != 1 else ''}\n{where}")
+
+    def _reveal_cache(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(media_mod.cache_dir())))
+
+    def _in_use_keys(self) -> set:
+        media = getattr(self.parent(), "media", None)
+        if media is None:
+            return set()
+        return media_mod.keys_in_use(media.in_use(), media.rate)
+
     def _clear_cache(self):
-        freed = media_mod.clear_cache()
-        QMessageBox.information(self, "Cache", f"Freed {freed / 1e6:.0f} MB. Files will be decoded again when needed.")
+        size, _n = media_mod.cache_size()
+        if QMessageBox.question(
+                self, "Clear cache",
+                f"Delete the decoded copies ({human_bytes(size)})?\n\nThe open show's files are kept. "
+                f"Other shows' files are decoded again the next time they are opened, which can take "
+                f"a while for long tracks.") != QMessageBox.StandardButton.Yes:
+            return
+        freed = media_mod.clear_cache(self._in_use_keys())
+        self._show_cache_size()
+        QMessageBox.information(self, "Clear cache", f"Freed {human_bytes(freed)}.")
 
     def apply(self) -> tuple[bool, bool]:
         """Save; return (audio_changed, rate_changed)."""
@@ -2814,11 +2972,14 @@ class SettingsDialog(QDialog):
         s.audition = self.audition.currentData() or ""
         s.stop_fade = self.stop_fade.value()
         s.fade_go = self.fade_go.value()
+        s.fade_others_new = self.fade_others_new.isChecked()
+        s.fade_others_time = self.fade_others_time.value()
         s.pause_fade = self.pause_fade.value()
         s.double_go = self.double_go.value()
         s.advance_on_end = self.advance.isChecked()
         s.go_key = self.go_key.currentData()
         s.video_keep_black = self.keep_black.isChecked()
+        s.cache_limit_gb = self.cache_limit.currentData() or 0
         if self.windowed.isChecked() != s.video_windowed:    # only a real change is kept
             s.video_windowed = self.windowed.isChecked()
         before = (s.midi_in, s.midi_out, s.osc_in, s.osc_port, s.remote_on, s.remote_port,
@@ -3149,6 +3310,7 @@ class MainWindow(QMainWindow):
         self.undo_timer.timeout.connect(self._commit_undo)
 
         self.media = MediaManager(settings.rate)
+        self.media.cache_limit = settings.cache_limit_gb * 1000 ** 3
         self.media.changed.connect(self._media_changed)
         self.media.visualReady.connect(self._visual_ready)
         self.engine = self._make_engine(start=False)    # opened once the window is up
@@ -3204,7 +3366,11 @@ class MainWindow(QMainWindow):
         if self.engine.started:
             return
         self.statusBar().showMessage("Starting audio…")
-        QApplication.processEvents()
+        # Draw just the status bar. Not QApplication.processEvents(): this runs in
+        # the event loop's first pass, and on macOS pumping events here, before
+        # the app has finished launching, left the window without its menu bar
+        # and deaf to clicks and keys for minutes (it never became the active app).
+        self.statusBar().repaint()
         t0 = time.perf_counter()
         self.engine.device = self._show_device()
         self.engine.start()
@@ -3237,6 +3403,7 @@ class MainWindow(QMainWindow):
     def _forget_unused_media(self, show) -> None:
         """A new show is in: let go of the old show's decoded audio and video frames."""
         self.media.prune(show)
+        self.media.trim_cache()
         keep = {c.path for c in show.media_cues()}
         cache = self.inspector._thumb_cache
         for path in [p for p in cache if p not in keep]:
@@ -3314,6 +3481,10 @@ class MainWindow(QMainWindow):
                                f"Shift+click or Shift+{label}: fade out what's playing and GO.")
         self.next_caption.setText(f"{label} = GO  ·  Shift+{label} = Fade & GO")
         self.go_btn.set_key(label)
+        self.fade_go_btn.set_key(f"Shift+{label}")
+        self.fade_go_btn.setToolTip(
+            f"Fade & GO (Shift+{label}): everything playing fades out "
+            f"({self.settings.fade_go:.1f} s, set in Settings) while the next cue starts.")
         self.go_act.setText(f"GO\t{label}")
         self.fade_go_act.setText(f"Fade && GO\tShift+{label}")
         self._configure_video()
@@ -3338,6 +3509,7 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
         top.setSpacing(10)
         self.go_btn = BigButton("GO", "goBtn", "Fire the next cue", 190)
+        self.fade_go_btn = BigButton("FADE\n& GO", "fadeGoBtn", "Fade & GO", 110, size=16)
         self.stop_btn = BigButton("STOP", "stopBtn", "Stop everything with a fade (Esc). "
                                   "Press Esc twice to stop instantly.", 140)
         self.stop_btn.set_key("Esc")
@@ -3347,7 +3519,9 @@ class MainWindow(QMainWindow):
         self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
         self.pause_btn.clicked.connect(self.toggle_pause)
+        self.fade_go_btn.clicked.connect(self.fade_go)
         top.addWidget(self.go_btn)
+        top.addWidget(self.fade_go_btn)
         top.addWidget(self.stop_btn)
         top.addWidget(self.pause_btn)
 
@@ -3460,6 +3634,10 @@ class MainWindow(QMainWindow):
         self.a_findmedia = act(m, "Find Missing Media…", lambda: self.find_missing_media())
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
+        # Keep Settings in the File menu on a Mac too: by default Qt moves it to the
+        # application menu (as "Preferences…"), but the app's messages and the README
+        # all say File ▸ Settings. Cmd+, still opens it.
+        self.a_settings.setMenuRole(QAction.MenuRole.NoRole)
         self.a_reconnect = act(m, "Reconnect Audio Output", self.reconnect_audio)
         self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
                                     "started) and reopens the outputs chosen in Settings")
@@ -3626,6 +3804,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "size_btn"):
             self.size_btn.setText(f"{theme.scale()} %")
         self.go_btn.restyle()
+        self.fade_go_btn.restyle()
         self.stop_btn.restyle()
         self.pause_btn.restyle()
         cap = theme.font(-1, bold=True)
@@ -5077,6 +5256,9 @@ class MainWindow(QMainWindow):
             number = self._child_number(group) if group is not None else self.show_.next_number()
             cue = Cue(kind=kind, path=path, number=number, name=Path(p).stem,
                       output=self.show_.default_output, screen=self.show_.default_screen or 0)
+            if kind == "audio":
+                cue.fade_others = self.settings.fade_others_new
+                cue.fade_others_time = self.settings.fade_others_time
             container.insert(row, cue)
             item = self._make_item(cue)
             if parent_item is not None:
@@ -6212,6 +6394,8 @@ class MainWindow(QMainWindow):
             if not ok:
                 self.flash(f"Cue {cue.number}: output {output_label(cue.output)} isn't available "
                            f"on this audio device, so it played on 1+2.", error=True)
+            if cue.fade_others and not audition:
+                self._fade_others_when_starts(cue, delay)
             return True
         if not self.video.available:
             self.flash("Video is not available: install libmpv (see README).", error=True)
@@ -6247,6 +6431,42 @@ class MainWindow(QMainWindow):
         else:
             start()
         return True
+
+    def _fade_others_when_starts(self, cue: Cue, delay: float):
+        """An audio cue with "Fade out other audio": when it starts (after its delay),
+        the audio that was already playing before it was fired fades out and stops.
+        Cues fired with it (its group, a ⇊ chain) and cues fired after it are left alone."""
+        fired_t = time.monotonic()
+        top = self.show_.parent_of(cue.id) or cue
+
+        def run(waited: bool):
+            if top.id in self._stop_requested or (waited and not self.engine.is_playing(cue.id)):
+                return                                # stopped before it started
+            fade = max(0.0, cue.fade_others_time)
+            done = set()
+            for cid, st in list(self.engine.status().items()):
+                if cid == cue.id or st.stopping or st.elapsed < 0 or cid in self._auditioning:
+                    continue
+                other = self.show_.find(cid)
+                if other is None:
+                    continue
+                other_top = self.show_.parent_of(cid) or other
+                if other_top.id == top.id or other_top.id in done:
+                    continue
+                if self._fired_at.get(other_top.id, 0.0) >= fired_t - 0.05:
+                    continue                          # fired with this GO, or after it
+                if other_top is other or other_top.is_playlist:
+                    done.add(other_top.id)            # stops for good: no ↓, no next track
+                    self._stop_requested.add(other_top.id)
+                    self._armed.discard(other_top.id)
+                    self._playlists.pop(other_top.id, None)
+                self.engine.stop_cue(cid, fade)
+            # (a song in a plain group fades out; the rest of its group carries on)
+
+        if delay > 0:
+            QTimer.singleShot(int(delay * 1000), lambda: run(True))
+        else:
+            run(False)
 
     def _cancel_pending(self, cue_id: str | None = None):
         for cid in list(self._pending):
@@ -6995,6 +7215,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         audio_changed, rate_changed = dlg.apply()
+        self.media.cache_limit = self.settings.cache_limit_gb * 1000 ** 3
         if audio_changed:
             self._stop_requested.update(self._top_running)
             self.engine.stop()

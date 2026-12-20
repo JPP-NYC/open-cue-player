@@ -347,6 +347,8 @@ def load_audio(path: str, rate: int) -> AudioAsset:
         meta.write_text(json.dumps({"source": os.path.abspath(path),
                                     "frames": frames, "rate": rate}))
 
+    else:
+        _touch(meta)                             # last used: the cache size limit keeps it
     info = json.loads(meta.read_text())
     frames = int(info["frames"])
     data = np.memmap(raw, dtype=np.float32, mode="r", shape=(frames, 2))
@@ -455,6 +457,7 @@ def video_visual(path: str) -> VideoVisual:
     if cached.exists():
         try:
             z = np.load(cached)
+            _touch(cached)
             blob, offs = z["blob"].tobytes(), z["offsets"]
             thumbs = [blob[offs[i]:offs[i + 1]] for i in range(len(offs) - 1)]
             peaks = z["peaks"] if z["has_peaks"] else None
@@ -478,13 +481,147 @@ def video_visual(path: str) -> VideoVisual:
     return VideoVisual(dur, times, thumbs, peaks)
 
 
-def clear_cache() -> int:
-    """Delete all decoded files. Returns bytes freed."""
-    freed = 0
+# ------------------------------------------------------------------ the cache folder
+#
+# Every decoded file is a group of files that share one key: KEY.f32 (the audio),
+# KEY.json, KEY.peaks.npy, KEY.wave.npy, KEY.loudness.json, or KEY.video.npz for a
+# video's frames.  A group's newest modification time is when it was last used
+# (load_audio and video_visual touch it on every reuse), so the cache can be kept
+# under a size by removing the groups that haven't been used for the longest.
+
+PART_MAX_AGE = 24 * 3600     # a ".part" left this long is from a crash, not a decode in progress
+
+
+@dataclass
+class CacheEntry:
+    key: str
+    size: int                # bytes, all the group's files
+    last_used: float         # time.time() seconds
+    source: str              # the file it was decoded from ("" if not known)
+    files: list
+
+
+def _touch(path: Path) -> None:
+    try:
+        os.utime(path)
+    except OSError:
+        pass
+
+
+def _is_key(name: str) -> bool:
+    k = name.split(".", 1)[0]
+    return len(k) == 40 and all(ch in "0123456789abcdef" for ch in k)
+
+
+def cache_entries() -> list[CacheEntry]:
+    """What is in the cache, one entry per decoded file, least recently used first."""
+    groups: dict[str, list] = {}
+    for f in cache_dir().iterdir():
+        if f.is_file() and _is_key(f.name) and ".part" not in f.name:
+            groups.setdefault(f.name.split(".", 1)[0], []).append(f)
+    out = []
+    for key, files in groups.items():
+        size, last = 0, 0.0
+        live = []
+        for f in files:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            size += st.st_size
+            last = max(last, st.st_mtime)
+            live.append(f)
+        source = ""
+        try:
+            source = json.loads((cache_dir() / f"{key}.json").read_text()).get("source", "")
+        except (OSError, ValueError, AttributeError):
+            pass
+        out.append(CacheEntry(key, size, last, source, live))
+    out.sort(key=lambda e: e.last_used)
+    return out
+
+
+def cache_size() -> tuple[int, int]:
+    """(bytes, decoded files) of everything in the cache folder."""
+    total, keys = 0, set()
     for f in cache_dir().iterdir():
         try:
-            freed += f.stat().st_size
-            f.unlink()
+            if f.is_file():
+                total += f.stat().st_size
+                if _is_key(f.name) and ".part" not in f.name:
+                    keys.add(f.name.split(".", 1)[0])
         except OSError:
             pass
+    return total, len(keys)
+
+
+def keys_in_use(paths, rate: int) -> set[str]:
+    """The cache keys of these files: their audio at this rate, and their video frames."""
+    keys = set()
+    for p in paths:
+        for r in (rate, 0):
+            try:
+                keys.add(_key(p, r))
+            except OSError:
+                pass             # missing file: it has nothing in the cache to keep
+    return keys
+
+
+def _remove(entry: CacheEntry) -> int:
+    freed = 0
+    for f in entry.files:
+        try:
+            size = f.stat().st_size
+            f.unlink()
+            freed += size
+        except OSError:
+            pass                 # in use (Windows keeps mapped files) or already gone
+    return freed
+
+
+def _remove_stale_parts() -> int:
+    import time
+    freed = 0
+    now = time.time()
+    for f in cache_dir().iterdir():
+        if ".part" not in f.name:
+            continue
+        try:
+            st = f.stat()
+            if now - st.st_mtime > PART_MAX_AGE:
+                f.unlink()
+                freed += st.st_size
+        except OSError:
+            pass
+    return freed
+
+
+def trim_cache(limit: int, keep: "set[str] | None" = None) -> int:
+    """Remove the least recently used decoded files until the cache is under
+    `limit` bytes.  Keys in `keep` (the open show's files) are never removed, even if
+    the cache stays over the limit.  Returns bytes freed."""
+    freed = _remove_stale_parts()
+    if limit <= 0:
+        return freed
+    keep = keep or set()
+    entries = cache_entries()
+    total = sum(e.size for e in entries)
+    for e in entries:                      # oldest first
+        if total <= limit:
+            break
+        if e.key in keep:
+            continue
+        got = _remove(e)
+        total -= got
+        freed += got
+    return freed
+
+
+def clear_cache(keep: "set[str] | None" = None) -> int:
+    """Delete the decoded files, except the keys in `keep`. Returns bytes freed."""
+    keep = keep or set()
+    freed = _remove_stale_parts()
+    for e in cache_entries():
+        if e.key not in keep:
+            freed += _remove(e)
     return freed

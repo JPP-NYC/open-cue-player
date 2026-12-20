@@ -646,8 +646,15 @@ networks if you use OSC.
 - **Add cues:** drag audio or video files (or a whole folder) into the cue list.
 - **GO:** press **Space**. The cue marked ▶ plays and the marker moves down.
   Click any cue (or use the arrow keys) to choose what plays next.
-- **Fade & GO:** **Shift+Space** fades out everything playing (2 s by
-  default) while the cue marked ▶ starts.
+- **Fade & GO:** **Shift+Space** (or the **FADE & GO** button next to GO)
+  fades out everything playing (2 s by default) while the cue marked ▶ starts.
+- **Fade out other audio:** each audio cue has a **Fade out other audio** box
+  and time on its Fade shape line. When the cue starts (after its delay), any
+  other audio already playing fades out over that time (3 s by default) and
+  stops, so one song takes over from the last without a Stop cue. Untick it
+  on sound effects that play over the music. Cues started with it (its group,
+  ⇊) keep playing, and video isn't touched. New audio cues start with it
+  ticked; cues in shows saved before this option start with it off.
 - **Stop:** **Esc** fades everything out (1 s by default).
   **Esc twice** stops instantly.
 - **Pause:** **P** (or PAUSE) fades out and holds everything; **P** again
@@ -702,6 +709,9 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Buffer size:** 512 is a good start. If you hear crackles, use 1024.
 - **Fade & GO fade:** how long Shift+Space takes to fade out what's
   playing (2 s).
+- **New audio cues fade out other audio:** whether new audio cues start with
+  **Fade out other audio** ticked (on), and its fade time (3 s). Cues already
+  in a show keep their own setting.
 - **Pause fade:** how long P takes to fade out what's playing before it holds,
   and to bring it back (0.5 s).
 - **Double-GO protection:** a second Space within 0.3 s is ignored.
