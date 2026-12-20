@@ -130,7 +130,8 @@ def main():
         return until is None
 
     def voice(cid):
-        return next((v for v in list(w.engine._voices) if v.cue_id == cid), None)
+        return next((v for v in list(w.engine._voices)          # (not one kept for UNDO)
+                     if v.cue_id == cid and v.parked is None), None)
 
     def quiet():
         w.panic()

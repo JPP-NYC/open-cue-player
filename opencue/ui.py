@@ -38,6 +38,7 @@ from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
 from opencue.nowplaying import NowEntry, NowLanes
+from opencue.undogo import UNDO_WINDOW, UndoGo
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
@@ -3288,6 +3289,7 @@ class MainWindow(QMainWindow):
         self._load_at: dict[str, float] = {}          # Load to time: cue id -> seconds in
         self._vamp_live: set[str] = set()             # cues started with a vamp, not devamped yet
         self._countdown: tuple | None = None          # (ends at, monotonic; label) for the stage display
+        self.undo_go = UndoGo(self)                   # UNDO: take back the last GO / STOP for a few s
         self.cart_win = None
         self.remote = None                            # the web remote / stage display server
         self._hotkeys: dict[str, str] = {}            # "F5" -> cue id
@@ -3330,6 +3332,7 @@ class MainWindow(QMainWindow):
             theme.apply(QApplication.instance(), settings.look, settings.text_scale)
         self._build_ui()
         self._build_menus()
+        self._undo_changed()
         self._build_tools()
         self._restyle()
         self._apply_go_key()
@@ -3413,6 +3416,7 @@ class MainWindow(QMainWindow):
 
     def reconnect_audio(self):
         """File ▸ Reconnect Audio Output: find the sound devices again and reopen them."""
+        self.undo_go.forget()
         self._stop_requested.update(self._top_running)
         self.engine.stop()
         if self.aud_engine is not None:
@@ -3518,6 +3522,13 @@ class MainWindow(QMainWindow):
         self.pause_btn = BigButton("PAUSE", "pauseBtn", "Pause everything playing (P): a quick "
                                    "fade, then it holds its place. P again carries on.", 130, size=19)
         self.pause_btn.set_key("P")
+        self.undo_btn = BigButton("UNDO", "undoBtn", "", 92, size=16)
+        self.undo_btn.set_key("⌫")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last_go)
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setInterval(100)
+        self._undo_timer.timeout.connect(self._undo_tick)
         self.go_btn.clicked.connect(self._go_clicked)
         self.stop_btn.clicked.connect(self.stop_all)
         self.pause_btn.clicked.connect(self.toggle_pause)
@@ -3526,6 +3537,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.fade_go_btn)
         top.addWidget(self.stop_btn)
         top.addWidget(self.pause_btn)
+        top.addWidget(self.undo_btn)
 
         # NOW PLAYING: a VIDEO lane (one row per screen) and an AUDIO lane (one row per
         # cue), the playing strip leading its cue's lane, each row with Pause/Fade/Stop;
@@ -3698,6 +3710,8 @@ class MainWindow(QMainWindow):
         act(m, "Stop All (fade)\tEsc", self.stop_all)
         act(m, "Stop All Instantly\tEsc Esc", self.panic)
         self.pause_act = act(m, "Pause / Resume\tP", self.toggle_pause)
+        self.undo_act = act(m, "Undo Last GO / STOP\tBackspace", self.undo_last_go)
+        self.undo_act.setEnabled(False)
         self.a_goto = act(m, "Go to Cue…", self.focus_jump, "Ctrl+J")
         self.a_timeline = act(m, "Timeline Window…", lambda: self.open_timeline(), "Ctrl+Shift+T")
         self.a_cart = act(m, "Cart (sound effects pad)…", lambda: self.open_cart(), "Ctrl+Shift+K")
@@ -3820,6 +3834,7 @@ class MainWindow(QMainWindow):
         self.fade_go_btn.restyle()
         self.stop_btn.restyle()
         self.pause_btn.restyle()
+        self.undo_btn.restyle()
         cap = theme.font(-1, bold=True)
         cap.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 110)
         self.now_caption.setFont(cap)
@@ -5522,20 +5537,41 @@ class MainWindow(QMainWindow):
         if item is None:
             self.flash("End of the cue list. Click a cue to set what GO fires next.")
             return
-        last, _ = self._fire_from_list(item)
-        self._advance_from(last)
+        cue = self.show_.find(item.data(0, ROLE_ID))
+        began = cue is not None and self.undo_go.begin(
+            f"GO on {cue.number} {cue.name}".replace("  ", " ").strip(), self._go_fade(cue))
+        try:
+            last, _ = self._fire_from_list(item)
+            self._advance_from(last)
+        finally:
+            if began:
+                self.undo_go.end()
+
+    def _go_fade(self, cue: Cue) -> float:
+        """How long what this GO stops takes to fade (UNDO's clock): "Fade out other
+        audio" if the cue has it, else the quick fade of a cue started again."""
+        fades = [c.fade_others_time for c in (cue, *cue.children)
+                 if c.kind == "audio" and c.fade_others]
+        return max(fades) if fades else 0.03
 
     def fade_go(self):
         """Shift + GO key: everything playing fades out (the Fade & GO time in
         Settings) while the cue at the GO marker starts, a crossfade."""
         if time.monotonic() - self.last_go < self.settings.double_go:
             return
-        if self._standby_item() is not None:
-            fade = self.settings.fade_go
-            if self._running:
-                self.flash(f"Fade & GO: what was playing fades out over {fade:.1f} s.")
-            self._stop_everything(fade)
-        self.go()
+        sb = self._standby()
+        began = sb is not None and self.undo_go.begin(
+            f"Fade & GO on {sb.number} {sb.name}".replace("  ", " ").strip(), self.settings.fade_go)
+        try:
+            if sb is not None:
+                fade = self.settings.fade_go
+                if self._running:
+                    self.flash(f"Fade & GO: what was playing fades out over {fade:.1f} s.")
+                self._stop_everything(fade)
+            self.go()
+        finally:
+            if began:
+                self.undo_go.end()
 
     def _go_clicked(self):
         """The GO button: Shift+click is Fade & GO."""
@@ -5705,6 +5741,7 @@ class MainWindow(QMainWindow):
         ▶ Play on a single cue starts it straight away; GO honours its delay.
         `extra_delay` pushes the whole thing later (used by auto-follow)."""
         top = self.show_.parent_of(cue.id) or cue
+        self.undo_go.note_fired(cue, top)
         gone_by = honor_delay or extra_delay > 0       # GO, ↓, ⇊ or a trigger (not ▶ Play)
         if gone_by and not (cue.armed and top.armed):
             if top is cue:                             # passes over: ↓ still carries on after it
@@ -6009,6 +6046,7 @@ class MainWindow(QMainWindow):
             return False
         self._sent[cue.id] = (time.time(), True, what)
         self._refresh_row(cue)
+        self.undo_go.note_sent(cue)                  # (UNDO can't take it back: it says so)
         return True
 
     def _fire_send(self, cue: Cue, delay: float) -> bool:
@@ -6522,6 +6560,7 @@ class MainWindow(QMainWindow):
     def _cancel_pending(self, cue_id: str | None = None):
         for cid in list(self._pending):
             if cue_id is None or cid == cue_id:
+                self.undo_go.note_cancelled(cid, self._pending[cid])
                 self._pending.pop(cid).stop()
                 self._pending_left.pop(cid, None)
 
@@ -6745,14 +6784,71 @@ class MainWindow(QMainWindow):
             return
         self.last_esc = now
         fade = self.settings.stop_fade
-        self._stop_everything(fade)
+        began = self.undo_go.begin("STOP", fade)
+        try:
+            self._stop_everything(fade)
+        finally:
+            if began:
+                self.undo_go.end()
         if self._running:
             self.flash(f"Stopping everything ({fade:.1f} s fade). Press Esc again to stop instantly.")
 
-    def panic(self):
-        self._stop_everything(0.0)
+    def panic(self, undoable: bool = True):
+        """Stop everything instantly (Esc twice). After a STOP, UNDO takes back both.
+        `undoable` False: a new show is coming, nothing to go back to."""
+        began = undoable and self.undo_go.begin("STOP", 0.0, merge=True)
+        try:
+            self._stop_everything(0.0)
+        finally:
+            if began:
+                self.undo_go.end()
+        if not undoable:
+            self.undo_go.forget()
         self.last_esc = 0.0
         self.flash("Stopped instantly.")
+
+    # ------------------------------------------------------------ UNDO
+
+    def _go_marker_id(self) -> str | None:
+        cur = self.tree.currentItem()
+        return cur.data(0, ROLE_ID) if cur is not None else None
+
+    def undo_last_go(self):
+        """UNDO (Backspace): take back the last GO, Fade & GO or STOP, for a few seconds."""
+        msg = self.undo_go.undo()
+        if msg is None:
+            self.flash(f"Nothing to undo. UNDO takes back the last GO or STOP for "
+                       f"{UNDO_WINDOW:.0f} seconds.")
+            return
+        self.flash(msg, error="Already sent" in msg, ms=10000 if "Already sent" in msg else 6000)
+
+    def _undo_changed(self):
+        """The UNDO button: lit with its countdown while there is something to undo."""
+        on = self.undo_go.available()
+        if on and not self._undo_timer.isActive():
+            self._undo_timer.start()
+        btn = self.undo_btn
+        if btn.property("live") != on:
+            btn.setProperty("live", on)
+            for wdg in [btn, *btn.findChildren(QLabel)]:
+                wdg.style().unpolish(wdg)
+                wdg.style().polish(wdg)
+        btn.setEnabled(on)
+        self.undo_act.setEnabled(on)
+        left = self.undo_go.left()
+        btn.set_key(f"⌫  {int(left) + 1} s" if on else "⌫")
+        rec = self.undo_go.rec
+        btn.setToolTip(f"Undo {rec.what} ({int(left) + 1} s left): Backspace" if on and rec else
+                       f"UNDO (Backspace): for {UNDO_WINDOW:.0f} seconds after a GO or STOP, "
+                       "take it back: what it started stops, what it stopped carries on "
+                       "from where it was, and the GO marker goes back.")
+
+    def _undo_tick(self):
+        if self.undo_go.rec is not None and not self.undo_go.available():
+            self.undo_go.forget()                     # time's up: let the stopped sound go
+        if not self.undo_go.available():
+            self._undo_timer.stop()
+        self._undo_changed()
 
     def _stop_everything(self, fade: float):
         """Stop every cue (audio, video, playlists, cues still waiting to start)
@@ -7102,7 +7198,7 @@ class MainWindow(QMainWindow):
     def new_show(self):
         if not self._confirm_discard():
             return
-        self.panic()
+        self.panic(undoable=False)
         self.show_ = Show()
         self._suggested_name = None
         self._forget_unused_media(self.show_)
@@ -7124,7 +7220,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:                    # noqa: BLE001
             QMessageBox.warning(self, "Open show", f"Could not open {file}:\n{exc}")
             return False
-        self.panic()
+        self.panic(undoable=False)
         self.show_ = show
         self._suggested_name = None
         self._forget_unused_media(show)
@@ -7181,7 +7277,7 @@ class MainWindow(QMainWindow):
                                                           str(Path(path).parent))
                 if folder:
                     result = convert(ws, list_index, dirs + [folder])
-        self.panic()
+        self.panic(undoable=False)
         self.show_ = result.show
         self._suggested_name = ws.name
         self._forget_unused_media(result.show)
@@ -7372,6 +7468,7 @@ class MainWindow(QMainWindow):
         audio_changed, rate_changed = dlg.apply()
         self.media.cache_limit = self.settings.cache_limit_gb * 1000 ** 3
         if audio_changed:
+            self.undo_go.forget()
             self._stop_requested.update(self._top_running)
             self.engine.stop()
             self.engine = self._make_engine()
@@ -7405,6 +7502,7 @@ class MainWindow(QMainWindow):
             f"P — Pause everything playing ({self.settings.pause_fade:.1f} s fade, set in Settings); "
             "P again resumes\n"
             "Esc twice — Stop all instantly\n"
+            f"Backspace — UNDO the last GO, Fade & GO or STOP (for {UNDO_WINDOW:.0f} s after it)\n"
             "Up / Down — choose what GO fires next\n"
             "Ctrl+P — play the selected cue without moving\n"
             "Ctrl+I — add files (or drag them into the list)\n"
@@ -7412,7 +7510,7 @@ class MainWindow(QMainWindow):
             "Ctrl+G — group the selected cues    Ctrl+Shift+G — ungroup\n"
             "Delete — delete the selected cue\n"
             "Ctrl+S — save    Ctrl+O — open    Ctrl+N — new show\n\n"
-            "Ctrl+Z — undo    Ctrl+Shift+Z or Ctrl+Y — redo\n"
+            "Ctrl+Z — undo an edit    Ctrl+Shift+Z or Ctrl+Y — redo\n"
             "Ctrl+T — add a Stop cue (fades out what's playing)\n"
             "Ctrl+B — black screen on the video screens, on/off\n"
             "Ctrl+Shift+F — add a Fade cue (changes a playing cue's level)\n"
@@ -7507,6 +7605,15 @@ class KeyFilter(QObject):
                 return False
             if not ev.isAutoRepeat():
                 self.w.toggle_pause()
+            return True
+        if key == Qt.Key.Key_Backspace and key not in go_keys and not (
+                ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+            if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None \
+                    or not self.w.keys_here() or isinstance(QApplication.focusWidget(), self.TYPING) \
+                    or isinstance(QApplication.focusWidget(), QKeySequenceEdit):
+                return False                   # Backspace in a field deletes text
+            if not ev.isAutoRepeat():
+                self.w.undo_last_go()          # UNDO: take back the last GO / STOP
             return True
         if key not in go_keys and key != Qt.Key.Key_Escape:
             return self._hotkey(ev)

@@ -126,7 +126,8 @@ class Voice:
                  "declick_left", "declick_total", "wait",
                  "ramp_from", "ramp_to", "ramp_left", "ramp_total",
                  "stop_left", "stop_total", "done",
-                 "pause_x", "pause_step", "held", "shape", "loop_a", "loop_b")
+                 "pause_x", "pause_step", "held", "shape", "loop_a", "loop_b",
+                 "parked", "park_was_paused")
 
     def __init__(self, cue_id, asset: AudioAsset, start_s, end_s,
                  level_db, fade_in_s, fade_out_s, outs=(0, 1), from_s=None,
@@ -165,6 +166,8 @@ class Voice:
         self.pause_step = 0.0        # per frame: < 0 fading into the pause, > 0 coming back
         self.held = False            # paused: the position (and any delay) stands still
         self.shape = shape           # fade in / out shape (see shaped())
+        self.parked = None           # UNDO: stopped, but kept (silent, in place) for this token
+        self.park_was_paused = False
         self.loop_a = self.loop_b = -1   # vamp: from loop_b back to loop_a, until devamp()
         if vamp is not None:
             a = max(self.start, int(vamp[0] * r))
@@ -209,6 +212,34 @@ class Voice:
     @property
     def paused(self) -> bool:
         return self.held or self.pause_step < 0
+
+    def park(self, frames: int, token) -> None:
+        """Stop it the UNDO way: fade out over `frames` like a stop, then hold its
+        place (silent) instead of ending, so UNDO can bring it back from there."""
+        if self.done:
+            return
+        if self.parked is None:
+            self.park_was_paused = self.paused
+        self.parked = token
+        if self.held:
+            return
+        if self.wait > 0 or frames <= 0:      # not started yet, or no fade: silent now
+            self.held = True
+            self.pause_step = 0.0
+            if self.wait <= 0:
+                self.pause_x = 0.0
+            return
+        step = -1.0 / frames
+        self.pause_step = min(self.pause_step, step) if self.pause_step < 0 else step
+
+    def unpark(self, frames: int) -> None:
+        """UNDO: carry on from where it was stopped, fading back in (a cue that was
+        paused before stays paused)."""
+        if self.parked is None:
+            return
+        self.parked = None
+        if not self.park_was_paused:
+            self.resume(frames)
 
     def begin_stop(self, frames: int) -> None:
         if frames <= 0 or self.wait > 0 or self.held:   # not started yet, or paused (silent)
@@ -334,9 +365,10 @@ class Voice:
     def status(self) -> VoiceStatus:
         r = self.asset.rate
         # elapsed is negative while the cue is still waiting out its delay
+        parked = self.parked is not None      # fading out for a stop that UNDO could take back
         return VoiceStatus(self.cue_id, (self.pos - self.start - self.wait) / r,
-                           (self.end - self.start) / r, self.stop_left >= 0, self.paused,
-                           self.loop_b > 0)
+                           (self.end - self.start) / r, self.stop_left >= 0 or parked,
+                           self.paused and not parked, self.loop_b > 0)
 
 
 class AudioEngine:
@@ -360,6 +392,10 @@ class AudioEngine:
         self._stream = None
         self._clock: threading.Thread | None = None
         self._clock_run = False
+        # UNDO (audio thread only): while a GO or STOP is captured, stops park their
+        # voices instead of ending them, and what the action changed is noted here
+        self._cap = None                          # token of the action being captured
+        self._caps: dict = {}                     # token -> {"added", "levels", "loops"}
 
     # ----------------------------------------------------------- lifecycle
 
@@ -413,6 +449,8 @@ class AudioEngine:
             self._clock = None
         self._voices.clear()
         self._status = {}
+        self._cap = None
+        self._caps = {}
         while True:              # commands nobody will run: they hold voices (and files)
             try:
                 self._cmds.get_nowait()
@@ -521,6 +559,25 @@ class AudioEngine:
         plays on to its end."""
         self._cmds.put(("devamp", cue_id))
 
+    # UNDO: the window wraps a GO, Fade & GO or STOP in capture_start / capture_end.
+    # Stops in between park their voices (silent, in place) instead of ending them;
+    # undo() brings those back and stops what the action started; forget() lets the
+    # parked voices go for good (the UNDO time is over, or another GO came).
+
+    def capture_start(self, token) -> None:
+        self._cmds.put(("cap", token))
+
+    def capture_end(self) -> None:
+        self._cmds.put(("cap", None))
+
+    def undo(self, token, fade_in: float = 0.3, fade_out: float = 0.15) -> None:
+        self._cmds.put(("undo", token, int(max(0.0, fade_in) * self.rate),
+                        int(max(0.005, fade_out) * self.rate)))
+
+    def forget(self, token=None) -> None:
+        """Parked voices of this token (None = all) end now."""
+        self._cmds.put(("forget", token))
+
     def is_vamping(self, cue_id: str) -> bool:
         st = self._status.get(cue_id)
         return bool(st and st.vamping)
@@ -550,6 +607,19 @@ class AudioEngine:
         if status and getattr(status, "output_underflow", False):
             self.underruns += 1
         voices = self._voices
+        cap = self._caps.get(self._cap) if self._cap is not None else None
+
+        def stop(v, frames):
+            # captured (UNDO can take it back): park it, unless the same GO started it
+            if cap is not None and v.stop_left < 0 and v.serial not in cap["added"]:
+                v.park(frames, self._cap)
+            else:
+                v.begin_stop(frames)
+
+        def note_level(v):
+            if cap is not None and v.serial not in cap["levels"]:
+                cap["levels"][v.serial] = (v, v.target)
+
         while True:
             try:
                 cmd = self._cmds.get_nowait()
@@ -558,40 +628,62 @@ class AudioEngine:
             op = cmd[0]
             if op == "add":
                 voices.append(cmd[1])
+                if cap is not None:
+                    cap["added"].add(cmd[1].serial)
             elif op == "stop":
                 for v in voices:
                     if v.cue_id == cmd[1]:
-                        v.begin_stop(cmd[2])
+                        stop(v, cmd[2])
             elif op == "stop_all":
                 for v in voices:
-                    v.begin_stop(cmd[1])
+                    stop(v, cmd[1])
             elif op == "stop_older":
                 for v in voices:
                     if v.serial < cmd[1]:
-                        v.begin_stop(cmd[2])
+                        stop(v, cmd[2])
             elif op == "level":
                 for v in voices:
                     if v.cue_id == cmd[1]:
+                        note_level(v)
                         v.target = cmd[2]
                         v.ramp_left = 0
             elif op == "pause":
                 for v in voices:
-                    if cmd[2] is None or v.cue_id == cmd[2]:
+                    if (cmd[2] is None or v.cue_id == cmd[2]) and v.parked is None:
                         v.pause(cmd[1])
             elif op == "resume":
                 for v in voices:
-                    if (cmd[2] is None or v.cue_id == cmd[2]) and v.cue_id not in cmd[3]:
+                    if (cmd[2] is None or v.cue_id == cmd[2]) and v.cue_id not in cmd[3] \
+                            and v.parked is None:        # a stopped cue stays stopped
                         v.resume(cmd[1])
             elif op == "devamp":
                 for v in voices:
                     if cmd[1] is None or v.cue_id == cmd[1]:
+                        if cap is not None and v.loop_b > 0:
+                            cap["loops"].append((v, v.loop_a, v.loop_b))
                         v.devamp()
             elif op == "ramp":
                 for v in voices:
                     if v.cue_id == cmd[1]:
+                        note_level(v)
                         v.ramp_from = gain_to_db(v.level)
                         v.ramp_to = max(-60.0, cmd[2])
                         v.ramp_left = v.ramp_total = cmd[3]
+            elif op == "cap":
+                self._cap = cmd[1]
+                if cmd[1] is not None:
+                    self._caps.setdefault(cmd[1], {"added": set(), "levels": {}, "loops": []})
+                cap = self._caps.get(self._cap) if self._cap is not None else None
+            elif op == "undo":
+                self._undo(voices, cmd[1], cmd[2], cmd[3])
+            elif op == "forget":
+                for v in voices:
+                    if v.parked is not None and (cmd[1] is None or v.parked == cmd[1]):
+                        v.done = True
+                if cmd[1] is None:
+                    self._caps.clear()
+                else:
+                    self._caps.pop(cmd[1], None)
 
         outdata.fill(0.0)
         for v in voices:
@@ -602,6 +694,30 @@ class AudioEngine:
         self.peak = np.abs(outdata).max(axis=0) if frames else self.peak
         status = {}
         for v in voices:      # a playing voice wins over a later one still waiting to start
+            if v.parked is not None and v.held:
+                continue      # stopped (only UNDO could bring it back)
             if v.cue_id not in status or v.wait <= 0:
                 status[v.cue_id] = v.status()
         self._status = status
+
+    def _undo(self, voices, token, in_frames: int, out_frames: int) -> None:
+        """(audio thread) UNDO: voices the action stopped carry on from where they
+        were stopped, voices it started stop, levels and vamps it changed come back."""
+        cap = self._caps.pop(token, None)
+        if self._cap == token:
+            self._cap = None
+        for v in voices:
+            if v.parked == token:
+                v.unpark(in_frames)
+            elif cap is not None and v.serial in cap["added"]:
+                v.begin_stop(out_frames)
+        if cap is None:
+            return
+        for v, target in cap["levels"].values():
+            if not v.done and v.parked is None:   # a Fade cue the GO ran: back to the old level
+                v.ramp_from = gain_to_db(v.level)
+                v.ramp_to = max(-60.0, gain_to_db(target))
+                v.ramp_left = v.ramp_total = max(1, in_frames)
+        for v, a, b in cap["loops"]:              # a Devamp the GO ran: it vamps again
+            if not v.done and v.pos < b:
+                v.loop_a, v.loop_b = a, b

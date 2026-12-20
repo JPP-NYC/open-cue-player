@@ -1,8 +1,9 @@
-# Open Cue Player — prototype 0.17
+# Open Cue Player — prototype 0.18
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
-the next cue, Esc stops everything. Audio and video cues, fades,
+the next cue, Esc stops everything, and Backspace takes back the last GO or
+STOP for 5 seconds. Audio and video cues, fades,
 drag-to-trim on the waveform, markers, group cues with a Timeline window,
 auto-follow, and a picker for each cue's output or screen.
 
@@ -11,6 +12,28 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18: UNDO, and NOW PLAYING lanes
+
+- **UNDO** (the button next to PAUSE, or **Backspace**): for 5 seconds after
+  a GO, Fade & GO or STOP, take it back. Pressed GO too early, or Esc by
+  accident? UNDO:
+  - stops what the mistake started (a short fade),
+  - brings back what it stopped, **from the exact spot where it stopped**,
+    fading back in (a cue that was paused stays paused),
+  - takes back a Fade cue or Devamp that GO ran, lets a cue that was waiting
+    out its delay wait out the rest, starts a video again where it went dark,
+  - puts the GO marker back where it was.
+
+  The button lights up with its countdown; after 5 seconds (or the next GO or
+  STOP) it goes grey and the stopped sound is let go. Esc Esc (stop instantly)
+  is taken back in one go. What UNDO can't take back: lighting, MIDI and OSC
+  cues already sent (it says which, so you can go back on the desk), and a ↓
+  auto-follow that fired later on its own.
+- **NOW PLAYING lanes**: a VIDEO lane and an AUDIO lane, each playing cue with
+  its own Pause, Fade and Stop (see "Using it" below). By zilinskas.
+- **Edit | Show switch** at the right of the status bar: the same as
+  Show ▸ Show Mode (Ctrl+L). By zilinskas.
 
 ## New in 0.17: tools for running a show
 
@@ -659,6 +682,10 @@ networks if you use OSC.
   **Esc twice** stops instantly.
 - **Pause:** **P** (or PAUSE) fades out and holds everything; **P** again
   resumes from the same spot.
+- **UNDO:** **Backspace** (or UNDO) for 5 seconds after a GO, Fade & GO or
+  STOP takes it back: what it started stops, what it stopped carries on from
+  where it stopped, and the GO marker goes back. Network / MIDI cues already
+  sent can't be unsent.
 - **NOW PLAYING** splits what is playing into a **VIDEO** lane (one row per
   screen) and an **AUDIO** lane (one row per cue, oldest first). The big
   waveform strip leads the lane of its cue. Each row has its own buttons:
@@ -771,8 +798,8 @@ self-test lists what the player found:
 The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
-`tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`, and
-`tests.test_video <a bright video file>`.
+`tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
+`tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to
