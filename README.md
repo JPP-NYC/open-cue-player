@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18
+# Open Cue Player — prototype 0.18.1
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,19 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.1: line up a group's cues right in the cue panel
+
+- Select a group: the timeline in the cue panel now shows **every cue of the
+  group at once, each with its waveform**, in lanes that grow to fill the room
+  there is. Drag the line between the cue list and the cue panel up to give it
+  more (it's remembered).
+- **Zoom** with **− / + / Fit** in the group's row, or **Ctrl+wheel** over the
+  timeline (around the mouse), up to 3,200 %.
+- Everything the Timeline window does works there too: drag a cue to slide
+  it (it snaps; **Shift** = fine steps, no snapping), drag past GO to cut its
+  start, drag its left or right edge to trim it, **← / →** to nudge the selected
+  cue by 10 ms (Shift: 1 ms). The Timeline window stays, for a second screen.
 
 ## New in 0.18: UNDO, and NOW PLAYING lanes
 
