@@ -237,6 +237,45 @@ def main():
     assert abs(wave.cursor - 7.0) < 0.05 and abs(band.start - 6.0) < 0.01   # a click still listens
     w.grab().save(str(SHOTS / "slide-2-cue-panel.png"))
     print("ok  cue panel: drag the bright part to slide the excerpt (same length, same fades)")
+
+    # ------------------------------------------------------------ cue panel: the group, zoomed
+    w.select_cue(g.id)
+    wait(0.4)
+    insp = w.inspector
+    ptl, z = insp.timeline, insp.tl_zoom
+    assert insp.view_stack.currentWidget() is insp.tl_scroll
+    assert z.zoom == 1.0 and z.label.text() == "100 %" and not z.out_btn.isEnabled()
+    assert len(ptl.lanes) == 2 and all(x.peaks is not None for x in ptl.lanes), "waveforms"
+    assert ptl.lane_h >= 36, ptl.lane_h              # tall enough to draw them
+    vw = insp.tl_scroll.viewport().width()
+    z.step(1)
+    z.step(1)
+    wait(0.3)
+    assert z.zoom == 2.0 and z.label.text() == "200 %" and z.out_btn.isEnabled()
+    assert ptl.minimumWidth() >= 2 * insp.tl_scroll.viewport().width() - 2, (ptl.minimumWidth(), vw)
+    ptl.zoomRequested.emit(1, 200.0)                 # Ctrl+wheel over the timeline
+    wait(0.3)
+    assert z.zoom == 3.0
+    insp.tl_scroll.horizontalScrollBar().setValue(0)  # (the names column floats over the left)
+    wait(0.2)
+    pps = ptl._px_per_s()
+    i = next(k for k, x in enumerate(ptl.lanes) if x.cue_id == vocal.id)
+    r = ptl._bar(i, ptl.lanes[i])
+    p0 = QPoint(int(r.left() + 40), int(r.center().y()))
+    before = vocal.delay
+    shift = Qt.KeyboardModifier.ShiftModifier        # fine steps, no snapping
+    QTest.mousePress(ptl, Qt.MouseButton.LeftButton, shift, p0)
+    QTest.mouseMove(ptl, p0 + QPoint(int(0.25 * pps), 0))
+    QTest.mouseMove(ptl, p0 + QPoint(int(0.5 * pps), 0))
+    QTest.mouseRelease(ptl, Qt.MouseButton.LeftButton, shift, p0 + QPoint(int(0.5 * pps), 0))
+    wait(0.2)
+    assert abs(vocal.delay - (before + 0.5)) < 0.02, (before, vocal.delay)
+    w.grab().save(str(SHOTS / "slide-3-group-panel-zoomed.png"))
+    z.set(1.0)                                       # Fit
+    wait(0.2)
+    assert ptl.minimumWidth() == 0 and z.label.text() == "100 %"
+    print("ok  cue panel: the group's cues together, with waveforms; zoom (− + Fit, Ctrl+wheel); "
+          "drag while zoomed")
     print("all slide tests passed")
     os._exit(0)                       # no "save changes?" question at the end
 

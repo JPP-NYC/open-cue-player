@@ -25,17 +25,20 @@ The red line is where it's playing: drag it, or click the ruler or any empty
 spot, to jump there. When nothing plays, a click sets the green start point
 for ▶ Play, and a double-click plays from there.
 
-The same widget draws the small timeline in the cue panel and the big one in
-the Timeline window (taller lanes, with each cue's waveform in its bar).
+The same widget draws the timeline in the cue panel and the big one in the
+Timeline window. Both show each cue's waveform in its bar (once a lane is tall
+enough), and both zoom (TimelineZoom: −, +, Fit, Ctrl+wheel). In the cue panel
+the lanes grow to fill the room there is, so every cue of the group is seen at
+once, big enough to line them up.
 """
 
 from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QLabel, QSizePolicy, QToolButton, QWidget
 
 from opencue import theme
 from opencue.waveform import wave_pixmap
@@ -669,3 +672,93 @@ class GroupTimeline(QWidget):
             if s >= target:
                 return float(s)
         return float(math.ceil(target / 600) * 600)
+
+
+ZOOMS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0)
+FIT_LANE_MAX = 96                     # px: the tallest a lane grows to fill the room (fit_lanes)
+
+
+class TimelineZoom(QObject):
+    """Zoom for a GroupTimeline inside a QScrollArea: −, + and Fit buttons (put
+    `widgets()` in a layout), and Ctrl+wheel over the timeline, around the mouse.
+    Zoom 2 = the whole group is twice as wide as what's visible.
+
+    `fit_lanes`: the lanes grow (up to FIT_LANE_MAX) to fill the height there is,
+    so all the group's cues are seen at once, with their waveforms."""
+
+    def __init__(self, timeline: GroupTimeline, scroll, parent=None, fit_lanes: bool = False):
+        super().__init__(parent or scroll)
+        self.tl = timeline
+        self.scroll = scroll
+        self.fit_lanes = fit_lanes
+        self.base_lane_h = timeline.lane_h
+        self.zoom = 1.0
+
+        def tool(text, tip, slot):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(slot)
+            return b
+        self.out_btn = tool("−", "Zoom out (Ctrl+wheel over the timeline)", lambda: self.step(-1))
+        self.in_btn = tool("+", "Zoom in (Ctrl+wheel over the timeline, around the mouse)",
+                           lambda: self.step(1))
+        self.fit_btn = tool("Fit", "Show the whole group", lambda: self.set(1.0))
+        self.label = QLabel("100 %")
+        self.label.setProperty("role", "dim")
+        self.label.setMinimumWidth(48)
+        self.label.setAlignment(Qt.AlignCenter)
+        timeline.zoomRequested.connect(lambda d, x: self.step(d, x))
+        scroll.viewport().installEventFilter(self)
+        self.refresh_buttons()
+
+    def widgets(self) -> list:
+        return [self.out_btn, self.label, self.in_btn, self.fit_btn]
+
+    def step(self, direction: int, at_x: float | None = None) -> None:
+        k = min(range(len(ZOOMS)), key=lambda i: abs(ZOOMS[i] - self.zoom))
+        k = max(0, min(len(ZOOMS) - 1, k + direction))
+        self.set(ZOOMS[k], at_x)
+
+    def set(self, zoom: float, at_x: float | None = None) -> None:
+        """Zoom to `zoom`, keeping the moment under the mouse (or in the middle) in place."""
+        bar = self.scroll.horizontalScrollBar()
+        vw = max(1, self.scroll.viewport().width())
+        anchor_px = (at_x - bar.value()) if at_x is not None else vw / 2
+        t = self.tl._t(bar.value() + anchor_px)
+        self.zoom = zoom
+        self.refresh_buttons()
+        self.apply()
+
+        def keep():
+            bar.setValue(int(self.tl._x(t) - anchor_px))
+        QTimer.singleShot(0, keep)
+
+    def refresh_buttons(self) -> None:
+        """The zoom shown, and − / + only when they can still zoom."""
+        self.label.setText(f"{int(round(self.zoom * 100))} %")
+        self.out_btn.setEnabled(self.zoom > ZOOMS[0])
+        self.in_btn.setEnabled(self.zoom < ZOOMS[-1])
+
+    def apply(self) -> None:
+        """Size the timeline for the zoom and the room there is (after a resize, or new lanes)."""
+        vp = self.scroll.viewport()
+        self.tl.setMinimumWidth(int(max(1, vp.width()) * self.zoom) if self.zoom > 1.0 else 0)
+        if not self.fit_lanes:
+            return
+        n = max(1, len(self.tl.lanes))
+        room = vp.height() - RULER_H - 10
+        if self.zoom > 1.0 and not self.scroll.horizontalScrollBar().isVisible():
+            room -= self.scroll.horizontalScrollBar().sizeHint().height()   # (it's coming)
+        h = int(max(self.base_lane_h, min(FIT_LANE_MAX, room / n - LANE_GAP)))
+        if h != self.tl.lane_h:
+            self.tl.lane_h = h
+            self.tl._fit_height()
+            self.tl.update()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize:
+            self.apply()
+        return False
+

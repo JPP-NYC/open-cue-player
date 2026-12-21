@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import (QEvent, QModelIndex, QObject, QSettings, QSize, QStandardPaths,
+from PySide6.QtCore import (QByteArray, QEvent, QModelIndex, QObject, QSettings, QSize, QStandardPaths,
                             Qt, QTimer, Signal)
 from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (
@@ -33,7 +33,7 @@ from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, Cue, Show, clea
                            kind_for_path, parse_time,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
-from opencue.timeline import MIN_KEEP, GroupTimeline, Lane
+from opencue.timeline import MIN_KEEP, GroupTimeline, Lane, TimelineZoom
 from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
@@ -1273,6 +1273,11 @@ class Inspector(QFrame):
         tl_scroll.setWidgetResizable(True)
         tl_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tl_scroll.setWidget(self.timeline)
+        self.tl_scroll = tl_scroll
+        # all the group's cues at once, with their waveforms, lanes as tall as there is room;
+        # zoom in (−, +, Fit, Ctrl+wheel) to line them up
+        self.tl_zoom = TimelineZoom(self.timeline, tl_scroll, self, fit_lanes=True)
+        self._tl_group: str | None = None
         self.preview = QLabel()
         self.preview.setFixedSize(256, 144)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1313,8 +1318,8 @@ class Inspector(QFrame):
                                 "stays on it until it ends, even when other cues start after it.\n"
                                 "(Without a pin, the strip shows the earliest cue still playing.)")
         self.timeline_btn = QPushButton("Timeline window…")
-        self.timeline_btn.setToolTip("Open this group in a big, resizable timeline: waveforms,\n"
-                                     "markers, zoom, and cues that snap together (Ctrl+Shift+T)")
+        self.timeline_btn.setToolTip("Open this group in its own big, resizable window\n"
+                                     "(on a second screen, say): the same timeline (Ctrl+Shift+T)")
         self.timeline_btn.clicked.connect(lambda: self.main.open_timeline())
         for b in (self.play_btn, self.stop_btn, self.replace_btn, self.reset_btn, self.route_all,
                   self.marker_btn, self.timeline_btn):
@@ -1378,6 +1383,9 @@ class Inspector(QFrame):
         dl.addWidget(self.lbl_delay)
         dl.addWidget(self.delay)
         g.addLayout(dl, 4, 4)
+        for w_ in self.tl_zoom.widgets():
+            self._group_row_layout.addWidget(w_)
+        self._group_row_layout.addSpacing(8)
         self._group_row_layout.addWidget(self.timeline_btn)
         btns = QHBoxLayout()
         btns.addStretch()
@@ -1841,13 +1849,16 @@ class Inspector(QFrame):
             self.timeline.empty_text = ("This playlist is empty.\n"
                                         "Drop audio or video files on it in the list (or drag cues onto it).")
             self.timeline.setToolTip("The cues play from top to bottom. Drag a cue right for a gap before it.\n"
-                                     "Click a cue to edit it. Hold Shift for fine steps.")
+                                     "Click a cue to edit it. Hold Shift for fine steps.\n"
+                                     "Ctrl+wheel (or − / + / Fit above) zooms in.")
         else:
             info = "GO starts every cue, each after its own delay"
             self.timeline.empty_text = ("This group is empty.\n"
                                         "Drag cues onto it in the list, or drop audio/video files on it.")
-            self.timeline.setToolTip("Drag a cue left or right to change when it starts.\n"
-                                     "Click a cue to edit it. Hold Shift for fine steps.")
+            self.timeline.setToolTip("Drag a cue left or right to change when it starts: it snaps to the\n"
+                                     "other cues and their markers (Shift: fine steps, no snapping).\n"
+                                     "Drag its left or right edge to trim it. ← / → nudge the selected cue\n"
+                                     "by 10 ms (Shift: 1 ms). Ctrl+wheel (or − / + / Fit above) zooms in.")
         self.group_info.setText(info)
 
     def _group_opts_changed(self, *_):
@@ -1866,7 +1877,8 @@ class Inspector(QFrame):
         g = self.cue
         if g is None or not g.is_group:
             return
-        self.timeline.set_lanes(self.main.group_lanes(g))
+        self.timeline.set_lanes(self.main.group_lanes(g, waves=True))
+        self.tl_zoom.apply()                             # lanes as tall as there is room
 
     # ------------------------------------------------------------ markers
 
@@ -2390,6 +2402,11 @@ class Inspector(QFrame):
             self._group_opts_enable()
             self.timeline.selected = None
             self.refresh_timeline()
+            if cue.id != self._tl_group:                 # another group: show all of it
+                self._tl_group = cue.id
+                self.tl_zoom.set(1.0)
+            else:
+                self.tl_zoom.refresh_buttons()           # (everything was just enabled above)
             self._loading = False
             return
         if is_send:
@@ -3633,6 +3650,14 @@ class MainWindow(QMainWindow):
         split.addWidget(self.inspector)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
+        # drag the line between the list and the cue panel to give a group's timeline room
+        # (its lanes grow with it); where it was left is kept for next time
+        state = self.settings.q.value("ui/main_split")
+        if isinstance(state, QByteArray) and not state.isEmpty():
+            split.restoreState(state)
+        split.splitterMoved.connect(
+            lambda *_: self.settings.q.setValue("ui/main_split", split.saveState()))
+        self.split = split
         v.addWidget(split, 1)
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready. Drag audio or video files into the cue list.")
