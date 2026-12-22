@@ -791,6 +791,14 @@ Needs Python 3.12 or newer, which Ubuntu has had since 24.04
   A cue paused on its own stays paused when the big PAUSE / RESUME is used.
   More than three cues in a lane fold into "+ N more" (hover it for the list).
   Click a row to select its cue in the list.
+- **VIDEO OUT** (Mac only for now): the box at the bottom right shows a small
+  copy of the picture the app is drawing on the video screen, fades and black
+  included. Its drop-down sets how often it is copied: **Off**, every 10, 5, 2
+  or 1 s (2 s to start with), or **Live** (about 10 a second). Nothing is copied
+  in between, nor when it's off or hidden (View ▸ Video Output Preview); a new
+  cue gets one copy right away. With video on several screens, click the picture
+  for the next one. It can't see the projector itself (switched off, wrong
+  input, bad cable after the computer).
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
@@ -900,7 +908,8 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_copy_paste`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
+`tests.test_copy_paste`, `tests.test_undo_go [a video file]`,
+`tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to

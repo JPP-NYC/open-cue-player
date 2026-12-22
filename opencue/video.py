@@ -38,6 +38,7 @@ except Exception as exc:          # libmpv missing
     MPV_ERROR = str(exc).split(".")[0]
 
 STILL_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"}
+PREVIEW_WIDTH = 480               # pixels: the copy for the VIDEO OUT box
 
 
 def default_mode() -> str:
@@ -136,7 +137,9 @@ def _video_view(screen: "_Screen"):
 
 def _make_view_class():
     # imported here so the native mode (Linux, Windows) never loads OpenGL
-    from PySide6.QtGui import QGuiApplication, QOpenGLContext, QSurfaceFormat
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QGuiApplication, QImage, QOpenGLContext, QSurfaceFormat
+    from PySide6.QtOpenGL import QOpenGLFramebufferObject
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
     class VideoView(QOpenGLWidget):
@@ -149,6 +152,8 @@ def _make_view_class():
             self.pending = None          # file to load once it is
             self.failed = False
             self._gpa = None
+            self._small = None           # preview: the shrunk copy, on the graphics card
+            self._reading = False
             self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
             self.setWindowTitle("Open Cue Player - Audition preview" if screen.index < 0
                                 else f"Open Cue Player - Video (screen {screen.index + 1})")
@@ -192,6 +197,7 @@ def _make_view_class():
                 except Exception:
                     pass
                 self.ctx = None
+                self._small = None
                 self.doneCurrent()
             self.hide()
             self.deleteLater()
@@ -226,6 +232,62 @@ def _make_view_class():
             self.ctx.render(flip_y=True, opengl_fbo={
                 "w": int(self.width() * ratio), "h": int(self.height() * ratio),
                 "fbo": self.defaultFramebufferObject()})
+
+        # -------------------------------------------------- preview
+
+        def snapshot(self) -> None:
+            """Copy the picture last drawn, for the VIDEO OUT box. Apart from
+            the drawing itself: paintGL doesn't know about it. The graphics card
+            shrinks the picture now, and it is read back a moment later, when
+            that is done, so the app never waits for the card."""
+            if self.ctx is None or self._reading or not self.isVisible():
+                return
+            t0 = time.perf_counter()
+            ratio = self.devicePixelRatioF()
+            w, h = int(self.width() * ratio), int(self.height() * ratio)
+            if w < 1 or h < 1:
+                return
+            k = min(1.0, PREVIEW_WIDTH / w)
+            size = QSize(max(1, round(w * k)), max(1, round(h * k)))
+            self.makeCurrent()
+            try:
+                if self._small is None or self._small.size() != size:
+                    self._small = QOpenGLFramebufferObject(size)
+                # Outside paintGL, Qt's own blitFramebuffer(None) reads the
+                # wrong picture (framebuffer 0), so ours is named here.
+                gl = self.context().extraFunctions()
+                gl.glBindFramebuffer(0x8CA8, self.defaultFramebufferObject())  # GL_READ_FRAMEBUFFER
+                gl.glBindFramebuffer(0x8CA9, self._small.handle())             # GL_DRAW_FRAMEBUFFER
+                gl.glBlitFramebuffer(0, 0, w, h, 0, 0, size.width(), size.height(),
+                                     0x4000, 0x2601)      # GL_COLOR_BUFFER_BIT, GL_LINEAR
+                gl.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())  # GL_FRAMEBUFFER
+                gl.glFlush()
+            except Exception as exc:
+                self.owner.owner.preview_error(str(exc))
+                return
+            finally:
+                self.doneCurrent()
+            self._reading = True
+            self._blit_ms = (time.perf_counter() - t0) * 1000
+            QTimer.singleShot(30, self._read_snapshot)
+
+        def _read_snapshot(self) -> None:
+            self._reading = False
+            o = self.owner.owner
+            if self.ctx is None or self._small is None or not self.isVisible() \
+                    or o.preview_every <= 0:
+                return
+            t0 = time.perf_counter()
+            self.makeCurrent()
+            try:
+                image = self._small.toImage().convertToFormat(QImage.Format.Format_RGB32)
+            except Exception as exc:
+                o.preview_error(str(exc))
+                return
+            finally:
+                self.doneCurrent()
+            ms = max(self._blit_ms, (time.perf_counter() - t0) * 1000)
+            o.previewReady.emit(self.owner.index, image, ms)
 
         # -------------------------------------------------- keys and X
 
@@ -709,6 +771,8 @@ class VideoOutput(QObject):
     error = Signal(str)
     cueEnded = Signal(str)       # a video cue was closed from its window
     blackChanged = Signal(bool)  # the black screen was taken down from its window
+    previewReady = Signal(int, object, float)  # screen, QImage, how long the copy held us up (ms)
+    previewFailed = Signal(str)  # copying didn't work: it is switched off
     _windowClosed = Signal(int)  # (from mpv's thread) X clicked on screen N's window
     _playerDied = Signal(int)    # (from mpv's thread) screen N's player shut down
 
@@ -726,6 +790,10 @@ class VideoOutput(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(15)
         self._timer.timeout.connect(self._tick)
+        self.preview_every = 0.0     # seconds between copies for the VIDEO OUT box; 0 = none
+        self.preview_pick: int | None = None     # which screen, when several show video
+        self._preview_timer = QTimer(self)
+        self._preview_timer.timeout.connect(self._preview_tick)
         self._windowClosed.connect(self._on_window_closed)
         self._playerDied.connect(self._on_player_died)
 
@@ -766,6 +834,51 @@ class VideoOutput(QObject):
         for s in self.screens.values():
             if not s.dead:
                 s.apply_audio_device()
+
+    # ------------------------------------------------------------- preview
+
+    @property
+    def can_preview(self) -> bool:
+        """The output can be copied only where we draw it ourselves."""
+        return mpv is not None and self.mode == "embedded"
+
+    def set_preview(self, every: float) -> None:
+        """Copy the output every so many seconds (previewReady); 0 stops it."""
+        self.preview_every = every if self.can_preview else 0.0
+        if self.preview_every > 0:
+            self._preview_timer.start(int(self.preview_every * 1000))
+        else:
+            self._preview_timer.stop()
+
+    def preview_screens(self) -> list[int]:
+        """The screens with a video window up (not the audition window)."""
+        return sorted(i for i, s in self.screens.items()
+                      if i >= 0 and s.view is not None and s.view.isVisible())
+
+    def preview_screen(self) -> int | None:
+        """The screen to copy: the picked one, else where a video started last."""
+        on = self.preview_screens()
+        if self.preview_pick in on:
+            return self.preview_pick
+        return max(on, key=lambda i: (self.screens[i].cue or {}).get("t_go", 0.0), default=None)
+
+    def cue_on(self, index: int) -> str | None:
+        s = self.screens.get(index)
+        return s.cue["id"] if s is not None and s.cue else None
+
+    def preview_soon(self) -> None:
+        """Something new is on: don't wait for the next still."""
+        if self.preview_every > 0.5:
+            QTimer.singleShot(400, self._preview_tick)
+
+    def _preview_tick(self) -> None:
+        index = self.preview_screen() if self.preview_every > 0 else None
+        if index is not None:
+            self.screens[index].view.snapshot()
+
+    def preview_error(self, message: str) -> None:
+        self.set_preview(0.0)
+        self.previewFailed.emit(message)
 
     def _screen(self, index: int) -> _Screen:
         if index not in self.screens:
@@ -901,6 +1014,7 @@ class VideoOutput(QObject):
 
     def close(self) -> None:
         self._timer.stop()
+        self.set_preview(0.0)
         for s in self.screens.values():
             s.close()
         self.screens.clear()

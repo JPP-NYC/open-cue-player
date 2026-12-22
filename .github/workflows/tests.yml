@@ -124,6 +124,12 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4
 
+      - name: VIDEO OUT box (the Mac way of showing video)
+        if: success() || failure()
+        env:
+          OPENCUE_MPV_OPTS: "gpu-sw=yes,ao=null,gpu-dumb-mode=yes"
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python -m tests.test_video_preview ../scratch/white.mp4
+
       - name: Video editor
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video_editor

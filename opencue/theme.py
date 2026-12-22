@@ -425,6 +425,8 @@ QPushButton#undoBtn[live="true"] QLabel {{ color:{h['undo_on_fg']}; }}
 QFrame#nowBox {{ background:{h['now_bg']}; border:{bb}px solid {h['now_line']}; border-radius:8px; }}
 QFrame#nowBox QLabel {{ color:{h['now_text']}; background:transparent; }}
 QFrame#nowBox QLabel#nowCap {{ color:{h['now_cap']}; }}
+QFrame#videoOutBox {{ background:{h['panel']}; border:{bb}px solid {h['tl_video']}; border-radius:8px; }}
+QFrame#videoOutBox QToolButton {{ border-color:{h['border']}; padding:1px 16px 1px 6px; }}
 QFrame#sbBox {{ background:{h['sbx_bg']}; border:{bb}px solid {h['sbx_line']}; border-radius:8px; }}
 QFrame#sbBox QLabel {{ color:{h['sbx_text']}; background:transparent; }}
 QFrame#sbBox QLabel#sbCap {{ color:{h['sbx_cap']}; }}

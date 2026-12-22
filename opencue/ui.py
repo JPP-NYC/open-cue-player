@@ -39,6 +39,7 @@ from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
 from opencue.nowplaying import NowEntry, NowLanes
+from opencue.videoout import RATE_DEFAULT, VideoOutBox
 from opencue.undogo import UNDO_WINDOW, UndoGo
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
@@ -455,6 +456,10 @@ class Settings:
                               lambda s, v: s.q.setValue("cache/limit_gb", int(v)))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
+    preview_box = property(lambda s: s._get("video/preview_box", True, bool),
+                           lambda s, v: s.q.setValue("video/preview_box", v))
+    preview_rate = property(lambda s: s._get("video/preview_rate", RATE_DEFAULT, float),
+                            lambda s, v: s.q.setValue("video/preview_rate", float(v)))
     @property
     def video_windowed(self) -> bool:
         """Video in a window (for testing). Automatic until the user ticks or unticks it
@@ -3365,6 +3370,8 @@ class MainWindow(QMainWindow):
         self.last_go = 0.0
         self.last_esc = 0.0
         self._screen_warned = False
+        self._screens_seen = len(QApplication.screens())   # the most connected so far
+        self._screens_lost: list[int] = []            # video screens unplugged since (banner is up)
         self.history = History()
         self._clipboard: list = []               # Edit ▸ Copy: copies of cues, for Paste
         self.undo_timer = QTimer(self)           # quick bursts of edits = one undo step
@@ -3689,7 +3696,20 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.tree)
-        split.addWidget(self.inspector)
+        # the cue panel, and in its bottom right corner what the video output shows
+        low = QWidget()
+        lh = QHBoxLayout(low)
+        lh.setContentsMargins(0, 0, 0, 0)
+        lh.setSpacing(8)
+        lh.addWidget(self.inspector, 4)
+        self.video_box = VideoOutBox(self.video, self._cue_label)
+        self.video_box.set_rate(self.settings.preview_rate)
+        self.video_box.setMinimumWidth(210)
+        self.video_box.setMaximumWidth(320)
+        self.video_box.rateChanged.connect(lambda r: setattr(self.settings, "preview_rate", r))
+        lh.addWidget(self.video_box, 1, Qt.AlignmentFlag.AlignBottom)
+        self.video_box.setVisible(self.video.can_preview and self.settings.preview_box)
+        split.addWidget(low)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         # drag the line between the list and the cue panel to give a group's timeline room
@@ -3833,12 +3853,40 @@ class MainWindow(QMainWindow):
         a = act(m, "Bigger Text", lambda: self.step_text(1), "Ctrl+=")
         a.setShortcuts([QKeySequence("Ctrl+="), QKeySequence("Ctrl++")])
         act(m, "Smaller Text", lambda: self.step_text(-1), "Ctrl+-")
+        if self.video.can_preview:
+            m.addSeparator()
+            self.a_preview = act(m, "Video Output Preview", self._preview_shown)
+            self.a_preview.setCheckable(True)
+            self.a_preview.setChecked(self.settings.preview_box)
         if sys.platform != "darwin":                  # the Mac menu bar has no room for it
             mb.setCornerWidget(self._look_bar(), Qt.Corner.TopRightCorner)
 
         m = mb.addMenu("&Help")
         act(m, "Keyboard Shortcuts", self.show_shortcuts, "F1")
         act(m, "About", self.about)
+
+    def _preview_shown(self):
+        on = self.a_preview.isChecked()
+        self.settings.preview_box = on
+        self.video_box.setVisible(on)
+
+    def _cue_label(self, cue_id: str) -> str:
+        cue = self.show_.find(cue_id)
+        return f"{cue.number}  {cue.name}".strip() if cue is not None else ""
+
+    def _check_screens(self):
+        """A screen that video cues use was unplugged: say so until it is back."""
+        n = len(QApplication.screens())
+        self._screens_seen = max(self._screens_seen, n)
+        lost = []
+        in_window = self.settings._get("video/windowed_chosen", False, bool) and \
+            self.settings.video_windowed
+        if n < self._screens_seen and not in_window:
+            lost = sorted({c.screen for c in self.show_.all_cues()
+                           if c.kind == "video" and n <= c.screen < self._screens_seen})
+        if lost != self._screens_lost:
+            self._screens_lost = lost
+            self._update_banner()
 
     def _look_bar(self) -> QWidget:
         """Look and text size, at the right of the menu bar: quick to change mid-show
@@ -3919,6 +3967,7 @@ class MainWindow(QMainWindow):
         self.playing_strip.restyle()
         self.now_lanes.restyle()
         self.meter.restyle()
+        self.video_box.restyle()
         self.tree.restyle()
         for icon, b in self.tool_buttons.items():
             b.defaultAction().setIcon(tool_icon(icon))
@@ -4446,6 +4495,9 @@ class MainWindow(QMainWindow):
 
     def _update_banner(self):
         msgs = []
+        for i in self._screens_lost:
+            msgs.append(f"⚠ Screen {i + 1} was disconnected, and video cues play on it. "
+                        "Check its cable and power.")
         if self._stall_seen:
             msgs.append(f"⚠ The audio output ({self.engine.device_name}) stopped: was it unplugged "
                         "or switched off? Connect it again, then File ▸ Reconnect Audio Output.")
@@ -7384,6 +7436,8 @@ class MainWindow(QMainWindow):
 
     def _tick(self):
         st = self._statuses()
+        self._check_screens()
+        self.video_box.refresh()
         if self.paused and not (self._paused_ids & set(st)):
             self._clear_pause()                       # everything it held has stopped
         self._run_playlists(st)
