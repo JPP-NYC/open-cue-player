@@ -97,6 +97,10 @@ def main() -> int:
     if icon.is_file():
         cmd += ["--icon", str(icon)]
     import importlib.util
+    if importlib.util.find_spec("segno"):           # the web remote's QR code
+        cmd += ["--hidden-import", "segno"]
+    else:
+        print("note: segno isn't installed, so this build shows no QR code")
     if importlib.util.find_spec("rtmidi"):          # MIDI on Mac and Windows
         cmd += ["--hidden-import", "rtmidi"]
     else:

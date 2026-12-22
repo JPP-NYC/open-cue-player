@@ -17,6 +17,7 @@ soxr / python-soxr      LGPL v2.1          https://github.com/dofuuz/python-soxr
 NumPy                   BSD                https://github.com/numpy/numpy
 RtMidi / python-rtmidi  MIT                https://github.com/SpotlightKid/python-rtmidi
 python-mpv              GPL v2+ / LGPL     https://github.com/jaseg/python-mpv
+segno (QR codes)        BSD 3-Clause       https://github.com/heuer/segno
 Atkinson Hyperlegible   SIL OFL 1.1        https://github.com/googlefonts/atkinson-hyperlegible
   and its Mono version  (opencue/fonts/OFL.txt)  https://github.com/googlefonts/atkinson-hyperlegible-next-mono
 

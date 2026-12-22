@@ -93,6 +93,10 @@ def run(argv) -> int:
             raise RuntimeError(f"no fonts in {FONT_DIR}")
         return f"{len(found)} Atkinson Hyperlegible files (High contrast look)"
 
+    def qr_code():
+        import segno
+        return f"segno {segno.__version__} (the web remote's QR code)"
+
     def midi():
         import rtmidi
         return f"python-rtmidi {rtmidi.version.version}"
@@ -108,6 +112,7 @@ def run(argv) -> int:
     check("ffmpeg", tool("ffmpeg"))
     check("ffprobe", tool("ffprobe"), required=False)
     check("fonts", fonts, required=False)
+    check("QR code", qr_code, required=False)
     if sys.platform.startswith("linux"):
         lines.append("ok    MIDI: ALSA devices, built in")
     else:

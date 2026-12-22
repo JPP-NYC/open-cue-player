@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.1
+# Open Cue Player — prototype 0.18.2
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,28 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.2: the remote on your phone, like an app
+
+- **QR code:** with the web remote on (File ▸ Settings ▸ Web remote),
+  **Show ▸ Web Remote and Stage Display** shows a QR code. Point a phone's
+  camera at it and the remote opens: no address to type. When a PIN is set,
+  the code has it in it, so the phone doesn't ask.
+- **An icon on the home screen:** on the phone, **Share ▸ Add to Home
+  Screen** (iPhone, Safari) or **⋮ ▸ Add to Home screen** (Android, Chrome)
+  puts an "OCP Remote" icon there. On an iPhone it opens full screen, with no
+  browser bars, like an app. On Android it opens in Chrome (a full-screen app
+  needs a secure https address, and the remote is plain http on the show's
+  network).
+- **The Cart on the phone:** cues with **In cart** ticked get big buttons
+  under STOP on the remote, with their color and the time left. A tap plays the
+  cue (the GO marker stays put), a tap on a playing button stops it, as in the
+  Cart window. The phone can only play cues that are in the Cart.
+- The phone's screen still goes to sleep on its own: during a show, set its
+  Auto-Lock (iPhone) or Screen timeout (Android) longer.
+- New: the small `segno` package makes the QR code. The Mac and Windows apps
+  include it; with the Linux zip, `./run.sh` installs it the first time it
+  starts.
 
 ## New in 0.18.1: line up a group's cues right in the cue panel
 
@@ -780,7 +802,11 @@ Press **F1** in the app for all keyboard shortcuts.
 - QLab import: MIDI, OSC, light, network and script cues aren't imported
   yet, nor fades of video size or opacity.
 - The web remote is plain HTTP on the local network: use the PIN and the
-  "Accept control from" list, and keep it on the show's own network.
+  "Accept control from" list, and keep it on the show's own network. The QR
+  code shows the PIN to anyone who can see the screen, and an address with
+  the PIN in it can be passed on. Because it isn't https, Android opens the
+  home-screen icon in Chrome rather than full screen, and the page can't keep
+  the phone awake.
 - Mac and Windows: new in 0.13 and not yet tried in a real show. The Mac
   version needs macOS 15 and an Apple silicon Mac. Running from the source
   code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
