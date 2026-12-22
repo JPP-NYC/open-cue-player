@@ -7,7 +7,8 @@ button that is playing stops it (with a short fade). The buttons show the
 cue's color, its hotkey, and while it plays, the time left.
 
 The window can sit on a second screen or beside the main window; Space, Esc
-and the hotkeys work in it too.
+and the hotkeys work in it too. The web remote shows the same buttons on a
+phone (opencue/remote.py), worded by `button_line()`.
 """
 
 from __future__ import annotations
@@ -23,6 +24,31 @@ BUTTON_W = 190          # the grid gets one column per this many pixels of width
 
 def _short(t: float) -> str:
     return fmt_time(max(0.0, t)).split(".")[0]
+
+
+def cart_cues(show) -> list:
+    """The main-list cues with "In cart" ticked, in list order."""
+    return [c for c in show.cues if c.cart]
+
+
+def button_line(cue, entry, verb: str = "click", hotkey: bool = True) -> tuple[str, str]:
+    """What a cart button says under the cue's name, and its state: "play",
+    "fade", "wait", "off" (disarmed) or "" (ready). `entry` is the cue's
+    (elapsed, length, stopping) from the window's statuses, or None when it
+    isn't running. The web remote uses it too, with verb="tap" and no hotkey
+    (a phone has no F keys)."""
+    if entry is not None:
+        el, length, stopping = entry
+        if el < 0:
+            return f"in {-el:.1f} s", "wait"
+        if stopping:
+            return "fading out", "fade"
+        if length:
+            return f"▶ {_short(length - el)} left  ·  {verb} to stop", "play"
+        return f"▶ {_short(el)}  ·  {verb} to stop", "play"
+    if not cue.armed:
+        return "⊘ disarmed", "off"
+    return ((cue.hotkey if hotkey else "") or f"{verb} to play"), ""
 
 
 class CartButton(QPushButton):
@@ -56,7 +82,7 @@ class CartWindow(QWidget):
         self.refresh()
 
     def cues(self) -> list:
-        return [c for c in self.main.show_.cues if c.cart]
+        return cart_cues(self.main.show_)
 
     def refresh(self) -> None:
         """Make the buttons again (cues added to / taken out of the cart, renamed…)."""
@@ -86,20 +112,7 @@ class CartWindow(QWidget):
             if c is None:
                 continue
             head = f"{c.number}  {c.name}".strip()
-            if cid in st:
-                el, length, stopping = st[cid]
-                if el < 0:
-                    line, state = f"in {-el:.1f} s", "wait"
-                elif stopping:
-                    line, state = "fading out", "fade"
-                elif length:
-                    line, state = f"▶ {_short(length - el)} left  ·  click to stop", "play"
-                else:
-                    line, state = f"▶ {_short(el)}  ·  click to stop", "play"
-            elif not c.armed:
-                line, state = "⊘ disarmed", "off"
-            else:
-                line, state = (c.hotkey or "click to play"), ""
+            line, state = button_line(c, st.get(cid))
             text = f"{head}\n{line}"
             if b.text() != text:
                 b.setText(text)

@@ -2910,9 +2910,10 @@ class SettingsDialog(QDialog):
                                    "its address: /stage?pin=…")
         form.addRow("PIN", self.remote_pin)
         web_hint = QLabel(f"On a phone or tablet on the same network, open "
-                          f"<b>http://{ip}:{settings.remote_port}/</b> for GO / STOP / PAUSE, or "
-                          f"<b>/stage</b> on any screen for a big clock, what's playing, what's next "
-                          f"and its notes (Show ▸ Web Remote and Stage Display).")
+                          f"<b>http://{ip}:{settings.remote_port}/</b> for GO / STOP / PAUSE and "
+                          f"the Cart, or <b>/stage</b> on any screen for a big clock, what's "
+                          f"playing, what's next and its notes. Show ▸ Web Remote and Stage "
+                          f"Display shows a QR code the phone's camera opens the remote from.")
         web_hint.setTextFormat(Qt.TextFormat.RichText)
         web_hint.setWordWrap(True)
         set_role(web_hint, "dim")
@@ -3034,6 +3035,25 @@ def local_ip() -> str:
             return sk.getsockname()[0]
     except OSError:
         return "127.0.0.1"
+
+
+def qr_pixmap(matrix: list[list[bool]], module_px: int = 6, dpr: float = 1.0):
+    """A QR code (rows of dark / light modules) as a crisp black-on-white
+    picture with the 4-module quiet zone scanners need, whatever the look."""
+    from PySide6.QtGui import QImage, QPixmap
+    quiet = 4
+    n = len(matrix) + 2 * quiet
+    img = QImage(n, n, QImage.Format.Format_RGB32)
+    img.fill(0xFFFFFFFF)
+    for y, row in enumerate(matrix):
+        for x, dark in enumerate(row):
+            if dark:
+                img.setPixel(x + quiet, y + quiet, 0xFF000000)
+    side = round(n * module_px * max(1.0, dpr))
+    pix = QPixmap.fromImage(img.scaled(side, side, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                       Qt.TransformationMode.FastTransformation))
+    pix.setDevicePixelRatio(max(1.0, dpr))
+    return pix
 
 
 class NetworkDialog(QDialog):
@@ -4251,13 +4271,39 @@ class MainWindow(QMainWindow):
 
     def open_remote_info(self):
         """Show ▸ Web Remote and Stage Display: the addresses, or how to turn it on."""
+        self.remote_info_box().exec()
+
+    def remote_info_box(self) -> QMessageBox:
+        """The box Show ▸ Web Remote and Stage Display opens: the addresses, and
+        while the remote runs, a QR code a phone's camera opens it from."""
         s = self.settings
         ip = local_ip()
+        qr_note = ""
+        qr = None
+        if s.remote_on and self.remote is not None:
+            from opencue.remote import qr_matrix, remote_url
+            if ip.startswith("127."):
+                qr_note = ("This computer isn't on a network right now: connect it to the "
+                           "same network as the phone, then open this again.<br><br>")
+            else:
+                matrix = qr_matrix(remote_url(ip, s.remote_port, s.remote_pin))
+                if matrix is None:
+                    qr_note = ("(The QR code needs the segno package: run.sh or run.bat "
+                               "installs it the next time it starts.)<br><br>")
+                else:
+                    qr = qr_pixmap(matrix, 6, self.devicePixelRatioF())
+                    qr_note = ("<b>On a phone:</b> point its camera at the code to open the "
+                               "remote. Then Share ▸ <i>Add to Home Screen</i> (iPhone) or "
+                               "⋮ ▸ <i>Add to Home screen</i> (Android) gives it an icon like "
+                               "an app." + (" The code has the PIN in it: the phone won't "
+                                            "ask for it." if s.remote_pin else "")
+                               + "<br><br>")
         if not s.remote_on:
             text = ("The web remote is off. Turn it on in File ▸ Settings ▸ Web remote.<br><br>"
                     "Then any phone, tablet or computer on the same network can open:<br>"
                     f"• <b>http://{ip}:{s.remote_port}/</b>: GO, STOP, PAUSE, Fade &amp; GO, "
-                    "standby up and down, what's playing and what's next<br>"
+                    "standby up and down, what's playing and what's next, and the Cart's "
+                    "buttons. Once it's on, this box shows a QR code for the phone's camera.<br>"
                     f"• <b>http://{ip}:{s.remote_port}/stage</b>: a stage display with a big "
                     "clock, the time left, what's next and its notes, and the countdown")
         else:
@@ -4265,15 +4311,20 @@ class MainWindow(QMainWindow):
             running = self.remote is not None
             text = ((f"Remote: <b>http://{ip}:{s.remote_port}/</b><br>"
                      f"Stage display: <b>http://{ip}:{s.remote_port}/stage{pin}</b><br><br>")
+                    + qr_note
                     + ("" if running else "<span>It couldn't start: is another program using "
                        "that port? Pick another in File ▸ Settings.</span><br><br>")
-                    + ("Only these addresses are let in: " + s.osc_allow if s.osc_allow
+                    + ("Only these addresses are let in: " + s.osc_allow
+                       + (", with the PIN." if s.remote_pin else ".") if s.osc_allow
+                       else "Anyone on this network who has the PIN can use it." if s.remote_pin
                        else "Anyone on this network can use it. Set a PIN, or limit it to some "
                             "addresses, in File ▸ Settings."))
         box = QMessageBox(self)
         box.setWindowTitle("Web remote and stage display")
         box.setTextFormat(Qt.TextFormat.RichText)
         box.setText(text)
+        if qr is not None:
+            box.setIconPixmap(qr)
         if s.remote_on and self.remote is not None:
             from PySide6.QtCore import QUrl
             from PySide6.QtGui import QDesktopServices
@@ -4282,7 +4333,7 @@ class MainWindow(QMainWindow):
                 f"http://127.0.0.1:{s.remote_port}/stage" +
                 (f"?pin={s.remote_pin}" if s.remote_pin else ""))))
         box.addButton(QMessageBox.StandardButton.Ok)
-        box.exec()
+        return box
 
     def _on_remote(self, name: str):
         """A button on the web remote (runs on the main thread)."""
@@ -4298,6 +4349,11 @@ class MainWindow(QMainWindow):
             self.toggle_pause()
         elif name == "devamp":
             self.devamp(None)
+        elif name.startswith("cart:"):
+            from opencue.cart import cart_cues
+            cid = name[len("cart:"):]
+            if any(c.id == cid for c in cart_cues(self.show_)):   # only cues in the Cart
+                self.cart_press(cid)
         elif name in ("next", "prev"):
             item = self._standby_item()
             row = self.tree.indexOfTopLevelItem(item) if item is not None else -1
@@ -4338,12 +4394,19 @@ class MainWindow(QMainWindow):
                             "left": (length - el) if length else None, "fading": stopping})
         sb = self._standby()
         cd = self.countdown_left()
+        from opencue.cart import button_line, cart_cues
+        cart = []
+        for c in cart_cues(self.show_):
+            line, state = button_line(c, st.get(c.id), verb="tap", hotkey=False)
+            cart.append({"id": c.id, "number": c.number, "name": c.name, "line": line,
+                         "state": state, "color": CUE_COLORS.get(c.color, ("", None))[1]})
         self.remote.state = {
             "show": self.show_.name, "show_mode": self.show_mode, "paused": self.paused,
             "playing": playing,
             "standby": ({"number": sb.number, "name": sb.name, "notes": sb.notes.strip()[:600]}
                         if sb is not None else None),
             "countdown": {"label": cd[0], "left": cd[1]} if cd else None,
+            "cart": cart,
         }
 
     def _typing(self) -> bool:

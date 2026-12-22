@@ -4,3 +4,4 @@ sounddevice>=0.4.6
 soundfile>=0.12
 soxr>=0.3.7
 python-mpv>=1.0.4
+segno>=1.5
