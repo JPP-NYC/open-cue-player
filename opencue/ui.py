@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QKeySequenceEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
-    QTreeWidget, QTreeWidgetItem,
+    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -45,6 +45,7 @@ from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+ROLE_COLOR = Qt.ItemDataRole.UserRole + 2        # the cue's own color, "#rrggbb" or None
 
 COLS = ["", "#", "Name", "Then", "Type", "Out", "Length", "Fade in", "Fade out", "Level", "Status"]
 (C_PLAYHEAD, C_NUM, C_NAME, C_THEN, C_TYPE, C_OUT, C_LEN, C_FI, C_FO, C_LEVEL,
@@ -667,6 +668,32 @@ class MediaManager(QObject):
 # Widgets
 # ======================================================================
 
+class CueRowDelegate(QStyledItemDelegate):
+    """Shades a group's rows and indents the names of the cues in it. A row that is
+    playing, fading or next up keeps its own color."""
+
+    INDENT = 20
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if (option.backgroundBrush.style() == Qt.BrushStyle.NoBrush
+                and self.parent().group_place(index)[0]):
+            option.backgroundBrush = QBrush(theme.col("group_bg"))
+
+    def paint(self, painter, option, index):
+        if index.column() == C_NAME and index.parent().isValid():
+            # the row's color fills the indent too; only the words move over
+            brush = index.data(Qt.ItemDataRole.BackgroundRole)
+            if option.state & QStyle.StateFlag.State_Selected:
+                brush = QBrush(theme.col("sb_bg"))
+            elif brush is None or brush.style() == Qt.BrushStyle.NoBrush:
+                brush = QBrush(theme.col("group_bg"))
+            painter.fillRect(option.rect, brush)
+            option = QStyleOptionViewItem(option)
+            option.rect = option.rect.adjusted(theme.px(self.INDENT), 0, 0, 0)
+        super().paint(painter, option, index)
+
+
 class CueTree(QTreeWidget):
     filesDropped = Signal(list, object, int)    # paths, group id (or None), insert index
     orderChanged = Signal()
@@ -685,6 +712,7 @@ class CueTree(QTreeWidget):
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(True)
         self.setAcceptDrops(True)
+        self.setItemDelegate(CueRowDelegate(self))
         self.locked = False                   # Show Mode: no dragging, no dropping files
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         h = self.header()
@@ -707,6 +735,36 @@ class CueTree(QTreeWidget):
     @staticmethod
     def is_group_item(item) -> bool:
         return item is not None and item.data(0, ROLE_KIND) == "group"
+
+    def group_place(self, index) -> tuple[bool, bool]:
+        """(the row belongs to a group with cues in it, it is the last row shown of it)."""
+        parent = index.parent()
+        if parent.isValid():
+            return True, index.row() == self.model().rowCount(parent) - 1
+        first = index.siblingAtColumn(0)
+        has_cues = self.model().rowCount(first) > 0
+        return has_cues, has_cues and not self.isExpanded(first)
+
+    def drawRow(self, painter, option, index):
+        """An open group: a bracket down the left of its cues, and a line where it ends.
+        The bracket is beside the rows' own colors, so it shows while they play."""
+        super().drawRow(painter, option, index)
+        in_group, last = self.group_place(index)
+        child = index.parent().isValid()
+        if not in_group or (last and not child):            # not a group, or a closed one
+            return
+        head = index.parent() if child else index.siblingAtColumn(0)
+        line = QColor(head.data(ROLE_COLOR) or theme.col("group_line"))
+        top, bottom, gutter = option.rect.top(), option.rect.bottom() + 1, self.columnWidth(C_PLAYHEAD)
+        x, thick = 6 - self.header().offset(), 4
+        if not child:                                       # just under the group's arrow
+            painter.fillRect(x, bottom - 5, thick, 5, line)
+            return
+        painter.fillRect(x - 6, top, gutter, bottom - top, theme.col("group_bg"))
+        painter.fillRect(x, top, thick, bottom - top - (4 if last else 0), line)
+        if last:
+            painter.fillRect(x, bottom - 8, gutter - 12, thick, line)
+            painter.fillRect(0, bottom - 1, self.viewport().width(), 1, line)
 
     def file_target(self, e) -> tuple:
         """Where dropped files go: (group id or None, index in that list)."""
@@ -4592,10 +4650,7 @@ class MainWindow(QMainWindow):
                  Qt.ItemFlag.ItemIsDragEnabled)
         if cue.is_group:
             flags |= Qt.ItemFlag.ItemIsDropEnabled        # cues can be dropped into a group
-            f = item.font(C_NAME)
-            f.setBold(True)
-            for c in (C_NUM, C_NAME):
-                item.setFont(c, f)
+            self._bold_group(item)
         item.setFlags(flags)
         item.setTextAlignment(C_NUM, Qt.AlignmentFlag.AlignCenter)
         item.setTextAlignment(C_OUT, Qt.AlignmentFlag.AlignCenter)
@@ -4606,6 +4661,12 @@ class MainWindow(QMainWindow):
             item.addChild(self._make_item(ch))
         self._refresh_row(cue)
         return item
+
+    def _bold_group(self, item):
+        f = item.font(C_NAME)
+        f.setBold(True)
+        for c in (C_NUM, C_NAME):
+            item.setFont(c, f)
 
     def _duration(self, cue: Cue):
         return self.media.duration(cue)
@@ -4626,6 +4687,9 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         hexc = CUE_COLORS.get(cue.color, ("", None))[1]
+        if item.data(0, ROLE_COLOR) != hexc:
+            item.setData(0, ROLE_COLOR, hexc)
+            self.tree.viewport().update()              # a group's bracket has its color
         if cue.id not in self._running:
             item.setBackground(C_PLAYHEAD, QBrush(QColor(hexc)) if hexc else QBrush())
         name = (("⊘ " if not cue.armed else "") + ("⚑ " if cue.flagged else "") + cue.name
@@ -7488,6 +7552,8 @@ class MainWindow(QMainWindow):
                     item.setBackground(c, QBrush())
                     item.setForeground(c, QBrush())
                     item.setData(c, Qt.ItemDataRole.FontRole, None)
+                if cue.is_group:
+                    self._bold_group(item)                  # its name stays bold after it plays
         stopped = self._running - now_running
         self._running = now_running
         for cid in stopped:

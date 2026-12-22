@@ -68,6 +68,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_looks
 
+      - name: Groups in the cue list
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_group_look
+
       - name: Markers and timeline
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_markers_timeline
