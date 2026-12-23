@@ -867,6 +867,14 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Look and Text size:** Dark, Booth or High contrast, and 100 % to 200 %.
   Also in the View menu, which works in Show Mode too.
 
+## Checking for a newer version
+
+**Help ▸ Check for Updates** (on a Mac: in the Open Cue Player menu) looks up
+the newest release on GitHub, compares it with yours and says how to get it.
+It only looks when you ask, and never installs anything. In Show Mode, or
+while cues play, the answer is a line at the bottom of the window, so no
+window takes the GO key.
+
 ## Limits of this prototype
 
 - One video at a time per screen; no projection mapping.
@@ -912,8 +920,8 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_undo_go [a video file]`,
-`tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
+`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_menus`, `tests.test_updates`,
+`tests.test_undo_go [a video file]`,
 `tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 

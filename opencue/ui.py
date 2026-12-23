@@ -41,6 +41,7 @@ from opencue import theme
 from opencue.nowplaying import NowEntry, NowLanes
 from opencue.videoout import RATE_DEFAULT, VideoOutBox
 from opencue.undogo import UNDO_WINDOW, UndoGo
+from opencue.updates import RELEASES_PAGE, UpdateChecker, how_to_update, is_newer
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
@@ -3380,6 +3381,7 @@ class MainWindow(QMainWindow):
         self.show_ = Show()
         self.items: dict[str, QTreeWidgetItem] = {}
         self._running: set[str] = set()
+        self.updates: UpdateChecker | None = None     # made by the first Check for Updates
         self._top_running: dict[str, bool] = {}      # top-level cue id -> was stopping
         self._pending: dict[str, QTimer] = {}         # video cues waiting out a delay
         self._group_started: dict[str, float] = {}
@@ -3933,6 +3935,9 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("&Help")
         act(m, "Keyboard Shortcuts", self.show_shortcuts, "F1")
+        self.a_updates = act(m, "Check for Updates…", self.check_updates)
+        # On a Mac it belongs in the application menu, near About (Qt moves it there).
+        self.a_updates.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
         act(m, "About", self.about)
 
     def _preview_shown(self):
@@ -8103,6 +8108,43 @@ class MainWindow(QMainWindow):
             f"Video: {'libmpv available' if self.video.available else 'not available (install libmpv)'}<br><br>"
             f"Python {sys.version.split()[0]}<br>"
             f"Start-up: {getattr(self, 'startup_report', '')}"))
+
+    def check_updates(self):
+        if self.updates is None:
+            self.updates = UpdateChecker(self)
+            self.updates.found.connect(self._update_answer)
+            self.updates.failed.connect(self._update_failed)
+        if self.updates.check():
+            self.flash("Checking for updates…", ms=15000)
+
+    def _show_going_on(self) -> bool:
+        """No window may open now: it would take the GO key and Esc."""
+        return bool(self.show_mode or self._running or self._pending
+                    or QApplication.activeModalWidget() is not None)
+
+    def _update_answer(self, latest: str):
+        newer = is_newer(latest, __version__)
+        title = f"Version {latest} is available." if newer else "No newer version."
+        if self._show_going_on():
+            self.flash(f"{title} You have {__version__}.", ms=15000)
+            return
+        self.flash(title)
+        box = QMessageBox(QMessageBox.Icon.Information, "Check for Updates", title, parent=self)
+        text = f"You have {__version__}. The newest release is {latest}."
+        page = None
+        if newer:
+            text += f"\n\n{how_to_update()}"
+            page = box.addButton("Open Releases Page", QMessageBox.ButtonRole.ActionRole)
+        box.setInformativeText(text)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Close))
+        box.exec()
+        if page is not None and box.clickedButton() is page:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+
+    def _update_failed(self, why: str):
+        self.flash(f"Could not check for updates. {why}", error=True, ms=15000)
 
     # ------------------------------------------------------------ closing
 

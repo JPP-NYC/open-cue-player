@@ -72,6 +72,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_group_look
 
+      - name: Check for Updates
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_updates
+
       - name: Markers and timeline
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_markers_timeline
