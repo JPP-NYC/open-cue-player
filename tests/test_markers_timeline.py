@@ -58,6 +58,7 @@ def main():
         return until is None
 
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.channels = 8
     w = MainWindow(s)
     app.installEventFilter(KeyFilter(w))

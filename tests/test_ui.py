@@ -57,6 +57,7 @@ def main():
     app.setStyle("Fusion")
     dark_palette(app)
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     s.video_windowed = True
     s.channels = 8

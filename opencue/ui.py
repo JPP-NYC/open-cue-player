@@ -440,6 +440,9 @@ class Settings:
 
     advance_on_end = property(lambda s: s._get("show/advance_on_end", True, bool),
                               lambda s, v: s.q.setValue("show/advance_on_end", v))
+    # Edit mode: GO plays the cue at the marker and the marker stays on it (Show Mode moves on)
+    edit_go_stays = property(lambda s: s._get("show/edit_go_stays", True, bool),
+                             lambda s, v: s.q.setValue("show/edit_go_stays", bool(v)))
     last_show = property(lambda s: s._get("show/last", "", str),
                          lambda s, v: s.q.setValue("show/last", v))
     channels = property(lambda s: s._get("audio/channels", 2, int),
@@ -1253,11 +1256,12 @@ class Inspector(QFrame):
         self.wave = WaveformView()
         self.zoom_out_btn = QToolButton()
         self.zoom_out_btn.setText("−")
-        self.zoom_out_btn.setToolTip("Zoom out (Ctrl+wheel on the waveform)")
+        self.zoom_out_btn.setToolTip("Zoom out (Ctrl+wheel on the waveform).\n"
+                                     "When zoomed in, Shift+wheel (or the wheel) moves along the file.")
         self.zoom_in_btn = QToolButton()
         self.zoom_in_btn.setText("+")
         self.zoom_in_btn.setToolTip("Zoom in, around the green point (Ctrl+wheel: around the mouse).\n"
-                                    "When zoomed in, the wheel moves along the file.")
+                                    "When zoomed in, Shift+wheel (or the wheel) moves along the file.")
         self.zoom_fit_btn = QToolButton()
         self.zoom_fit_btn.setText("Fit")
         self.zoom_fit_btn.setToolTip("Show the whole file")
@@ -1485,6 +1489,7 @@ class Inspector(QFrame):
         self.timeline.slid.connect(self._timeline_slid)
         self.timeline.endTrimmed.connect(lambda cid, end: self.main.set_lane_end(cid, end))
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        self.timeline.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
         self.timeline.playFrom.connect(
@@ -1851,7 +1856,8 @@ class Inspector(QFrame):
                                         "Drop audio or video files on it in the list (or drag cues onto it).")
             self.timeline.setToolTip("The cues play from top to bottom. Drag a cue right for a gap before it.\n"
                                      "Click a cue to edit it. Hold Shift for fine steps.\n"
-                                     "Ctrl+wheel (or − / + / Fit above) zooms in.")
+                                     "Ctrl+wheel (or − / + / Fit above) zooms in; Shift+wheel slides it\n"
+                                     "left or right.")
         else:
             info = "GO starts every cue, each after its own delay"
             self.timeline.empty_text = ("This group is empty.\n"
@@ -1859,7 +1865,8 @@ class Inspector(QFrame):
             self.timeline.setToolTip("Drag a cue left or right to change when it starts: it snaps to the\n"
                                      "other cues and their markers (Shift: fine steps, no snapping).\n"
                                      "Drag its left or right edge to trim it. ← / → nudge the selected cue\n"
-                                     "by 10 ms (Shift: 1 ms). Ctrl+wheel (or − / + / Fit above) zooms in.")
+                                     "by 10 ms (Shift: 1 ms). Ctrl+wheel (or − / + / Fit above) zooms in;\n"
+                                     "Shift+wheel slides it left or right.")
         self.group_info.setText(info)
 
     def _group_opts_changed(self, *_):
@@ -2017,6 +2024,7 @@ class Inspector(QFrame):
                                 lambda: self.set_vamp(before[-1], after[0]))
                 if c.has_vamp:
                     m.addAction("No vamp", lambda: self.set_vamp(None, None))
+        self.main.add_copy_actions(m, c)
         m.exec(where)
 
     def _shape_changed(self, _i):
@@ -2763,6 +2771,13 @@ class SettingsDialog(QDialog):
         self.advance = QCheckBox("When the cue at the GO marker finishes, move the marker to the next cue")
         self.advance.setChecked(settings.advance_on_end)
         form.addRow("Stand by", self.advance)
+        self.go_stays = QCheckBox("While editing (not in Show Mode), GO plays the cue at the marker "
+                                  "and the marker stays on it")
+        self.go_stays.setChecked(settings.edit_go_stays)
+        self.go_stays.setToolTip("Handy while trimming or sliding a cue: Space plays it again and "
+                                 "again, without jumping to the next one.\nIn Show Mode, GO always "
+                                 "moves on to the next cue.")
+        form.addRow("", self.go_stays)
 
         self.keep_black = QCheckBox("Keep a black screen up between video cues\n"
                                     "(with a projector, so the audience never sees the desktop)")
@@ -2998,6 +3013,7 @@ class SettingsDialog(QDialog):
         s.pause_fade = self.pause_fade.value()
         s.double_go = self.double_go.value()
         s.advance_on_end = self.advance.isChecked()
+        s.edit_go_stays = self.go_stays.isChecked()
         s.go_key = self.go_key.currentData()
         s.video_keep_black = self.keep_black.isChecked()
         s.cache_limit_gb = self.cache_limit.currentData() or 0
@@ -3721,9 +3737,9 @@ class MainWindow(QMainWindow):
         self.a_redo = act(m, "Redo", self.redo, "Ctrl+Shift+Z")
         self.a_redo.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
         m.addSeparator()
-        self.a_copy = act(m, "Copy Cue", self.copy_cues, "Ctrl+C")
-        self.a_paste = act(m, "Paste Cue (after the selected cue)", self.paste_cues, "Ctrl+V")
-        self.a_dup = act(m, "Duplicate Cue", self.duplicate_cues, "Ctrl+D")
+        self.a_copy = act(m, "Copy Cue", lambda: self.copy_cues(), "Ctrl+C")
+        self.a_paste = act(m, "Paste Cue (after the selected cue)", lambda: self.paste_cues(), "Ctrl+V")
+        self.a_dup = act(m, "Duplicate Cue", lambda: self.duplicate_cues(), "Ctrl+D")
 
         m = mb.addMenu("&Cue")
         self.a_add = act(m, "Add Audio / Video Files…", self.add_files_dialog, "Ctrl+I")
@@ -4166,6 +4182,8 @@ class MainWindow(QMainWindow):
             return
         g = self._group_of(cue)
         if g is not None:
+            if cue is g:
+                self.timeline_win.timeline.selected = None    # the group's own row: no lane picked
             self.timeline_win.show_group(g)
         else:
             self.timeline_win.refresh()
@@ -5100,7 +5118,7 @@ class MainWindow(QMainWindow):
         arm_on = not all(c.armed for c in picked)
         m.addAction("Arm" if arm_on else "⊘  Disarm (GO passes over it)",
                     lambda: self.set_armed(picked, arm_on))
-        m.addAction("Copy\tCtrl+C", self.copy_cues)
+        m.addAction("Copy\tCtrl+C", lambda: self.copy_cues())
         if self.show_mode:
             m.addSeparator()
             m.addAction("Show Mode is on: Ctrl+L to edit", self.toggle_show_mode)
@@ -5113,8 +5131,8 @@ class MainWindow(QMainWindow):
             a.setChecked(all(c.color == value for c in picked))
             a.triggered.connect(lambda _=False, v=value: self.set_color(picked, v))
         if self._clipboard:
-            m.addAction("Paste after this cue\tCtrl+V", self.paste_cues)
-        m.addAction("Duplicate\tCtrl+D", self.duplicate_cues)
+            m.addAction("Paste after this cue\tCtrl+V", lambda: self.paste_cues())
+        m.addAction("Duplicate\tCtrl+D", lambda: self.duplicate_cues())
         m.addSeparator()
         if cue.has_media:
             m.addAction("Replace file…", lambda: self.replace_file(cue))
@@ -5393,10 +5411,72 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ copy / paste
 
+    def _picked_lane(self) -> Cue | None:
+        """The lane highlighted in a group's timeline (the cue panel's or the
+        Timeline window's) while the group itself is selected in the list.
+        Dragging a lane highlights it without selecting it in the list, and
+        Copy / Paste / Duplicate must act on what the operator sees picked."""
+        g = self._selected()
+        if g is None or not g.is_group:
+            return None
+        timelines = []
+        if self.inspector.cue is g:
+            timelines.append(self.inspector.timeline)
+        if self._tl_visible() and self.timeline_win.group() is g:
+            timelines.append(self.timeline_win.timeline)
+        fw = QApplication.focusWidget()
+        timelines.sort(key=lambda tl: tl is not fw)       # the one in use first
+        for tl in timelines:
+            if tl.selected and any(c.id == tl.selected for c in g.children):
+                return self.show_.find(tl.selected)
+        return None
+
+    def _group_timelines(self, g: Cue) -> list:
+        out = [self.inspector.timeline] if self.inspector.cue is g else []
+        if self._tl_visible() and self.timeline_win.group() is g:
+            out.append(self.timeline_win.timeline)
+        return out
+
+    def add_copy_actions(self, m: QMenu, cue: Cue) -> None:
+        """Copy / Paste / Duplicate at the end of a right-click menu about `cue`
+        (its waveform, its lane in a group's timeline). Paste and Duplicate
+        are left out in Show Mode, like the other edits."""
+        m.addSeparator()
+        which = f"cue {cue.number}" if cue.number else "this cue"
+        m.addAction(f"Copy {which}\tCtrl+C", lambda: self.copy_cues([cue]))
+        if not self.show_mode:
+            if self._clipboard:
+                n = len(self._clipboard)
+                what = "the copied cue" if n == 1 else f"the {n} copied cues"
+                m.addAction(f"Paste {what} after it\tCtrl+V", lambda: self.paste_cues(after=cue))
+            m.addAction(f"Duplicate {which}\tCtrl+D", lambda: self.duplicate_cues([cue]))
+
+    def lane_menu(self, cue_id: str, where) -> None:
+        """Right-click on a lane in a group's timeline (cue panel or Timeline
+        window): Copy / Paste / Duplicate for that lane's cue."""
+        cue = self.show_.find(cue_id)
+        g = self.show_.parent_of(cue_id)
+        if cue is None or g is None:
+            return
+        if self._selected() is g:
+            for tl in self._group_timelines(g):          # the lane right-clicked is the one picked
+                tl.selected = cue_id
+                tl.update()
+        else:
+            self.select_cue(cue_id)                      # the list follows the lane
+        m = QMenu(self)
+        m.addAction("Play this cue", lambda: self.fire(cue, audition=True))
+        self.add_copy_actions(m, cue)
+        m.exec(where)
+
     def _cues_to_copy(self) -> list:
         """The selected cues in list order. A cue inside a selected group comes
-        with its group, so it isn't counted twice."""
+        with its group, so it isn't counted twice. With just a group selected
+        and one of its lanes highlighted in its timeline: that lane's cue."""
         picked = {c.id for c in self._selected_cues()}
+        lane = self._picked_lane()
+        if lane is not None and picked <= {self._selected().id}:
+            return [lane]
         out = []
         for c in self.show_.cues:
             if c.id in picked:
@@ -5405,10 +5485,11 @@ class MainWindow(QMainWindow):
                 out += [ch for ch in c.children if ch.id in picked]
         return out
 
-    def copy_cues(self) -> int:
-        """Edit ▸ Copy (Ctrl+C): the selected cues go on the app's own clipboard,
-        as they are now. Works in Show Mode too (it changes nothing)."""
-        cues = self._cues_to_copy()
+    def copy_cues(self, cues: list | None = None) -> int:
+        """Edit ▸ Copy (Ctrl+C): the selected cues (or `cues`: a right-click menu's
+        cue) go on the app's own clipboard, as they are now. Works in Show Mode
+        too (it changes nothing)."""
+        cues = self._cues_to_copy() if cues is None else cues
         if not cues:
             self.flash("Select a cue to copy.")
             return 0
@@ -5418,31 +5499,48 @@ class MainWindow(QMainWindow):
                    "after the selected cue; Ctrl+D duplicates without copying.")
         return n
 
-    def paste_cues(self) -> list:
+    def paste_cues(self, after: Cue | None = None) -> list:
         """Edit ▸ Paste (Ctrl+V): new copies of the clipboard's cues, after the
-        selected cue (in its group if it's in one)."""
+        selected cue (or `after`), in its group if it's in one."""
         if not self._clipboard:
             self.flash("Nothing to paste yet: select a cue and press Ctrl+C (Copy) first.")
             return []
+        if after is not None:
+            return self._insert_copies(self._clipboard, after, stay=self._stay_for(after))
+        lane = self._picked_lane()                # after the highlighted lane, in its group
+        if lane is not None:
+            return self._insert_copies(self._clipboard, lane, stay=self._selected())
         return self._insert_copies(self._clipboard, self._selected())
 
-    def duplicate_cues(self) -> list:
-        """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues right after them.
-        The clipboard stays as it was."""
+    def _stay_for(self, cue: Cue) -> Cue | None:
+        """The group to keep on screen when copies of `cue` go in: its own group,
+        if that group's timeline is what's being shown (the group selected)."""
+        g = self.show_.parent_of(cue.id)
+        return g if g is not None and self._selected() is g else None
+
+    def duplicate_cues(self, cues: list | None = None) -> list:
+        """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues (or `cues`)
+        right after them. The clipboard stays as it was."""
         self._finish_typing()                 # a half-typed name counts first
+        if cues:
+            return self._insert_copies(cues, cues[-1], stay=self._stay_for(cues[-1]))
+        lane = self._picked_lane()
         cues = self._cues_to_copy()
         if not cues:
             self.flash("Select a cue to duplicate.")
             return []
-        return self._insert_copies(cues, cues[-1])
+        stay = self._selected() if lane is not None and cues == [lane] else None
+        return self._insert_copies(cues, cues[-1], stay=stay)
 
-    def _insert_copies(self, sources: list, after: Cue | None) -> list:
+    def _insert_copies(self, sources: list, after: Cue | None, stay: Cue | None = None) -> list:
         """Put fresh copies of `sources` after the cue `after` (or at the end).
         A copy keeps everything (file, trims, fades, level, markers, notes…) but
         gets a new number, and no hotkey or MIDI trigger: one key never fires
         two cues. In a group whose cues start together, a copy of a cue from
         that same group starts where the copied cues end: on top of the
-        original it would only sound louder. Slide it from there."""
+        original it would only sound louder. Slide it from there.
+        `stay`: the group whose timeline was being worked in. It stays shown,
+        with the new copy highlighted there, ready to drag or nudge."""
         if self._edit_blocked():
             return []
         group, row, note = None, len(self.show_.cues), ""
@@ -5496,10 +5594,18 @@ class MainWindow(QMainWindow):
             row += 1
         if group is not None:
             self._refresh_row(group)
-        self.tree.clearSelection()
-        self.tree.setCurrentItem(self.items[made[0].id])
-        for c in made:
-            self.items[c.id].setSelected(True)
+        if stay is not None and stay is group:
+            self.tree.setCurrentItem(self.items[stay.id])
+            self.inspector.refresh_timeline()
+            self._tl_refresh()
+            for tl in self._group_timelines(stay):
+                tl.selected = made[-1].id
+                tl.update()
+        else:
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(self.items[made[0].id])
+            for c in made:
+                self.items[c.id].setSelected(True)
         n = len(made)
         what = f"cue {made[0].number}" if n == 1 else f"{n} cues ({made[0].number}–{made[-1].number})"
         later = f", starting {shift:.1f} s later" if shift > 0 else ""
@@ -5756,10 +5862,15 @@ class MainWindow(QMainWindow):
             f"GO on {cue.number} {cue.name}".replace("  ", " ").strip(), self._go_fade(cue))
         try:
             last, _ = self._fire_from_list(item)
-            self._advance_from(last)
+            if not self._go_stays():
+                self._advance_from(last)
         finally:
             if began:
                 self.undo_go.end()
+
+    def _go_stays(self) -> bool:
+        """Editing with "GO stays on the cue" on: the marker doesn't move on."""
+        return self.settings.edit_go_stays and not self.show_mode
 
     def _go_fade(self, cue: Cue) -> float:
         """How long what this GO stops takes to fade (UNDO's clock): "Fade out other
@@ -5925,7 +6036,8 @@ class MainWindow(QMainWindow):
                 self.flash(f"Playing {cue.number} {cue.name} (from group {group.number}).")
             else:
                 last, _ = self._fire_from_list(item)
-                self._advance_from(last)
+                if not self._go_stays():
+                    self._advance_from(last)
                 self.flash(f"Playing {cue.number} {cue.name}.")
         else:
             self.tree.setCurrentItem(item)
@@ -7377,7 +7489,8 @@ class MainWindow(QMainWindow):
             self._auto_fired.discard(cid)
             self._auditioning.discard(cid)
 
-        if not ended or jumped or not self.settings.advance_on_end or self._typing():
+        if not ended or jumped or not self.settings.advance_on_end or self._typing() \
+                or self._go_stays():
             return
         if self.inspector.wave._drag or self.inspector.timeline._drag is not None:
             return
@@ -7721,6 +7834,8 @@ class MainWindow(QMainWindow):
             "Ctrl+P — play the selected cue without moving\n"
             "Ctrl+I — add files (or drag them into the list)\n"
             "Ctrl+Up / Ctrl+Down — move the selected cue\n"
+            "Ctrl+wheel — zoom a waveform or a group's timeline    "
+            "Shift+wheel — slide it left or right\n"
             "Ctrl+G — group the selected cues    Ctrl+Shift+G — ungroup\n"
             "Delete — delete the selected cue\n"
             "Ctrl+C / Ctrl+V — copy the selected cue(s), paste after the selected cue    "

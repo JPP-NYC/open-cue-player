@@ -63,6 +63,7 @@ def main():
     print("ok  every look has every color; unknown looks and sizes fall back")
 
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.fade_others_new = False      # cues here play over each other (tests/test_fade_others.py)
     assert s.look == "dark" and s.text_scale == 100
     w = MainWindow(s)

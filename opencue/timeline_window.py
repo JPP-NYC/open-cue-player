@@ -49,8 +49,10 @@ class TimelineWindow(QWidget):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.clicked.connect(slot)
             return b
-        self.zoom_out = tool("−", "Zoom out (Ctrl+wheel)", lambda: self.step_zoom(-1))
-        self.zoom_in = tool("+", "Zoom in (Ctrl+wheel)", lambda: self.step_zoom(1))
+        self.zoom_out = tool("−", "Zoom out (Ctrl+wheel). Shift+wheel slides left or right.",
+                             lambda: self.step_zoom(-1))
+        self.zoom_in = tool("+", "Zoom in (Ctrl+wheel). Shift+wheel slides left or right.",
+                            lambda: self.step_zoom(1))
         self.zoom_fit = tool("Fit", "Show the whole group", lambda: self.set_zoom(1.0))
         self.zoom_label = QLabel("100 %")
         self.zoom_label.setProperty("role", "dim")
@@ -84,7 +86,8 @@ class TimelineWindow(QWidget):
                            "to their markers (pink) and to the green point. Shift = fine steps, no snapping. "
                            "Drag it past GO to cut its start and line it up; drag its left or right edge "
                            "to trim it. ← / → nudge the selected cue "
-                           "by 10 ms (Shift: 1 ms). Click a cue to edit it in the main window. "
+                           "by 10 ms (Shift: 1 ms). Ctrl+wheel zooms, Shift+wheel slides left or right. "
+                           "Click a cue to edit it in the main window. "
                            "Markers are added in the cue's waveform (M).")
         self.hint.setWordWrap(True)
         self.hint.setProperty("role", "faint")
@@ -100,6 +103,7 @@ class TimelineWindow(QWidget):
         tl.slid.connect(self._slid)
         tl.endTrimmed.connect(lambda cid, end: self.group() is not None and self.main.set_lane_end(cid, end))
         tl.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        tl.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         tl.seekRequested.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.playFrom.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.zoomRequested.connect(lambda d, x: self.step_zoom(d, x))
@@ -159,7 +163,10 @@ class TimelineWindow(QWidget):
                               "at the left edge of its bar; the order of the rows changes nothing.")
             tl.empty_text = "This group is empty: drag cues onto it in the cue list."
         sel = self.main._selected()
-        tl.selected = sel.id if sel is not None and sel.id != g.id else None
+        if sel is not None and sel.id != g.id:
+            tl.selected = sel.id                         # a cue of the group picked in the list
+        elif tl.selected not in {c.id for c in g.children}:
+            tl.selected = None                           # (a lane dragged here stays highlighted)
         tl.set_lanes(self.main.group_lanes(g, waves=True))
         tl.update()
 
