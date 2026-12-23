@@ -3812,7 +3812,14 @@ class MainWindow(QMainWindow):
         self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
                                     "started) and reopens the outputs chosen in Settings")
         m.addSeparator()
-        act(m, "Quit", self.close, "Ctrl+Q")
+        self.a_quit = act(m, "Quit", self.close, "Ctrl+Q")
+        if sys.platform == "darwin":
+            # Qt would move Quit out of File into the application menu. Keep it here,
+            # and add a second one for Qt to move, so both close the window the same
+            # way. That one gets its Cmd+Q from Qt: no shortcut here, or it would clash.
+            self.a_quit.setMenuRole(QAction.MenuRole.NoRole)
+            self.a_app_quit = act(m, "Quit Open Cue Player", self.close)
+            self.a_app_quit.setMenuRole(QAction.MenuRole.QuitRole)
 
         m = mb.addMenu("&Edit")
         self.a_undo = act(m, "Undo", self.undo, "Ctrl+Z")
