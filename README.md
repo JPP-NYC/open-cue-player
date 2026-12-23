@@ -42,6 +42,9 @@ Fixed:
 - **Copy, Paste and Duplicate with a group in both the cue panel and the Timeline
   window** act on the lane picked last, and it's highlighted in both. They could
   act on one picked earlier in the other view.
+- **Reverse** (new in 0.18.5) keeps the peaks of a recording that goes above full
+  scale: its reversed copy is a WAV file instead of FLAC. It used to come out
+  distorted, even on a cue that's turned down.
 
 For people who build the app: the jobs that make the downloads can now only read
 the repository; only the last one, which adds the zips to the release, can change
