@@ -1557,6 +1557,7 @@ class Inspector(QFrame):
         self.timeline.slid.connect(self._timeline_slid)
         self.timeline.endTrimmed.connect(lambda cid, end: self.main.set_lane_end(cid, end))
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        self.timeline.lanePicked.connect(lambda cid: self.main.lane_picked(cid))
         self.timeline.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
@@ -5569,6 +5570,16 @@ class MainWindow(QMainWindow):
             if tl.selected and any(c.id == tl.selected for c in g.children):
                 return self.show_.find(tl.selected)
         return None
+
+    def lane_picked(self, cue_id: str) -> None:
+        """A lane pressed in the cue panel's timeline or the Timeline window is
+        highlighted in both, so Copy / Paste / Duplicate never act on an older pick."""
+        g = self.show_.parent_of(cue_id)
+        if g is None:
+            return
+        for tl in self._group_timelines(g):
+            tl.selected = cue_id
+            tl.update()
 
     def _group_timelines(self, g: Cue) -> list:
         out = [self.inspector.timeline] if self.inspector.cue is g else []

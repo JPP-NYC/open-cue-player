@@ -341,6 +341,17 @@ def main():
     pasted = w.paste_cues()
     assert len(pasted) == 1 and pasted[0] in g.children and len(g.children) == n_kids + 1
     assert w._selected() is g and wtl.selected == pasted[0].id
+    # a lane picked in one view is the one picked in the other: no older pick is left behind
+    one, two = g.children[0], g.children[1]
+    for here, there in ((tl, wtl), (wtl, tl)):
+        drag_lane(here, one, 6)
+        assert tl.selected == wtl.selected == one.id
+        drag_lane(there, two, 6)
+        assert tl.selected == wtl.selected == two.id
+        w.activateWindow()
+        w.tree.setFocus()                      # (as when the Edit menu is used)
+        w.copy_cues()
+        assert w._clipboard[0].id == two.id, "Copy took the lane picked earlier in the other view"
     tw.close()
     w.select_cue(door.id)
     w.tree.clearSelection()
