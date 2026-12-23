@@ -328,6 +328,10 @@ def tint(role: str, text: str) -> str:
     return f"<span style='color:{theme.hx(role)}'>{text}</span>"
 
 
+EDIT_STOP_FADE = 0.1          # Edit mode, "GO stays": GO on a playing cue stops it this fast
+REVERSE_BLOCK = 1 << 18       # Reverse writes this many frames at a time (bounded memory)
+
+
 def data_dir() -> Path:
     d = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation))
     d.mkdir(parents=True, exist_ok=True)
@@ -2772,10 +2776,10 @@ class SettingsDialog(QDialog):
         self.advance.setChecked(settings.advance_on_end)
         form.addRow("Stand by", self.advance)
         self.go_stays = QCheckBox("While editing (not in Show Mode), GO plays the cue at the marker "
-                                  "and the marker stays on it")
+                                  "and the marker stays on it; GO again stops it")
         self.go_stays.setChecked(settings.edit_go_stays)
-        self.go_stays.setToolTip("Handy while trimming or sliding a cue: Space plays it again and "
-                                 "again, without jumping to the next one.\nIn Show Mode, GO always "
+        self.go_stays.setToolTip("Handy while trimming or sliding a cue: Space plays it, Space stops "
+                                 "it, without jumping to the next one.\nIn Show Mode, GO always "
                                  "moves on to the next cue.")
         form.addRow("", self.go_stays)
 
@@ -5136,6 +5140,8 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         if cue.has_media:
             m.addAction("Replace file…", lambda: self.replace_file(cue))
+            if cue.kind == "audio":
+                m.addAction("Reverse (play it backwards)", lambda: self.reverse_cue(cue))
         m.addAction("Move up", lambda: self.move_cue(-1))
         m.addAction("Move down", lambda: self.move_cue(1))
         if not in_group:
@@ -5450,6 +5456,8 @@ class MainWindow(QMainWindow):
                 what = "the copied cue" if n == 1 else f"the {n} copied cues"
                 m.addAction(f"Paste {what} after it\tCtrl+V", lambda: self.paste_cues(after=cue))
             m.addAction(f"Duplicate {which}\tCtrl+D", lambda: self.duplicate_cues([cue]))
+            if cue.kind == "audio":
+                m.addAction("Reverse (play it backwards)", lambda: self.reverse_cue(cue))
 
     def lane_menu(self, cue_id: str, where) -> None:
         """Right-click on a lane in a group's timeline (cue panel or Timeline
@@ -5612,6 +5620,84 @@ class MainWindow(QMainWindow):
         self.flash(f"Pasted {what}{later}{note}.")
         self._changed()
         return made
+
+    # ------------------------------------------------------------ reverse
+
+    def _reverse_folder(self) -> Path:
+        """Where reversed audio goes: the show's media folder, or (show not saved
+        yet) the app's data folder. Saving copies it into the show like any file.
+        Never the cache: clearing the cache must not lose a cue's sound."""
+        d = self.show_.media_dir or (data_dir() / "reversed")
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def reverse_cue(self, cue: Cue) -> bool:
+        """Right-click ▸ Reverse: the part the cue plays (between its trims) is
+        written backwards to a new FLAC file, and the cue plays that file. The
+        original file is never changed; Ctrl+Z goes back. Fades, level, delay
+        stay; markers and the vamp are mirrored; Reverse again plays it forwards."""
+        if self._edit_blocked() or cue is None or cue.kind != "audio":
+            return False
+        asset = self.media.audio.get(cue.path)
+        if asset is None:
+            self.flash(f"Cue {cue.number} is still loading: try Reverse again in a moment.",
+                       error=True)
+            return False
+        dur = asset.duration
+        start = min(max(0.0, cue.start), dur)
+        end = cue.effective_end(dur) or dur
+        s, e = int(round(start * asset.rate)), int(round(end * asset.rate))
+        if e - s < 2:
+            self.flash(f"Cue {cue.number} plays nothing to reverse.", error=True)
+            return False
+        folder = self._reverse_folder()
+        stem = Path(cue.path).stem
+        dest = folder / f"{stem}-reversed.flac"
+        n = 2
+        while dest.exists():
+            dest = folder / f"{stem}-reversed-{n}.flac"
+            n += 1
+        import numpy as np
+        import soundfile as sf
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            with sf.SoundFile(str(dest), "w", asset.rate, asset.data.shape[1],
+                              format="FLAC", subtype="PCM_24") as f:
+                pos = e
+                while pos > s:                           # from the end, a block at a time
+                    a = max(s, pos - REVERSE_BLOCK)
+                    f.write(np.clip(asset.data[a:pos][::-1], -1.0, 1.0))
+                    pos = a
+        except Exception as exc:                         # disk full, no permission…
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            self.flash(f"Could not write the reversed sound: {exc}", error=True)
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.stop_cue(cue, 0.05)
+        length = end - start
+        cue.path, cue.start, cue.end = str(dest), 0.0, None
+        cue.markers = clean_markers([dict(m, t=round(end - float(m["t"]), 3)) for m in cue.markers
+                                     if start <= float(m.get("t", -1)) <= end])
+        if cue.has_vamp:
+            lo, hi = end - cue.vamp_to, end - cue.vamp_from
+            cue.vamp_from, cue.vamp_to = (max(0.0, round(lo, 3)), min(length, round(hi, 3)))
+        else:
+            cue.vamp_from = cue.vamp_to = None
+        suffix = " (reversed)"
+        cue.name = cue.name[:-len(suffix)] if cue.name.endswith(suffix) else cue.name + suffix
+        self.media.request(cue)
+        self._refresh_with_group(cue)
+        if self.inspector.cue is cue or self.inspector.cue is self.show_.parent_of(cue.id):
+            self.inspector.set_cue(self.inspector.cue)
+        self._tl_refresh()
+        self.flash(f"Cue {cue.number} now plays backwards ({fmt_len(length)}). The original file "
+                   "isn't changed: Ctrl+Z goes back.")
+        self._changed()
+        return True
 
     def add_files(self, paths: list, group_id, row: int):
         if self._edit_blocked():
@@ -5858,6 +5944,13 @@ class MainWindow(QMainWindow):
             self.flash("End of the cue list. Click a cue to set what GO fires next.")
             return
         cue = self.show_.find(item.data(0, ROLE_ID))
+        if cue is not None and self._go_stays():
+            st = self._statuses().get(cue.id)
+            if st is not None and not st[2]:           # playing (or waiting): this GO stops it
+                self.stop_cue(cue, EDIT_STOP_FADE)
+                key = GO_KEYS[self.settings.go_key][0].split(" (")[0]
+                self.flash(f"Stopped {cue.number} {cue.name}. {key} plays it again.".replace("  ", " "))
+                return
         began = cue is not None and self.undo_go.begin(
             f"GO on {cue.number} {cue.name}".replace("  ", " ").strip(), self._go_fade(cue))
         try:

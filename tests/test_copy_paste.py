@@ -377,6 +377,77 @@ def main():
     print("ok  \"GO stays on the cue\" while editing: off = moves on; on = stays (also when the cue"
           " ends); Show Mode always moves on")
 
+    # ------------------------------------------------------------ Space plays, Space stops (editing)
+    s.edit_go_stays = True
+    d = w.show_.find(door.id)
+    go_on(d)
+    assert wait(1, lambda: playing(d.id))
+    go_on(d)                                                 # GO again while it plays: stops it
+    assert wait(1, lambda: d.id not in w._statuses())
+    assert w._standby() is d
+    go_on(d)                                                 # and again: plays it
+    assert wait(1, lambda: playing(d.id))
+    w.set_show_mode(True, ask=False)                         # Show Mode: GO is GO, moves on
+    assert quiet()
+    go_on(d)
+    assert wait(1, lambda: playing(d.id) and w._standby() is not d)
+    w.set_show_mode(False, ask=False)
+    assert quiet()
+    print("ok  while editing, Space plays the cue and Space again stops it; Show Mode moves on")
+
+    # ------------------------------------------------------------ Reverse
+    rate = 48000
+    ramp = np.linspace(0.0, 0.8, 2 * rate, endpoint=False).astype(np.float32)   # louder and louder
+    sf.write(src / "Ramp.wav", ramp, rate, subtype="FLOAT")
+    w.add_files([str(src / "Ramp.wav")], None, len(w.show_.cues))
+    rc = w.show_.cues[-1]
+    assert wait(20, lambda: w.media.state(rc) == "ready")
+    original = Path(rc.path)
+    before_bytes = original.read_bytes()
+    rc.start, rc.end, rc.fade_in, rc.level_db = 0.5, 1.5, 0.1, -2.0
+    rc.markers = [{"t": 0.7, "name": "hit"}, {"t": 1.8, "name": "outside"}]
+    w._commit_undo()                           # (trims set in the panel are their own undo step)
+    w.select_cue(rc.id)
+    wait(0.3)
+    shown.clear()
+    real_menu, ui_mod.QMenu = ui_mod.QMenu, NoWaitMenu
+    wv = w.inspector.wave
+    wait(0.3, lambda: wv.loaded)
+    menu = right_click(wv, QPoint(wv.width() // 2, wv.height() // 2))
+    assert "Reverse (play it backwards)" in menu, menu
+    menu["Reverse (play it backwards)"].trigger()
+    wait(0.3)
+    ui_mod.QMenu = real_menu
+    rev = Path(rc.path)
+    assert rev.name == "Ramp-reversed.flac" and rev.parent.name == "reversed", rev   # (show not saved)
+    assert (rc.start, rc.end, rc.fade_in, rc.level_db) == (0.0, None, 0.1, -2.0)
+    assert rc.name == "Ramp (reversed)" and rc.markers == [{"t": 0.8, "name": "hit"}], rc.markers
+    data, r2 = sf.read(str(rev), dtype="float32")
+    assert data.ndim == 2 and abs(len(data) / r2 - 1.0) < 0.002, (data.shape, r2)
+    head, tail = data[:200, 0].mean(), data[-200:, 0].mean()
+    assert abs(head - 0.6) < 0.01 and abs(tail - 0.2) < 0.01, (head, tail)   # quieter and quieter
+    assert original.read_bytes() == before_bytes                              # the file isn't touched
+    assert wait(20, lambda: w.media.state(rc) == "ready")
+    go_on(rc)
+    assert wait(2, lambda: playing(rc.id)), "the reversed cue doesn't play"
+    assert quiet()
+    w._commit_undo()
+    w.undo()
+    rc = w.show_.find(rc.id)
+    assert (Path(rc.path), rc.start, rc.end, rc.name) == (original, 0.5, 1.5, "Ramp"), rc
+    assert wait(20, lambda: w.media.state(rc) == "ready")
+    assert w.reverse_cue(rc)
+    assert not w.reverse_cue(rc)                              # the new file is still loading: says so
+    assert wait(20, lambda: w.media.state(rc) == "ready")
+    assert w.reverse_cue(rc)                                  # twice: forwards again
+    assert rc.name == "Ramp" and Path(rc.path).name == "Ramp-reversed-2-reversed.flac", rc.path
+    assert rev.exists()                                       # (an existing file is never overwritten)
+    w.set_show_mode(True, ask=False)
+    assert not w.reverse_cue(rc)                              # Show Mode: locked
+    w.set_show_mode(False, ask=False)
+    print("ok  Reverse: the part between the trims, backwards, in a new file; markers mirrored;"
+          " the original untouched; Undo; twice = forwards; locked in Show Mode")
+
     w.close()
     print("all copy / paste tests passed")
 

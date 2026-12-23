@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.4
+# Open Cue Player — prototype 0.18.5
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,21 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.5: Space plays and stops while editing, Reverse
+
+- **Space plays, Space stops** while editing: with "GO stays on the cue" on
+  (File ▸ Settings ▸ Stand by, on to begin with), GO on the cue that's playing
+  stops it (a 0.1 s fade). Press it again to play it again. In Show Mode, GO is
+  GO: it fires and moves on, as always.
+- **Reverse** (right-click an audio cue in the list, its lane in a group's
+  timeline, or its waveform): the cue plays **backwards**. The part between
+  its trims is written backwards to a new file (`<name>-reversed.flac`, in the
+  show's media folder; for a show not saved yet, in the app's own folder until
+  you save). The original file is never changed, and **Ctrl+Z** goes back.
+  Fades, level and delay stay; markers and the vamp are mirrored; the name
+  gets "(reversed)". Reverse again plays it forwards. Tip: Ctrl+D first to
+  keep a forward copy too.
 
 ## New in 0.18.4: Shift+wheel, right-click Copy / Paste, GO that stays while editing
 
