@@ -1,6 +1,7 @@
 """Help ▸ Check for Updates, against a small web server standing in for GitHub.
 
     OPENCUE_MPV_OPTS="gpu-sw=yes,ao=null" xvfb-run -a python -m tests.test_updates
+    python -m tests.test_updates --real       asks the real GitHub, and prints its answer
 """
 
 import json
@@ -20,7 +21,7 @@ for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
 os.environ["OPENCUE_SETTINGS"] = str(TMP / "settings.ini")   # never the real preferences
 os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
 
-from PySide6.QtCore import QTimer                              # noqa: E402
+from PySide6.QtCore import QCoreApplication, QTimer            # noqa: E402
 from PySide6.QtGui import QAction                              # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox        # noqa: E402
 
@@ -67,7 +68,18 @@ def test_git_source():
         assert git_source(root) == want, (url, git_source(root))
 
 
+def ask_github() -> int:
+    app = QCoreApplication(sys.argv)
+    checker = UpdateChecker()
+    checker.found.connect(lambda v: (print("newest release:", v), app.exit(0)))
+    checker.failed.connect(lambda why: (print("no answer:", why), app.exit(1)))
+    checker.check()
+    return app.exec()
+
+
 def main():
+    if "--real" in sys.argv:
+        return ask_github()
     test_versions()
     test_git_source()
 
@@ -157,4 +169,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

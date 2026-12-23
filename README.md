@@ -926,7 +926,8 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to
-main (`.github/workflows/tests.yml`).
+main (`.github/workflows/tests.yml`). The menu and update tests also run on
+Windows and a Mac.
 
 The Mac and Windows builds are made by `.github/workflows/build.yml`
 with the scripts in `packaging/`.
