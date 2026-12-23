@@ -5793,9 +5793,11 @@ class MainWindow(QMainWindow):
 
     def reverse_cue(self, cue: Cue) -> bool:
         """Right-click ▸ Reverse: the part the cue plays (between its trims) is
-        written backwards to a new FLAC file, and the cue plays that file. The
-        original file is never changed; Ctrl+Z goes back. Fades, level, delay
-        stay; markers and the vamp are mirrored; Reverse again plays it forwards."""
+        written backwards to a new file, and the cue plays that file. It is FLAC,
+        or a 32-bit float WAV if the sound goes above full scale: FLAC can't hold
+        that, and the cue's level may bring it back down. The original file is
+        never changed; Ctrl+Z goes back. Fades, level, delay stay; markers and the
+        vamp are mirrored; Reverse again plays it forwards."""
         if self._edit_blocked() or cue is None or cue.kind != "audio":
             return False
         asset = self.media.audio.get(cue.path)
@@ -5812,21 +5814,22 @@ class MainWindow(QMainWindow):
             return False
         folder = self._reverse_folder()
         stem = Path(cue.path).stem
-        dest = folder / f"{stem}-reversed.flac"
+        ext, fmt, sub = (("wav", "WAV", "FLOAT") if asset.peak > 1.0 else ("flac", "FLAC", "PCM_24"))
+        dest = folder / f"{stem}-reversed.{ext}"
         n = 2
         while dest.exists():
-            dest = folder / f"{stem}-reversed-{n}.flac"
+            dest = folder / f"{stem}-reversed-{n}.{ext}"
             n += 1
         import numpy as np
         import soundfile as sf
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             with sf.SoundFile(str(dest), "w", asset.rate, asset.data.shape[1],
-                              format="FLAC", subtype="PCM_24") as f:
+                              format=fmt, subtype=sub) as f:
                 pos = e
                 while pos > s:                           # from the end, a block at a time
                     a = max(s, pos - REVERSE_BLOCK)
-                    f.write(np.clip(asset.data[a:pos][::-1], -1.0, 1.0))
+                    f.write(np.ascontiguousarray(asset.data[a:pos][::-1]))
                     pos = a
         except Exception as exc:                         # disk full, no permission…
             try:

@@ -515,6 +515,18 @@ def main():
     print("ok  Reverse: the part between the trims, backwards, in a new file; markers mirrored;"
           " the original untouched; Undo; twice = forwards; locked in Show Mode")
 
+    # a file that goes above full scale (float WAV, loud MP3): its peaks survive, for a turned-down cue
+    sf.write(src / "Hot.wav", ramp * 2, rate, subtype="FLOAT")                # up to 1.6
+    w.add_files([str(src / "Hot.wav")], None, len(w.show_.cues))
+    hot = w.show_.cues[-1]
+    assert wait(20, lambda: w.media.state(hot) == "ready")
+    assert w.reverse_cue(hot) and Path(hot.path).name == "Hot-reversed.wav", hot.path
+    data, _ = sf.read(hot.path, dtype="float32")
+    assert np.allclose(data[:, 0], ramp[::-1] * 2, atol=1e-6), "the peaks were cut off"
+    assert wait(20, lambda: w.media.state(hot) == "ready")
+    assert w.media.audio[hot.path].peak > 1.5
+    print("ok  Reverse keeps what goes above full scale (as a float WAV)")
+
     w.close()
     print("all copy / paste tests passed")
 
