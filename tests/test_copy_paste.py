@@ -21,7 +21,7 @@ os.environ["OPENCUE_SETTINGS"] = str(TMP / "settings.ini")   # never the real pr
 
 import numpy as np                                    # noqa: E402
 import soundfile as sf                                # noqa: E402
-from PySide6.QtCore import QItemSelectionModel, Qt    # noqa: E402
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest                      # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
@@ -294,6 +294,88 @@ def main():
     w.duplicate_cues()                         # the group's row, no lane picked: the whole group
     assert len(w.show_.cues) == n + 1 and w.show_.cues[w.show_.cues.index(g) + 1].is_group
     print("ok  the same in the Timeline window; the group's own row still copies the whole group")
+
+    # ------------------------------------------------------------ right-click menus
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QMenu
+    import opencue.ui as ui_mod
+    shown = []
+
+    class NoWaitMenu(QMenu):                   # records what a right-click menu offers
+        def exec(self, *a, **k):
+            shown.append({x.text().split("\t")[0]: x for x in self.actions() if x.text()})
+
+    real_menu, ui_mod.QMenu = ui_mod.QMenu, NoWaitMenu
+
+    def right_click(widget, point):
+        QApplication.sendEvent(widget, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point,
+                                                         widget.mapToGlobal(point)))
+        wait(0.2)
+        return shown[-1]
+
+    w.tree.clearSelection()
+    w.select_cue(g.id)
+    wait(0.4)
+    lane_cue = g.children[0]
+    i = next(k for k, x in enumerate(tl.lanes) if x.cue_id == lane_cue.id)
+    menu = right_click(tl, tl._bar(i, tl.lanes[i]).center().toPoint())
+    assert tl.selected == lane_cue.id                          # the lane right-clicked is picked
+    assert f"Copy cue {lane_cue.number}" in menu and f"Duplicate cue {lane_cue.number}" in menu, menu
+    assert any(k.startswith("Paste the copied cue") for k in menu), menu
+    n = len(g.children)
+    menu[f"Duplicate cue {lane_cue.number}"].trigger()
+    wait(0.3)
+    assert len(g.children) == n + 1 and g.children[1].path == lane_cue.path
+    assert w._selected() is g and tl.selected == g.children[1].id   # the timeline stays
+    menu = right_click(tl, tl._bar(0, tl.lanes[0]).center().toPoint())
+    menu[f"Copy cue {g.children[0].number}"].trigger()
+    assert w._clipboard[0].id == g.children[0].id
+    print("ok  right-click on a lane in a group's timeline: Copy / Paste / Duplicate that cue")
+
+    w.select_cue(lane_cue.id)                                 # the cue's own waveform
+    wait(0.5)
+    wv = w.inspector.wave
+    assert w.inspector.cue is lane_cue and wv.loaded
+    menu = right_click(wv, QPoint(wv.width() // 2, wv.height() // 2))
+    assert "Play from" in " ".join(menu) and f"Copy cue {lane_cue.number}" in menu, menu
+    n = len(g.children)
+    menu[f"Duplicate cue {lane_cue.number}"].trigger()
+    wait(0.3)
+    assert len(g.children) == n + 1
+    dup2 = w._selected()
+    assert dup2 is not lane_cue and dup2.path == lane_cue.path and dup2 in g.children
+    w.set_show_mode(True, ask=False)
+    menu = right_click(wv, QPoint(wv.width() // 2, wv.height() // 2))
+    assert any(k.startswith("Copy cue") for k in menu)
+    assert not any(k.startswith(("Duplicate", "Paste")) for k in menu), menu
+    w.set_show_mode(False, ask=False)
+    ui_mod.QMenu = real_menu
+    print("ok  right-click on a cue's waveform: Copy / Paste / Duplicate (Show Mode: Copy only)")
+
+    # ------------------------------------------------------------ "GO stays on the cue" while editing
+    assert Settings().edit_go_stays is True                  # on to begin with
+    s.edit_go_stays = False
+    assert quiet()
+    d = w.show_.find(door.id)
+    after = w.show_.cues[w.show_.cues.index(d) + 1]
+    go_on(d)
+    assert wait(1, lambda: w._standby() is after)             # off: GO moves on, as before
+    assert quiet()
+    s.edit_go_stays = True
+    go_on(d)
+    assert wait(1, lambda: playing(d.id))
+    assert w._standby() is d                                 # on: the marker stays on the cue
+    assert wait(3, lambda: not playing(d.id))                # (Door is 1 s long)
+    wait(0.5)
+    assert w._standby() is d                                 # ... also when it ends by itself
+    w.set_show_mode(True, ask=False)
+    go_on(d)
+    assert wait(1, lambda: w._standby() is after)             # Show Mode: GO always moves on
+    w.set_show_mode(False, ask=False)
+    s.edit_go_stays = False
+    assert quiet()
+    print("ok  \"GO stays on the cue\" while editing: off = moves on; on = stays (also when the cue"
+          " ends); Show Mode always moves on")
 
     w.close()
     print("all copy / paste tests passed")

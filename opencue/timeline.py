@@ -38,7 +38,7 @@ import math
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import QLabel, QSizePolicy, QToolButton, QWidget
+from PySide6.QtWidgets import QAbstractScrollArea, QLabel, QSizePolicy, QToolButton, QWidget
 
 from opencue import theme
 from opencue.waveform import wave_pixmap
@@ -48,6 +48,7 @@ RULER_H = 22
 LANE_H = 28
 LANE_GAP = 4
 SNAP_PX = 8                           # how close (pixels) a dragged cue must come to snap
+PAN_STEP = 0.15                       # Shift+wheel: one notch slides the view this much of its width
 MIN_KEEP = 0.1                        # sliding past GO always leaves this much of a cue
 EDGE_PX = 6                           # px inside a bar's edge that grab the edge (trim)
 EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
@@ -92,6 +93,7 @@ class GroupTimeline(QWidget):
     slid = Signal(str, float, float)      # slid past GO: cue id, new delay, new start in the file
     endTrimmed = Signal(str, object)      # right edge dragged: cue id, new end in the file (None = its end)
     cueClicked = Signal(str)              # cue id
+    laneMenu = Signal(str, object)        # right-click on a cue's bar or name: cue id, where (global QPoint)
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
     playFrom = Signal(float)              # double-click: play from here
@@ -490,11 +492,42 @@ class GroupTimeline(QWidget):
             self.playFrom.emit(t)
 
     def wheelEvent(self, e):
-        if e.modifiers() & Qt.ControlModifier and e.angleDelta().y():
+        """Ctrl+wheel zooms around the mouse; Shift+wheel slides the view left or
+        right (when zoomed in), as in the cue's waveform. A plain wheel is left to
+        the scroll area (up and down through the lanes)."""
+        mods = e.modifiers()
+        if mods & Qt.ControlModifier and e.angleDelta().y():
             self.zoomRequested.emit(1 if e.angleDelta().y() > 0 else -1, e.position().x())
             e.accept()
             return
+        if mods & Qt.ShiftModifier:
+            d = e.angleDelta().y() or e.angleDelta().x()   # (some systems turn Shift+wheel sideways)
+            area = self._scroll_area()
+            if d and area is not None:
+                bar = area.horizontalScrollBar()
+                bar.setValue(int(round(bar.value() - d / 120 * area.viewport().width() * PAN_STEP)))
+            e.accept()
+            return
         e.ignore()
+
+    def contextMenuEvent(self, e):
+        """Right-click on a cue's bar (or its name): it's highlighted, and the
+        window shows Copy / Paste / Duplicate for it."""
+        pos = QPointF(e.pos())
+        ln = self._lane_at(pos) or (self._row_at(pos) if self._in_labels(pos) else None)
+        if ln is None:
+            e.ignore()
+            return
+        self.selected = ln.cue_id
+        self.update()
+        self.laneMenu.emit(ln.cue_id, e.globalPos())
+        e.accept()
+
+    def _scroll_area(self):
+        w = self.parentWidget()
+        while w is not None and not isinstance(w, QAbstractScrollArea):
+            w = w.parentWidget()
+        return w
 
     # -------------------------------------------------------------- paint
 
@@ -680,7 +713,8 @@ FIT_LANE_MAX = 96                     # px: the tallest a lane grows to fill the
 
 class TimelineZoom(QObject):
     """Zoom for a GroupTimeline inside a QScrollArea: −, + and Fit buttons (put
-    `widgets()` in a layout), and Ctrl+wheel over the timeline, around the mouse.
+    `widgets()` in a layout), and Ctrl+wheel over the timeline, around the mouse
+    (Shift+wheel slides it: GroupTimeline.wheelEvent).
     Zoom 2 = the whole group is twice as wide as what's visible.
 
     `fit_lanes`: the lanes grow (up to FIT_LANE_MAX) to fill the height there is,
@@ -701,9 +735,10 @@ class TimelineZoom(QObject):
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(slot)
             return b
-        self.out_btn = tool("−", "Zoom out (Ctrl+wheel over the timeline)", lambda: self.step(-1))
-        self.in_btn = tool("+", "Zoom in (Ctrl+wheel over the timeline, around the mouse)",
-                           lambda: self.step(1))
+        self.out_btn = tool("−", "Zoom out (Ctrl+wheel over the timeline). "
+                                 "Shift+wheel slides it left or right.", lambda: self.step(-1))
+        self.in_btn = tool("+", "Zoom in (Ctrl+wheel over the timeline, around the mouse). "
+                                "Shift+wheel slides it left or right.", lambda: self.step(1))
         self.fit_btn = tool("Fit", "Show the whole group", lambda: self.set(1.0))
         self.label = QLabel("100 %")
         self.label.setProperty("role", "dim")

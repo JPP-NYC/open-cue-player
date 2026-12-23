@@ -93,6 +93,7 @@ def main():
     app.setApplicationName("OpenCuePlayer")
     app.setOrganizationName("OpenCuePlayer")
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.fade_others_new = False
     s.stop_fade = 0.2
     s.fade_go = 0.4

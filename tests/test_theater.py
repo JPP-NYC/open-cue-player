@@ -117,6 +117,7 @@ def main():
     app.setStyle("Fusion")
     dark_palette(app)
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.advance_on_end = True
     s.video_windowed = True
     s.channels = 4

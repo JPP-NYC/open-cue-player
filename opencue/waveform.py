@@ -125,7 +125,8 @@ class WaveformView(QWidget):
                         "Pink lines are your markers: click one to listen from it, drag it to move it,\n"
                         "double-click it to name it. Right-click to add or delete markers (M adds one).\n"
                         "Drag the bright part (between the yellow markers) to slide it along the file:\n"
-                        "same length, same fades. Ctrl+wheel zooms; the wheel moves along when zoomed in.")
+                        "same length, same fades. Ctrl+wheel zooms; Shift+wheel (or the wheel) moves\n"
+                        "along when zoomed in.")
 
     # ------------------------------------------------------------ data in
 

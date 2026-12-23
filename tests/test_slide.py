@@ -276,6 +276,62 @@ def main():
     assert ptl.minimumWidth() == 0 and z.label.text() == "100 %"
     print("ok  cue panel: the group's cues together, with waveforms; zoom (− + Fit, Ctrl+wheel); "
           "drag while zoomed")
+
+    # ------------------------------------------------------------ Shift+wheel slides, Ctrl+wheel zooms
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    def wheel(widget, dy, mods, dx=0, x=300.0, y=60.0):
+        ev = QWheelEvent(QPointF(x, y), QPointF(widget.mapToGlobal(QPoint(int(x), int(y)))),
+                         QPoint(0, 0), QPoint(dx, dy), Qt.MouseButton.NoButton, mods,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(widget, ev)
+        wait(0.1)
+
+    shift, ctrl = Qt.KeyboardModifier.ShiftModifier, Qt.KeyboardModifier.ControlModifier
+    for name, timeline, area, zoom_to in (
+            ("cue panel", ptl, insp.tl_scroll, lambda: z.set(4.0)),
+            ("Timeline window", tl, tw.scroll, lambda: (w.open_timeline(), tw.set_zoom(4.0)))):
+        zoom_to()
+        wait(0.3)
+        bar = area.horizontalScrollBar()
+        bar.setValue(0)
+        wait(0.1)
+        assert bar.maximum() > 0, name
+        step = area.viewport().width() * 0.15
+        wheel(timeline, -120, shift)                         # Shift+wheel down: later in time
+        assert abs(bar.value() - step) <= 2, (name, bar.value(), step)
+        wheel(timeline, -120, shift)
+        assert abs(bar.value() - 2 * step) <= 3, (name, bar.value())
+        wheel(timeline, 120, shift)                          # up: back
+        assert abs(bar.value() - step) <= 3, (name, bar.value())
+        wheel(timeline, 0, shift, dx=120)                    # Shift+wheel that arrives sideways
+        assert bar.value() <= 1, (name, bar.value())
+        wheel(timeline, 120, shift)                          # at the start: stays there
+        assert bar.value() == 0, name
+        before = vocal.delay
+        wheel(timeline, 120, ctrl)                           # Ctrl+wheel still zooms
+        assert vocal.delay == before                         # and nothing moved in time
+    assert z.zoom == 6.0 and tw.zoom == 6.0, (z.zoom, tw.zoom)
+    z.set(1.0)
+    tw.set_zoom(1.0)
+    tw.close()
+    wait(0.2)
+
+    w.select_cue(vocal.id)                                   # a cue's own waveform
+    wait(0.5)
+    wv = insp.wave
+    assert wv.loaded
+    wv.zoom_by(4.0)
+    wv.set_view(0.0, wv._view()[1] - wv._view()[0])
+    v0 = wv._view()
+    wheel(wv, -120, shift)
+    v1 = wv._view()
+    assert v1[0] > v0[0] + 0.05 and abs((v1[1] - v1[0]) - (v0[1] - v0[0])) < 1e-6, (v0, v1)
+    wheel(wv, 120, ctrl)
+    assert wv._view()[1] - wv._view()[0] < (v1[1] - v1[0]) - 1e-6     # Ctrl+wheel zooms in
+    print("ok  Shift+wheel slides the group's timeline (cue panel and Timeline window) and the "
+          "waveform left / right; Ctrl+wheel zooms")
     print("all slide tests passed")
     os._exit(0)                       # no "save changes?" question at the end
 

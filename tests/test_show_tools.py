@@ -49,6 +49,7 @@ def main():
     app.setStyle("Fusion")
     dark_palette(app)
     s = Settings()
+    s.edit_go_stays = False      # these tests check GO moving the marker on
     s.channels = 4
     s.audition = "outs:3+4"
     s.advance_on_end = True
