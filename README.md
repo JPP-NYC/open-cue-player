@@ -726,6 +726,9 @@ networks if you use OSC.
 
 ## Install (Ubuntu / Ubuntu Studio)
 
+Needs Python 3.12 or newer, which Ubuntu has had since 24.04
+(`python3 --version` shows yours).
+
 1. Install the system pieces (one time):
 
    ```
@@ -868,7 +871,7 @@ Press **F1** in the app for all keyboard shortcuts.
   the phone awake.
 - Mac and Windows: new in 0.13 and not yet tried in a real show. The Mac
   version needs macOS 15 and an Apple silicon Mac. Running from the source
-  code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
+  code on Mac or Windows works but needs Python 3.12 or newer, libmpv and ffmpeg installed
   by hand; the downloads are easier.
 - Coming next: multiple cue lists.
 

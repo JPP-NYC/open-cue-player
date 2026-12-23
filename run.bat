@@ -12,6 +12,12 @@ if not exist .venv\Scripts\python.exe (
         exit /b 1
     )
 )
+.venv\Scripts\python -c "import sys; sys.exit(sys.version_info < (3, 12))" || (
+    echo Open Cue Player needs Python 3.12 or newer. Get it from https://www.python.org/downloads/
+    echo Then delete the .venv folder next to this file and run this again.
+    pause
+    exit /b 1
+)
 if not exist .venv\.installed (
     .venv\Scripts\python -m pip install --upgrade pip --quiet
     .venv\Scripts\python -m pip install -r requirements.txt || (pause & exit /b 1)

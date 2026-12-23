@@ -57,8 +57,17 @@ EOF
     exit 0
 fi
 
-if [ ! -x .venv/bin/python ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
-    # (also repairs a half-made environment, e.g. from a run before python3-venv was installed)
+new_enough() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; }
+
+if [ ! -x .venv/bin/python ] || ! new_enough .venv/bin/python \
+        || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
+    # (also repairs a half-made environment, e.g. from a run before python3-venv was installed,
+    # and replaces one made with a Python that is now too old)
+    if ! new_enough "$PY"; then
+        echo "Open Cue Player needs Python 3.12 or newer. This is: $("$PY" --version 2>&1)"
+        echo "If you have a newer one, name it, for example:  PYTHON=python3.12 ./run.sh"
+        exit 1
+    fi
     rm -rf .venv
     echo "First run: setting up Open Cue Player (one time only)..."
     if ! "$PY" -m venv .venv; then
