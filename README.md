@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.3
+# Open Cue Player — prototype 0.18.4
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,17 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## Fixed in 0.18.4: copy the lane you're working on
+
+- In a group's timeline (the cue panel or the Timeline window), **dragging a
+  lane highlights it** but leaves the group selected in the cue list. Ctrl+D
+  then duplicated the whole group into a new one. Now Ctrl+C, Ctrl+V and
+  Ctrl+D act on the **highlighted lane**: the copy goes in the same group, the
+  group's timeline stays on screen, and the copy is highlighted there, ready
+  to drag or nudge. Ctrl+D again copies the copy, end to end.
+- Clicking the group's own row in the cue list clears the highlight, so
+  Ctrl+D there still duplicates the whole group.
 
 ## New in 0.18.3: Copy, Paste and Duplicate cues
 

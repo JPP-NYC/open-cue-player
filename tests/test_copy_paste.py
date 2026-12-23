@@ -221,6 +221,80 @@ def main():
     assert len(w.show_.cues) == n, "Ctrl+V in a text field pasted a cue"
     print("ok  Ctrl+C / Ctrl+V / Ctrl+D in the list; in a text field they copy and paste text")
 
+    # ------------------------------------------------------------ a lane dragged in the timeline
+    g = w.show_.find(group.id)                 # (Undo made new cue objects)
+    w.tree.clearSelection()
+    w.select_cue(g.id)                         # the group's row: its timeline in the cue panel
+    wait(0.5)
+    tl = w.inspector.timeline
+    assert w.inspector.cue is g and tl.isVisible()
+
+    def drag_lane(tl, cue, dx=40):
+        i = next(k for k, x in enumerate(tl.lanes) if x.cue_id == cue.id)
+        r = tl._bar(i, tl.lanes[i])
+        p0 = r.center().toPoint()
+        QTest.mousePress(tl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
+        QTest.mouseMove(tl, p0 + type(p0)(dx // 2, 0))
+        QTest.mouseMove(tl, p0 + type(p0)(dx, 0))
+        QTest.mouseRelease(tl, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                           p0 + type(p0)(dx, 0))
+        wait(0.2)
+
+    first = g.children[0]
+    before_top, before_kids = len(w.show_.cues), len(g.children)
+    old_delay = first.delay
+    drag_lane(tl, first)
+    assert first.delay != old_delay, "the drag didn't move the lane"
+    assert w._selected() is g and tl.selected == first.id     # highlighted, the list still on the group
+    QTest.keyClick(tl, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+    wait(0.3)
+    assert len(w.show_.cues) == before_top, "Ctrl+D copied the whole group"
+    assert len(g.children) == before_kids + 1
+    lane_copy = g.children[1]
+    assert lane_copy.path == first.path and lane_copy.id != first.id
+    assert w._selected() is g and w.inspector.cue is g       # the group's timeline stays shown
+    assert tl.selected == lane_copy.id                         # with the copy highlighted
+    assert any(x.cue_id == lane_copy.id for x in tl.lanes)
+    QTest.keyClick(tl, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)   # again: the copy's copy
+    wait(0.3)
+    assert len(g.children) == before_kids + 2 and tl.selected == g.children[2].id
+    assert abs(g.children[2].delay - (lane_copy.delay + 2.0)) < 1e-6   # end to end: a loop
+    print("ok  a lane dragged in the group's timeline: Ctrl+D copies that lane, in the same group,"
+          " and the timeline stays with the copy picked")
+
+    # the Timeline window, and Copy + Paste there
+    w.open_timeline()
+    tw = w.timeline_win
+    tw.resize(1100, 500)
+    wait(0.5)
+    wtl = tw.timeline
+    w.copy_cues()                              # nothing picked in the window yet: copies...
+    assert w._clipboard[0].id == g.children[2].id           # ... the lane picked in the panel
+    w.tree.setFocus()
+    w.select_cue(door.id)
+    w.tree.clearSelection()                    # (a click on a row selects just that row)
+    w.select_cue(g.id)                         # the group's row again: no lane picked any more
+    wait(0.3)
+    assert tl.selected is None and wtl.selected is None
+    target = g.children[-1]
+    drag_lane(wtl, target)
+    assert w._selected() is g and wtl.selected == target.id
+    n_kids = len(g.children)
+    w.copy_cues()
+    assert w._clipboard[0].id == target.id
+    pasted = w.paste_cues()
+    assert len(pasted) == 1 and pasted[0] in g.children and len(g.children) == n_kids + 1
+    assert w._selected() is g and wtl.selected == pasted[0].id
+    tw.close()
+    w.select_cue(door.id)
+    w.tree.clearSelection()
+    w.select_cue(g.id)
+    wait(0.3)
+    n = len(w.show_.cues)
+    w.duplicate_cues()                         # the group's row, no lane picked: the whole group
+    assert len(w.show_.cues) == n + 1 and w.show_.cues[w.show_.cues.index(g) + 1].is_group
+    print("ok  the same in the Timeline window; the group's own row still copies the whole group")
+
     w.close()
     print("all copy / paste tests passed")
 

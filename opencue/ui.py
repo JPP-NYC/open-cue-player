@@ -4166,6 +4166,8 @@ class MainWindow(QMainWindow):
             return
         g = self._group_of(cue)
         if g is not None:
+            if cue is g:
+                self.timeline_win.timeline.selected = None    # the group's own row: no lane picked
             self.timeline_win.show_group(g)
         else:
             self.timeline_win.refresh()
@@ -5393,10 +5395,40 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ copy / paste
 
+    def _picked_lane(self) -> Cue | None:
+        """The lane highlighted in a group's timeline (the cue panel's or the
+        Timeline window's) while the group itself is selected in the list.
+        Dragging a lane highlights it without selecting it in the list, and
+        Copy / Paste / Duplicate must act on what the operator sees picked."""
+        g = self._selected()
+        if g is None or not g.is_group:
+            return None
+        timelines = []
+        if self.inspector.cue is g:
+            timelines.append(self.inspector.timeline)
+        if self._tl_visible() and self.timeline_win.group() is g:
+            timelines.append(self.timeline_win.timeline)
+        fw = QApplication.focusWidget()
+        timelines.sort(key=lambda tl: tl is not fw)       # the one in use first
+        for tl in timelines:
+            if tl.selected and any(c.id == tl.selected for c in g.children):
+                return self.show_.find(tl.selected)
+        return None
+
+    def _group_timelines(self, g: Cue) -> list:
+        out = [self.inspector.timeline] if self.inspector.cue is g else []
+        if self._tl_visible() and self.timeline_win.group() is g:
+            out.append(self.timeline_win.timeline)
+        return out
+
     def _cues_to_copy(self) -> list:
         """The selected cues in list order. A cue inside a selected group comes
-        with its group, so it isn't counted twice."""
+        with its group, so it isn't counted twice. With just a group selected
+        and one of its lanes highlighted in its timeline: that lane's cue."""
         picked = {c.id for c in self._selected_cues()}
+        lane = self._picked_lane()
+        if lane is not None and picked <= {self._selected().id}:
+            return [lane]
         out = []
         for c in self.show_.cues:
             if c.id in picked:
@@ -5424,25 +5456,32 @@ class MainWindow(QMainWindow):
         if not self._clipboard:
             self.flash("Nothing to paste yet: select a cue and press Ctrl+C (Copy) first.")
             return []
+        lane = self._picked_lane()                # after the highlighted lane, in its group
+        if lane is not None:
+            return self._insert_copies(self._clipboard, lane, stay=self._selected())
         return self._insert_copies(self._clipboard, self._selected())
 
     def duplicate_cues(self) -> list:
         """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues right after them.
         The clipboard stays as it was."""
         self._finish_typing()                 # a half-typed name counts first
+        lane = self._picked_lane()
         cues = self._cues_to_copy()
         if not cues:
             self.flash("Select a cue to duplicate.")
             return []
-        return self._insert_copies(cues, cues[-1])
+        stay = self._selected() if lane is not None and cues == [lane] else None
+        return self._insert_copies(cues, cues[-1], stay=stay)
 
-    def _insert_copies(self, sources: list, after: Cue | None) -> list:
+    def _insert_copies(self, sources: list, after: Cue | None, stay: Cue | None = None) -> list:
         """Put fresh copies of `sources` after the cue `after` (or at the end).
         A copy keeps everything (file, trims, fades, level, markers, notes…) but
         gets a new number, and no hotkey or MIDI trigger: one key never fires
         two cues. In a group whose cues start together, a copy of a cue from
         that same group starts where the copied cues end: on top of the
-        original it would only sound louder. Slide it from there."""
+        original it would only sound louder. Slide it from there.
+        `stay`: the group whose timeline was being worked in. It stays shown,
+        with the new copy highlighted there, ready to drag or nudge."""
         if self._edit_blocked():
             return []
         group, row, note = None, len(self.show_.cues), ""
@@ -5496,10 +5535,18 @@ class MainWindow(QMainWindow):
             row += 1
         if group is not None:
             self._refresh_row(group)
-        self.tree.clearSelection()
-        self.tree.setCurrentItem(self.items[made[0].id])
-        for c in made:
-            self.items[c.id].setSelected(True)
+        if stay is not None and stay is group:
+            self.tree.setCurrentItem(self.items[stay.id])
+            self.inspector.refresh_timeline()
+            self._tl_refresh()
+            for tl in self._group_timelines(stay):
+                tl.selected = made[-1].id
+                tl.update()
+        else:
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(self.items[made[0].id])
+            for c in made:
+                self.items[c.id].setSelected(True)
         n = len(made)
         what = f"cue {made[0].number}" if n == 1 else f"{n} cues ({made[0].number}–{made[-1].number})"
         later = f", starting {shift:.1f} s later" if shift > 0 else ""

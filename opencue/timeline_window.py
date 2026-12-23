@@ -159,7 +159,10 @@ class TimelineWindow(QWidget):
                               "at the left edge of its bar; the order of the rows changes nothing.")
             tl.empty_text = "This group is empty: drag cues onto it in the cue list."
         sel = self.main._selected()
-        tl.selected = sel.id if sel is not None and sel.id != g.id else None
+        if sel is not None and sel.id != g.id:
+            tl.selected = sel.id                         # a cue of the group picked in the list
+        elif tl.selected not in {c.id for c in g.children}:
+            tl.selected = None                           # (a lane dragged here stays highlighted)
         tl.set_lanes(self.main.group_lanes(g, waves=True))
         tl.update()
 
