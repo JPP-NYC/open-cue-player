@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import random
 import re
@@ -3345,6 +3346,7 @@ class MainWindow(QMainWindow):
         self.last_esc = 0.0
         self._screen_warned = False
         self.history = History()
+        self._clipboard: list = []               # Edit ▸ Copy: copies of cues, for Paste
         self.undo_timer = QTimer(self)           # quick bursts of edits = one undo step
         self.undo_timer.setSingleShot(True)
         self.undo_timer.setInterval(400)
@@ -3718,6 +3720,10 @@ class MainWindow(QMainWindow):
         self.a_undo = act(m, "Undo", self.undo, "Ctrl+Z")
         self.a_redo = act(m, "Redo", self.redo, "Ctrl+Shift+Z")
         self.a_redo.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
+        m.addSeparator()
+        self.a_copy = act(m, "Copy Cue", self.copy_cues, "Ctrl+C")
+        self.a_paste = act(m, "Paste Cue (after the selected cue)", self.paste_cues, "Ctrl+V")
+        self.a_dup = act(m, "Duplicate Cue", self.duplicate_cues, "Ctrl+D")
 
         m = mb.addMenu("&Cue")
         self.a_add = act(m, "Add Audio / Video Files…", self.add_files_dialog, "Ctrl+I")
@@ -5094,6 +5100,7 @@ class MainWindow(QMainWindow):
         arm_on = not all(c.armed for c in picked)
         m.addAction("Arm" if arm_on else "⊘  Disarm (GO passes over it)",
                     lambda: self.set_armed(picked, arm_on))
+        m.addAction("Copy\tCtrl+C", self.copy_cues)
         if self.show_mode:
             m.addSeparator()
             m.addAction("Show Mode is on: Ctrl+L to edit", self.toggle_show_mode)
@@ -5105,6 +5112,9 @@ class MainWindow(QMainWindow):
             a.setCheckable(True)
             a.setChecked(all(c.color == value for c in picked))
             a.triggered.connect(lambda _=False, v=value: self.set_color(picked, v))
+        if self._clipboard:
+            m.addAction("Paste after this cue\tCtrl+V", self.paste_cues)
+        m.addAction("Duplicate\tCtrl+D", self.duplicate_cues)
         m.addSeparator()
         if cue.has_media:
             m.addAction("Replace file…", lambda: self.replace_file(cue))
@@ -5380,6 +5390,122 @@ class MainWindow(QMainWindow):
         while f"{group.number}.{k}" in used:
             k += 1
         return f"{group.number}.{k}" if group.number else ""
+
+    # ------------------------------------------------------------ copy / paste
+
+    def _cues_to_copy(self) -> list:
+        """The selected cues in list order. A cue inside a selected group comes
+        with its group, so it isn't counted twice."""
+        picked = {c.id for c in self._selected_cues()}
+        out = []
+        for c in self.show_.cues:
+            if c.id in picked:
+                out.append(c)
+            elif c.is_group:
+                out += [ch for ch in c.children if ch.id in picked]
+        return out
+
+    def copy_cues(self) -> int:
+        """Edit ▸ Copy (Ctrl+C): the selected cues go on the app's own clipboard,
+        as they are now. Works in Show Mode too (it changes nothing)."""
+        cues = self._cues_to_copy()
+        if not cues:
+            self.flash("Select a cue to copy.")
+            return 0
+        self._clipboard = [copy.deepcopy(c) for c in cues]
+        n = len(cues)
+        self.flash(f"Copied {'cue ' + cues[0].number if n == 1 else f'{n} cues'}. Ctrl+V pastes "
+                   "after the selected cue; Ctrl+D duplicates without copying.")
+        return n
+
+    def paste_cues(self) -> list:
+        """Edit ▸ Paste (Ctrl+V): new copies of the clipboard's cues, after the
+        selected cue (in its group if it's in one)."""
+        if not self._clipboard:
+            self.flash("Nothing to paste yet: select a cue and press Ctrl+C (Copy) first.")
+            return []
+        return self._insert_copies(self._clipboard, self._selected())
+
+    def duplicate_cues(self) -> list:
+        """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues right after them.
+        The clipboard stays as it was."""
+        self._finish_typing()                 # a half-typed name counts first
+        cues = self._cues_to_copy()
+        if not cues:
+            self.flash("Select a cue to duplicate.")
+            return []
+        return self._insert_copies(cues, cues[-1])
+
+    def _insert_copies(self, sources: list, after: Cue | None) -> list:
+        """Put fresh copies of `sources` after the cue `after` (or at the end).
+        A copy keeps everything (file, trims, fades, level, markers, notes…) but
+        gets a new number, and no hotkey or MIDI trigger: one key never fires
+        two cues. In a group whose cues start together, a copy of a cue from
+        that same group starts where the copied cues end: on top of the
+        original it would only sound louder. Slide it from there."""
+        if self._edit_blocked():
+            return []
+        group, row, note = None, len(self.show_.cues), ""
+        if after is not None:
+            parent = self.show_.parent_of(after.id)
+            if parent is not None and not any(c.is_group for c in sources):
+                group, row = parent, parent.children.index(after) + 1
+            elif parent is not None:
+                row = self.show_.cues.index(parent) + 1
+                note = " (after the group: a group can't go inside a group)"
+            else:
+                row = self.show_.cues.index(after) + 1
+        container = group.children if group is not None else self.show_.cues
+        shift = 0.0
+        if group is not None and not group.is_playlist:
+            spans = []
+            for c in sources:
+                if self.show_.parent_of(c.id) is group:      # the original is in this group
+                    length = c.play_length(self._duration(c)) if c.has_media else 0.0
+                    if length is None:
+                        spans = []
+                        break
+                    spans.append((c.delay, c.delay + length))
+            if spans:
+                shift = max(e for _s, e in spans) - min(s for s, _e in spans)
+        parent_item = self.items.get(group.id) if group is not None else None
+        made = []
+        for src in sources:
+            cue = copy.deepcopy(src)
+            cue.id = Cue(kind=cue.kind).id
+            cue.number = self._child_number(group) if group is not None else self.show_.next_number()
+            cue.hotkey = cue.midi_trigger = ""
+            if group is not None:
+                cue.delay = round(cue.delay + shift, 3)
+            for k, ch in enumerate(cue.children, 1):          # a group's cues get theirs too
+                ch.id = Cue(kind=ch.kind).id
+                ch.number = f"{cue.number}.{k}" if cue.number else ch.number
+                ch.hotkey = ch.midi_trigger = ""
+            container.insert(row, cue)
+            item = self._make_item(cue)
+            if parent_item is not None:
+                parent_item.insertChild(row, item)
+                parent_item.setExpanded(True)
+            else:
+                self.tree.insertTopLevelItem(row, item)
+                item.setExpanded(cue.is_group)
+            for c in [cue] + list(cue.children):
+                if c.has_media:
+                    self.media.request(c)
+            made.append(cue)
+            row += 1
+        if group is not None:
+            self._refresh_row(group)
+        self.tree.clearSelection()
+        self.tree.setCurrentItem(self.items[made[0].id])
+        for c in made:
+            self.items[c.id].setSelected(True)
+        n = len(made)
+        what = f"cue {made[0].number}" if n == 1 else f"{n} cues ({made[0].number}–{made[-1].number})"
+        later = f", starting {shift:.1f} s later" if shift > 0 else ""
+        self.flash(f"Pasted {what}{later}{note}.")
+        self._changed()
+        return made
 
     def add_files(self, paths: list, group_id, row: int):
         if self._edit_blocked():
@@ -7597,6 +7723,8 @@ class MainWindow(QMainWindow):
             "Ctrl+Up / Ctrl+Down — move the selected cue\n"
             "Ctrl+G — group the selected cues    Ctrl+Shift+G — ungroup\n"
             "Delete — delete the selected cue\n"
+            "Ctrl+C / Ctrl+V — copy the selected cue(s), paste after the selected cue    "
+            "Ctrl+D — duplicate\n"
             "Ctrl+S — save    Ctrl+O — open    Ctrl+N — new show\n\n"
             "Ctrl+Z — undo an edit    Ctrl+Shift+Z or Ctrl+Y — redo\n"
             "Ctrl+T — add a Stop cue (fades out what's playing)\n"

@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.2
+# Open Cue Player — prototype 0.18.3
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,24 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.3: Copy, Paste and Duplicate cues
+
+- **Ctrl+C** copies the selected cue(s), **Ctrl+V** pastes them after the
+  selected cue (in its group, if it's in one), **Ctrl+D** duplicates without
+  touching what was copied. Also in the Edit menu and the right-click menu.
+- A copy keeps everything: the file, the trims, fades, level, markers, color
+  and notes. It gets a new number, and no hotkey or MIDI trigger, so one key
+  never fires two cues. A copied group comes with copies of its cues.
+- **Loops and echoes in a group:** a copy of a cue in a group that starts all
+  together lands **right where the original ends**, so Ctrl+D a few times
+  makes a loop of that piece. Slide a copy back over the original for an echo:
+  give each copy a little less level than the one before (e.g. 0.3 s later at
+  −6 dB, 0.6 s later at −12 dB). Copies in the same group play together; they
+  never fade each other out. In a playlist the copy keeps its delay, since the
+  cues play one after another.
+- Ctrl+Z takes a paste back. Show Mode locks Paste and Duplicate (Copy still
+  works). In a text field, Ctrl+C and Ctrl+V copy and paste text as usual.
 
 ## New in 0.18.2: the remote on your phone, like an app
 
@@ -838,7 +856,7 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
+`tests.test_copy_paste`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to

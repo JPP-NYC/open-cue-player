@@ -102,6 +102,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_theater
 
+      - name: Copy, paste, duplicate
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_copy_paste
+
       - name: Decoded-audio cache (size, limit, clear)
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_cache
