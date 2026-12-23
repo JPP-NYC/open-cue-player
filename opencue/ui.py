@@ -5671,11 +5671,11 @@ class MainWindow(QMainWindow):
         if not cues:
             self.flash("Select a cue to duplicate.")
             return []
-        stay = self._selected() if lane is not None and cues == [lane] else None
         places: dict = {}                     # the group's id (None: the main list) -> its cues
         for c in cues:
             parent = self.show_.parent_of(c.id)
             places.setdefault(parent.id if parent is not None else None, []).append(c)
+        stay = self._selected() if lane is not None and cues == [lane] else None
         made = []
         for picked in places.values():
             made += self._insert_copies(picked, picked[-1], stay=stay)

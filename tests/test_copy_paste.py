@@ -210,6 +210,17 @@ def main():
     assert [c.id for c in g2.children] == kids
     print("ok  Stop, Fade, Wait… cues pasted from inside a group go after it")
 
+    # ... nor from a lane in the group's timeline: Ctrl+V on it, or its right-click menu
+    w._clipboard = [Cue(kind="stop")]
+    for by_menu in (False, True):
+        w.tree.clearSelection()
+        w.select_cue(g2.id)
+        w.inspector.timeline.selected = kids[0]
+        c = w.paste_cues(after=g2.children[0] if by_menu else None)[0]
+        assert w.show_.cues.index(c) == w.show_.cues.index(g2) + 1 and w._selected() is c
+    assert [c.id for c in g2.children] == kids
+    print("ok  ... and from a lane in the group's timeline too")
+
     # ------------------------------------------------------------ duplicate across groups
     a, b = Cue(kind="group", number="90"), Cue(kind="group", number="91", group_mode="playlist")
     a.children = [copy.deepcopy(g2.children[0])]

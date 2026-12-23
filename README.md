@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.5
+# Open Cue Player — prototype 0.18.6
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,37 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.6: VIDEO OUT, clearer groups, Check for Updates
+
+- **VIDEO OUT** (Mac only for now): a box at the bottom right shows a small
+  copy of the picture on the video screen, fades and black included. Choose how
+  often it is copied, from every 10 seconds to Live, or switch it Off.
+- **Unplugged screens:** a banner says when a screen that video cues use was
+  disconnected.
+- **Groups in the cue list** are easier to see: shaded rows, indented cues, and
+  a bracket that ends under the group's last cue, in the group's color if it has
+  one.
+- **Help ▸ Check for Updates** (on a Mac: in the Open Cue Player menu) says if
+  there is a newer version and how to get it. It only looks when you ask.
+- **Mac menus:** started with `./run.sh`, the first menu is now called "Open Cue
+  Player" instead of "Python". Settings and Quit are in that menu and in File.
+- **Python 3.12 or newer** is now needed to run from the source code, because
+  numpy 2.5.3 or newer is now required. `run.sh` and `run.bat` say so if yours is
+  too old. The Mac and Windows downloads carry their own Python.
+
+Fixed:
+
+- A group's name lost its bold after the group had played.
+- **Pasting a Stop, Fade, Memo, Wait, Start or Devamp cue** (Ctrl+V) while a cue
+  inside a group is selected puts it right after the group. It used to land in the
+  group, which never runs those cues.
+- **Duplicating cues picked in different groups** (Ctrl+D) keeps each copy in its
+  own group. They used to land together in the last one.
+
+For people who build the app: the jobs that make the downloads can now only read
+the repository; only the last one, which adds the zips to the release, can change
+it. The menus are now tested on Windows and a Mac too.
 
 ## New in 0.18.5: Space plays and stops while editing, Reverse
 
