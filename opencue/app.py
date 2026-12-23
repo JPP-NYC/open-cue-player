@@ -93,6 +93,24 @@ def set_mac_menu_name(name: str) -> None:
         print(f"Could not name the application menu: {e}", file=sys.stderr)
 
 
+def name_mac_settings_item(app) -> None:
+    """Qt calls the application menu's settings item "Preferences...". macOS has said
+    "Settings…" since version 13, as this app does everywhere. Qt takes the name from
+    its translations, so translate just that one."""
+    if sys.platform != "darwin":
+        return
+    from PySide6.QtCore import QTranslator
+
+    class MacMenuNames(QTranslator):
+        def translate(self, context, text, disambiguation=None, n=-1):
+            if context == "MAC_APPLICATION_MENU" and text.startswith("Preferences"):
+                return "Settings…"
+            return None                 # everything else: as Qt has it
+
+    app.mac_menu_names = MacMenuNames(app)
+    app.installTranslator(app.mac_menu_names)
+
+
 def main(argv=None) -> int:
     argv = sys.argv if argv is None else argv
     if any(a == "--self-test" or a.startswith("--self-test=") for a in argv[1:]):
@@ -108,6 +126,7 @@ def main(argv=None) -> int:
     app.setOrganizationName("OpenCuePlayer")
     app.setApplicationDisplayName("Open Cue Player")
     app.setStyle("Fusion")
+    name_mac_settings_item(app)
     set_app_icon(app)
     # libmpv needs the C numeric locale (Qt changes it on start-up).
     locale.setlocale(locale.LC_NUMERIC, "C")

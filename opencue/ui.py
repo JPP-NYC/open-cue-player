@@ -3805,9 +3805,14 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
         # Keep Settings in the File menu on a Mac too: by default Qt moves it to the
-        # application menu (as "Preferences…"), but the app's messages and the README
-        # all say File ▸ Settings. Cmd+, still opens it.
+        # application menu, but the app's messages and the README all say
+        # File ▸ Settings. A Mac gets a second one there, where Mac users look for it.
         self.a_settings.setMenuRole(QAction.MenuRole.NoRole)
+        if sys.platform == "darwin":
+            # Qt gives this one its Cmd+, itself: no shortcut here, or it would clash.
+            # (Its name in the menu comes from app.name_mac_settings_item.)
+            self.a_app_settings = act(m, "Settings…", self.open_settings)
+            self.a_app_settings.setMenuRole(QAction.MenuRole.PreferencesRole)
         self.a_reconnect = act(m, "Reconnect Audio Output", self.reconnect_audio)
         self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
                                     "started) and reopens the outputs chosen in Settings")
