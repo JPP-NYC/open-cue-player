@@ -5661,7 +5661,8 @@ class MainWindow(QMainWindow):
 
     def duplicate_cues(self, cues: list | None = None) -> list:
         """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues (or `cues`)
-        right after them. The clipboard stays as it was."""
+        right after them. Cues picked in different groups each stay in their own:
+        the copies go after the last one picked there. The clipboard stays as it was."""
         self._finish_typing()                 # a half-typed name counts first
         if cues:
             return self._insert_copies(cues, cues[-1], stay=self._stay_for(cues[-1]))
@@ -5671,7 +5672,23 @@ class MainWindow(QMainWindow):
             self.flash("Select a cue to duplicate.")
             return []
         stay = self._selected() if lane is not None and cues == [lane] else None
-        return self._insert_copies(cues, cues[-1], stay=stay)
+        places: dict = {}                     # the group's id (None: the main list) -> its cues
+        for c in cues:
+            parent = self.show_.parent_of(c.id)
+            places.setdefault(parent.id if parent is not None else None, []).append(c)
+        made = []
+        for picked in places.values():
+            made += self._insert_copies(picked, picked[-1], stay=stay)
+        if made and len(places) > 1:
+            self._select_copies(made)
+            self.flash(f"Duplicated {len(made)} cues, each in its own group or list.")
+        return made
+
+    def _select_copies(self, made: list):
+        self.tree.clearSelection()
+        self.tree.setCurrentItem(self.items[made[0].id])
+        for c in made:
+            self.items[c.id].setSelected(True)
 
     def _insert_copies(self, sources: list, after: Cue | None, stay: Cue | None = None) -> list:
         """Put fresh copies of `sources` after the cue `after` (or at the end).
@@ -5745,10 +5762,7 @@ class MainWindow(QMainWindow):
                 tl.selected = made[-1].id
                 tl.update()
         else:
-            self.tree.clearSelection()
-            self.tree.setCurrentItem(self.items[made[0].id])
-            for c in made:
-                self.items[c.id].setSelected(True)
+            self._select_copies(made)
         n = len(made)
         what = f"cue {made[0].number}" if n == 1 else f"{n} cues ({made[0].number}–{made[-1].number})"
         later = f", starting {shift:.1f} s later" if shift > 0 else ""
