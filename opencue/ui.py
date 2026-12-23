@@ -5687,11 +5687,13 @@ class MainWindow(QMainWindow):
         group, row, note = None, len(self.show_.cues), ""
         if after is not None:
             parent = self.show_.parent_of(after.id)
-            if parent is not None and not any(c.is_group for c in sources):
+            if parent is not None and not any(c.is_group or c.is_control for c in sources):
                 group, row = parent, parent.children.index(after) + 1
             elif parent is not None:
                 row = self.show_.cues.index(parent) + 1
-                note = " (after the group: a group can't go inside a group)"
+                what = ("a group" if any(c.is_group for c in sources)
+                        else f"a {CONTROL_LABELS[next(c.kind for c in sources if c.is_control)][0]} cue")
+                note = f" (after the group: {what} can't go inside a group)"
             else:
                 row = self.show_.cues.index(after) + 1
         container = group.children if group is not None else self.show_.cues

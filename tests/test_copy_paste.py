@@ -6,6 +6,7 @@ locks Paste; Undo takes a paste back; Ctrl+C in a text field copies text.
     OPENCUE_MPV_OPTS="gpu-sw=yes,ao=null" xvfb-run -a python -m tests.test_copy_paste
 """
 
+import copy
 import os
 import sys
 import tempfile
@@ -191,6 +192,23 @@ def main():
     assert w.paste_cues() == [] and w.duplicate_cues() == [] and len(w.show_.cues) == n
     w.set_show_mode(False, ask=False)
     print("ok  Undo takes a paste back; Show Mode locks Paste and Duplicate, not Copy")
+
+    # ------------------------------------------------------------ Stop, Fade, Wait… cues
+    # A group never runs a control cue inside it, so a paste may not put one there.
+    from opencue.model import CONTROL_KINDS, Cue
+    g2 = w.show_.find(group.id)
+    kids = [c.id for c in g2.children]
+    for kind in CONTROL_KINDS:
+        w._clipboard = [Cue(kind=kind)]
+        w.select_cue(kids[0])
+        c = w.paste_cues()[0]
+        assert c.kind == kind and w.show_.parent_of(c.id) is None, f"a {kind} cue went in the group"
+        assert w.show_.cues.index(c) == w.show_.cues.index(g2) + 1
+    w._clipboard = [Cue(kind="stop"), copy.deepcopy(g2.children[0])]   # with an audio cue: together
+    w.select_cue(kids[0])
+    assert all(w.show_.parent_of(c.id) is None for c in w.paste_cues())
+    assert [c.id for c in g2.children] == kids
+    print("ok  Stop, Fade, Wait… cues pasted from inside a group go after it")
 
     # ------------------------------------------------------------ keys
     w.tree.setFocus()
