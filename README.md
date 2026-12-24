@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.5
+# Open Cue Player — prototype 0.18.7
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,32 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.7: several cues on one row of a group's timeline
+
+- In a group whose cues start together, **several cues can share one row**
+  of its timeline (the cue panel and the Timeline window), one after the
+  other, like clips on a track in an audio editor. A bit repeated ten times
+  is one row of ten bars, not ten rows. Each bar on a shared row shows its
+  cue's number and name, and the names column says how many cues the row has.
+- **Ctrl+D (Duplicate) and Ctrl+V (Paste)** put the copy on its original's
+  row, right after it, when there's room there. When there isn't (another
+  cue already follows the original), the copy gets a row of its own, just
+  under.
+- **Drag a cue up or down** onto another row to put it there: the row lights
+  up when there's room for it, red when it would overlap a cue there (then
+  it goes back where it was). Drag it **below the last row** for a row of its
+  own, at the bottom. Right-click ▸ **Give it a row of its own** does the
+  same, just under the row it was on. In the cue list, the cue moves next to
+  its new row-mates, in time order.
+- Cues on one row **never overlap**: a cue dragged, trimmed by its edges or
+  nudged with ← / → stops against the ones before and after it. Sounds that
+  overlap (an echo) go on separate rows. A cue whose delay is typed in so
+  that it overlaps another is drawn on a row just below.
+- Rows are only how the timeline looks: every cue still starts at its own
+  time after GO, and each one keeps its own fades, level, trims and markers.
+  Shows saved before 0.18.7 open with one cue per row, as before. Playlists
+  keep one row per cue.
 
 ## New in 0.18.5: Space plays and stops while editing, Reverse
 
@@ -897,7 +923,7 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_copy_paste`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
+`tests.test_copy_paste`, `tests.test_rows`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to

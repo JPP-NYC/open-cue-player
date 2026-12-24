@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import random
 import re
@@ -31,7 +32,7 @@ from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
 from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, Cue, Show, clean_markers, group_length,
-                           kind_for_path, parse_time,
+                           kind_for_path, new_row_id, parse_time, spans_clash,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
 from opencue.timeline import MIN_KEEP, GroupTimeline, Lane, TimelineZoom
@@ -1494,6 +1495,8 @@ class Inspector(QFrame):
         self.timeline.endTrimmed.connect(lambda cid, end: self.main.set_lane_end(cid, end))
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         self.timeline.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
+        self.timeline.rowChanged.connect(lambda cid, other: self.main.move_lane_to_row(cid, other))
+        self.timeline.notice.connect(lambda msg: self.main.flash(msg))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
         self.timeline.playFrom.connect(
@@ -1868,9 +1871,11 @@ class Inspector(QFrame):
                                         "Drag cues onto it in the list, or drop audio/video files on it.")
             self.timeline.setToolTip("Drag a cue left or right to change when it starts: it snaps to the\n"
                                      "other cues and their markers (Shift: fine steps, no snapping).\n"
-                                     "Drag its left or right edge to trim it. ← / → nudge the selected cue\n"
-                                     "by 10 ms (Shift: 1 ms). Ctrl+wheel (or − / + / Fit above) zooms in;\n"
-                                     "Shift+wheel slides it left or right.")
+                                     "Drag its left or right edge to trim it. Drag it up or down onto another\n"
+                                     "row to put it there, or below the last row for a row of its own.\n"
+                                     "← / → nudge the selected cue by 10 ms (Shift: 1 ms).\n"
+                                     "Ctrl+wheel (or − / + / Fit above) zooms in; Shift+wheel slides it\n"
+                                     "left or right.")
         self.group_info.setText(info)
 
     def _group_opts_changed(self, *_):
@@ -4100,8 +4105,77 @@ class MainWindow(QMainWindow):
                 lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
                                   length, ch.fade_in, ch.fade_out, markers=marks, peaks=peaks,
                                   src=src, normalize=norm, start=ch.start, cut_room=room,
-                                  file_dur=dur if room or length else None))
+                                  file_dur=dur if room or length else None, row_key=ch.row_id))
         return lanes
+
+    def _span(self, cue: Cue) -> tuple[float, float]:
+        """The stretch of time a cue of a group takes after GO (a still image: to the end)."""
+        if not cue.has_media:
+            return cue.delay, cue.delay                   # network, MIDI…: a moment
+        length = cue.play_length(self._duration(cue))
+        return cue.delay, (math.inf if length is None else cue.delay + length)
+
+    def _row_mates(self, g: Cue, cue: Cue) -> list:
+        """The other cues of group `g` on `cue`'s row (Cue.row_id)."""
+        if not cue.row_id:
+            return []
+        return [c for c in g.children if c is not cue and c.row_id == cue.row_id]
+
+    def move_lane_to_row(self, cue_id: str, other_id: str):
+        """A lane was dragged onto another row of its group's timeline: it shares
+        the row of the cue `other_id`, or (other_id "") gets a row of its own at
+        the bottom. In the cue list it moves next to its new row-mates, in time
+        order, so the list reads like the timeline. Playing doesn't change."""
+        child = self.show_.find(cue_id)
+        g = self.show_.parent_of(cue_id)
+        if child is None or g is None or g.is_playlist or self._edit_blocked():
+            return
+        what = f"Cue {child.number}" if child.number else "The cue"
+        other = self.show_.find(other_id) if other_id else None
+        if other_id and (other is None or other is child or self.show_.parent_of(other_id) is not g):
+            return
+        g.children.remove(child)
+        if other is not None:
+            if not other.row_id:
+                other.row_id = new_row_id()
+            child.row_id = other.row_id
+            mates = self._row_mates(g, child)
+            later = next((c for c in mates if c.delay > child.delay), None)
+            row = g.children.index(later) if later is not None else g.children.index(mates[-1]) + 1
+            g.children.insert(row, child)
+            msg = f"{what} now shares a row with cue {other.number}." if other.number else \
+                f"{what} now shares a row."
+        else:
+            child.row_id = ""
+            g.children.append(child)
+            msg = f"{what} has a row of its own."
+        self._move_item(g, child)
+        self.flash(msg)
+        self._cue_edited(child, False)
+
+    def own_row(self, cue: Cue):
+        """Right-click ▸ Give it a row of its own: drawn on its own row, just under
+        the one it was on."""
+        if self._edit_blocked() or not cue.row_id:
+            return
+        cue.row_id = ""
+        self.flash(f"Cue {cue.number} has a row of its own." if cue.number else
+                   "The cue has a row of its own.")
+        self._cue_edited(cue, False)
+
+    def _move_item(self, g: Cue, child: Cue):
+        """Put a cue's row in the list where it now is among its group's cues."""
+        parent = self.items.get(g.id)
+        item = self.items.get(child.id)
+        if parent is None or item is None:
+            return
+        current = self.tree.currentItem() is item
+        picked = item.isSelected()
+        parent.takeChild(parent.indexOfChild(item))
+        parent.insertChild(g.children.index(child), item)
+        if current:
+            self.tree.setCurrentItem(item)
+        item.setSelected(picked)
 
     def set_lane_delay(self, cue_id: str, value: float, lanes: list):
         """A bar was dragged in a timeline: its start -> the cue's delay
@@ -5474,6 +5548,8 @@ class MainWindow(QMainWindow):
             self.select_cue(cue_id)                      # the list follows the lane
         m = QMenu(self)
         m.addAction("Play this cue", lambda: self.fire(cue, audition=True))
+        if self._row_mates(g, cue) and not self.show_mode and not g.is_playlist:
+            m.addAction("Give it a row of its own", lambda: self.own_row(cue))
         self.add_copy_actions(m, cue)
         m.exec(where)
 
@@ -5540,6 +5616,22 @@ class MainWindow(QMainWindow):
         stay = self._selected() if lane is not None and cues == [lane] else None
         return self._insert_copies(cues, cues[-1], stay=stay)
 
+    def _copy_row(self, group: Cue, src: Cue, cue: Cue) -> None:
+        """A copy going into `group` (cues start together): the copy of a cue of that
+        same group goes on its original's row in the timeline, after it, when there's
+        room there; otherwise it gets a row of its own. (A copy from another group
+        keeps the row it shared there with the other cues copied with it.)"""
+        orig = self.show_.find(src.id)
+        if orig is None or self.show_.parent_of(orig.id) is not group:
+            return
+        span = self._span(cue)
+        if any(spans_clash(*span, *self._span(c)) for c in [orig] + self._row_mates(group, orig)):
+            cue.row_id = ""
+            return
+        if not orig.row_id:
+            orig.row_id = new_row_id()
+        cue.row_id = orig.row_id
+
     def _insert_copies(self, sources: list, after: Cue | None, stay: Cue | None = None) -> list:
         """Put fresh copies of `sources` after the cue `after` (or at the end).
         A copy keeps everything (file, trims, fades, level, markers, notes…) but
@@ -5583,6 +5675,10 @@ class MainWindow(QMainWindow):
             cue.hotkey = cue.midi_trigger = ""
             if group is not None:
                 cue.delay = round(cue.delay + shift, 3)
+            if group is not None and not group.is_playlist:
+                self._copy_row(group, src, cue)
+            elif group is None:
+                cue.row_id = ""
             for k, ch in enumerate(cue.children, 1):          # a group's cues get theirs too
                 ch.id = Cue(kind=ch.kind).id
                 ch.number = f"{cue.number}.{k}" if cue.number else ch.number

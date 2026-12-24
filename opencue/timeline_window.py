@@ -85,7 +85,8 @@ class TimelineWindow(QWidget):
         self.hint = QLabel("Drag a cue to move it in time: it snaps to the other cues' starts and ends, "
                            "to their markers (pink) and to the green point. Shift = fine steps, no snapping. "
                            "Drag it past GO to cut its start and line it up; drag its left or right edge "
-                           "to trim it. ← / → nudge the selected cue "
+                           "to trim it. Drag it up or down onto another row to put it there, "
+                           "or below the last row for a row of its own. ← / → nudge the selected cue "
                            "by 10 ms (Shift: 1 ms). Ctrl+wheel zooms, Shift+wheel slides left or right. "
                            "Click a cue to edit it in the main window. "
                            "Markers are added in the cue's waveform (M).")
@@ -104,6 +105,9 @@ class TimelineWindow(QWidget):
         tl.endTrimmed.connect(lambda cid, end: self.group() is not None and self.main.set_lane_end(cid, end))
         tl.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         tl.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
+        tl.rowChanged.connect(lambda cid, other: self.group() is not None
+                              and self.main.move_lane_to_row(cid, other))
+        tl.notice.connect(lambda msg: self.main.flash(msg))
         tl.seekRequested.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.playFrom.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.zoomRequested.connect(lambda d, x: self.step_zoom(d, x))

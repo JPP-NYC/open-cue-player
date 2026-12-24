@@ -41,6 +41,22 @@ FADE_SHAPES = {
 }
 
 
+def new_row_id() -> str:
+    """A fresh key for a shared row in a group's timeline (Cue.row_id)."""
+    return uuid.uuid4().hex[:8]
+
+
+CLASH_SLACK = 0.002                # s: overlaps this small don't count (times are kept in ms)
+
+
+def spans_clash(a0: float, a1: float, b0: float, b1: float) -> bool:
+    """Do two stretches of time [a0, a1] and [b0, b1] overlap? Touching ends don't.
+    A moment (a0 == a1) clashes with a clip it falls inside of, and with the same moment."""
+    if a0 == a1 and b0 == b1:
+        return abs(a0 - b0) < CLASH_SLACK
+    return a0 < b1 - CLASH_SLACK and b0 < a1 - CLASH_SLACK
+
+
 def parse_time(text: str) -> float | None:
     """'83', '1:23', '1:23.5' or '1:02:03' -> seconds. None if it isn't a time."""
     t = str(text).strip()
@@ -114,6 +130,10 @@ class Cue:
     fade_others_time: float = 3.0  # ... over this many seconds
     armed: bool = True             # False: GO and triggers pass over it (it plays nothing)
     cart: bool = False             # shown as a button in the Cart window
+    row_id: str = ""               # cue in a group whose cues start together: cues with the
+                                   # same row_id share one row of the group's timeline, one
+                                   # after the other ("" = a row of its own). Changes nothing
+                                   # in how the group plays.
     children: list = field(default_factory=list)   # group: the cues inside it
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
@@ -423,6 +443,7 @@ class Show:
                     setattr(cue, name, None if v is None else max(0.0, float(v)))
                 except (TypeError, ValueError):
                     setattr(cue, name, None)
+            cue.row_id = cue.row_id if nested and isinstance(cue.row_id, str) else ""
             cue.children = [decode(k, True) for k in kids] if cue.is_group else []
             return cue
         cues = [decode(d, False) for d in data.get("cues", [])]
