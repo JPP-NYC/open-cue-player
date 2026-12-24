@@ -35,6 +35,14 @@ would overlap one (its delay typed in, say) is drawn on a row just below.
 Rows are only how the timeline looks: every cue still starts at its own time.
 Playlists keep one row per cue.
 
+As in a cue's own waveform, the white squares at the top of a bar (shown on the
+bar under the mouse and on the picked one) set where its fade in ends and its
+fade out starts; they snap to the other cues, to line a fade up with a cue
+coming in. Fades are drawn with the cue's fade shape. Ctrl+drag a bar to slide
+the sound inside it (its start time, length and fades stay). Right-click a bar
+for its level and fade shape. Markers and the vamp are set in the cue's own
+waveform (click the bar).
+
 The same widget draws the timeline in the cue panel and the big one in the
 Timeline window. Both show each cue's waveform in its bar (once a lane is tall
 enough), and both zoom (TimelineZoom: −, +, Fit, Ctrl+wheel). In the cue panel
@@ -73,6 +81,17 @@ def _up3(t: float) -> float:
     return math.ceil(t * 1000 - 1e-6) / 1000
 
 
+def shape_gain(u: float, shape: str) -> float:
+    """A fade's gain at `u` (0..1) for a cue's fade shape (the same curves as the engine)."""
+    if shape == "linear":
+        return u
+    if shape == "scurve":
+        return u * u * (3.0 - 2.0 * u)
+    if shape == "equal":
+        return math.sin(u * math.pi / 2.0)
+    return u * u
+
+
 def _down3(t: float) -> float:
     """`t` rounded down to the millisecond: at or before the next bar's start."""
     return math.floor(t * 1000 + 1e-6) / 1000
@@ -81,7 +100,7 @@ def _down3(t: float) -> float:
 class Lane:
     def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0,
                  markers=None, peaks=None, src=None, normalize=False, start=0.0, cut_room=0.0,
-                 file_dur=None, row_key=None):
+                 file_dur=None, row_key=None, fade_shape="linear", level_db=0.0):
         self.cue_id, self.label, self.kind = cue_id, label, kind
         self.delay, self.length = delay, length      # delay = where the bar starts
         self.fade_in, self.fade_out = fade_in, fade_out
@@ -96,6 +115,8 @@ class Lane:
         self.row_key = row_key                       # its cue's row_id ("": a row of its own);
                                                      # None: can't share a row (playlists)
         self.row = 0                                 # the row it's drawn on (set by the layout)
+        self.fade_shape = fade_shape                 # how its fades are drawn (Cue.fade_shape)
+        self.level_db = level_db                     # its level, said on the bar when not 0 dB
 
     def extent(self) -> tuple[float, float]:
         """The stretch of time it takes on its row (a still image: to the end)."""
@@ -109,6 +130,11 @@ class Lane:
     @property
     def trimmable(self) -> bool:
         return not self.is_event and self.length is not None and bool(self.file_dur)
+
+    @property
+    def fadeable(self) -> bool:
+        """It has a length, so fade handles (a still image runs until stopped: no)."""
+        return not self.is_event and self.length is not None
 
     @property
     def is_event(self) -> bool:
@@ -134,6 +160,9 @@ class GroupTimeline(QWidget):
     rowChanged = Signal(str, str)         # dragged onto another row: cue id, a cue on that row
                                           # ("" = below the last row: a row of its own)
     notice = Signal(str)                  # something to tell the operator (the status bar)
+    fadesChanged = Signal(str, float, float)  # a fade handle dragged: cue id, fade in, fade out
+    slipped = Signal(str, float, object)  # Ctrl+drag: the sound slid inside the bar: cue id,
+                                          # new start in the file, new end (None = the file's end)
 
     def __init__(self, parent=None, lane_h: int = LANE_H):
         super().__init__(parent)
@@ -142,6 +171,9 @@ class GroupTimeline(QWidget):
         self.rows: list[list[Lane]] = []      # the lanes on each row, in time order
         self._drag_target = None              # dragged up/down: a row number, "new", or None
         self._bounds = (None, None)           # the moving bar's room on its row: (from, to)
+        self._fade = None                     # a fade handle being dragged: (lane, "in" / "out", x)
+        self._slip = None                     # Ctrl+drag: (lane, x, start, length, src, markers)
+        self._hover: str | None = None        # the bar under the mouse (its fade handles show)
         self.play_pos: float | None = None
         self.selected: str | None = None
         self._drag: Lane | None = None
@@ -168,13 +200,15 @@ class GroupTimeline(QWidget):
                         "Drag a cue's left or right edge to trim it (the sound stays in place).\n"
                         "Drag it up or down onto another row to put it there (cues on one row\n"
                         "can't overlap), or below the last row for a row of its own.\n"
+                        "The white squares at the top of a cue set its fades; Ctrl+drag slides\n"
+                        "the sound inside it. Right-click: level and fade shape.\n"
                         "← / → nudge the selected cue by 10 ms (Shift: 1 ms). Click a cue to edit it.")
         self._fit_height()
 
     # ------------------------------------------------------------ data in
 
     def set_lanes(self, lanes: list[Lane]) -> None:
-        if self._drag is not None or self._trim is not None:
+        if self._busy():
             return
         self.lanes = lanes
         keep = {ln.cue_id for ln in lanes}
@@ -212,6 +246,10 @@ class GroupTimeline(QWidget):
             for ln in members:
                 ln.row = i
             self.rows.append(members)
+
+    def _busy(self) -> bool:
+        """A bar, an edge, a fade handle or the sound in a bar is being dragged."""
+        return any(x is not None for x in (self._drag, self._trim, self._fade, self._slip))
 
     def row_count(self) -> int:
         return max(1, len(self.rows))
@@ -311,6 +349,40 @@ class GroupTimeline(QWidget):
                 return ln, "l"
         return None
 
+    def _handle_size(self) -> float:
+        return 10.0 if self.lane_h >= 36 else 8.0
+
+    def _fade_handles(self, ln: Lane, r: QRectF) -> dict | None:
+        """The centers of a bar's two fade squares (at its top, where each fade
+        ends), or None: no length (a moment, a still image) or too narrow."""
+        s = self._handle_size()
+        if not ln.fadeable or r.width() < 3 * s:
+            return None
+        lo, hi = r.left() + s / 2 + 1, r.right() - s / 2 - 1
+        y = r.top() + s / 2 + 1
+        xi = min(hi, max(lo, self._x(ln.delay + ln.fade_in)))
+        xo = min(hi, max(lo, self._x(ln.delay + ln.length - ln.fade_out)))
+        return {"in": QPointF(xi, y), "out": QPointF(xo, y)}
+
+    def _fade_at(self, pos: QPointF) -> tuple | None:
+        """(lane, "in" or "out") when the mouse is on one of a bar's fade squares."""
+        if self._in_labels(pos):
+            return None
+        s = self._handle_size()
+        for i, ln in enumerate(self.lanes):
+            r = self._bar(i, ln)
+            h = self._fade_handles(ln, r)
+            if h is None or not r.top() - 1 <= pos.y() <= r.top() + s + 3:
+                continue
+            gaps = {k: abs(pos.x() - h[k].x()) for k in ("in", "out")}
+            near = [k for k in gaps if gaps[k] <= s / 2 + 2]
+            if not near:
+                continue
+            if len(near) == 2 and abs(gaps["in"] - gaps["out"]) < 1:   # on top of each other
+                return ln, ("in" if pos.x() <= h["in"].x() else "out")
+            return ln, min(near, key=lambda k: gaps[k])
+        return None
+
     def _row_index(self, y: float) -> int:
         return int((y - RULER_H) // (self.lane_h + LANE_GAP))
 
@@ -380,6 +452,17 @@ class GroupTimeline(QWidget):
             self.setCursor(Qt.SizeHorCursor)
             self.update()
             return
+        fade = None if self.locked else self._fade_at(pos)
+        if fade is not None:
+            ln, side = fade
+            self._fade = (ln, side, pos.x())
+            self._drag_scale = self._total()
+            self.selected = ln.cue_id
+            self._moved = False
+            self._snap_t = None
+            self.setCursor(Qt.SizeHorCursor)
+            self.update()
+            return
         edge = None if self.locked else self._edge_at(pos)
         if edge is not None:
             ln, side = edge
@@ -392,6 +475,16 @@ class GroupTimeline(QWidget):
             self.setCursor(Qt.SizeHorCursor)
             return
         ln = self._lane_at(pos)
+        if (ln is not None and not self.locked and ln.trimmable
+                and e.modifiers() & Qt.ControlModifier):     # slide the sound inside the bar
+            self._slip = (ln, pos.x(), ln.start, ln.length, ln.src, list(ln.markers))
+            self._drag_scale = self._total()
+            self.selected = ln.cue_id
+            self._moved = False
+            self._snap_t = None
+            self.setCursor(Qt.ClosedHandCursor)
+            self.update()
+            return
         if ln is not None:
             self._drag = ln
             self._drag_x = e.position().x()
@@ -417,6 +510,14 @@ class GroupTimeline(QWidget):
             if e.buttons() & Qt.LeftButton:
                 self._trim_to(pos, bool(e.modifiers() & Qt.ShiftModifier))
             return
+        if self._fade is not None:
+            if e.buttons() & Qt.LeftButton:
+                self._fade_to(pos, bool(e.modifiers() & Qt.ShiftModifier))
+            return
+        if self._slip is not None:
+            if e.buttons() & Qt.LeftButton:
+                self._slip_to(pos, bool(e.modifiers() & Qt.ShiftModifier))
+            return
         if e.buttons() & Qt.LeftButton and self._drag is None and self._drag_scale is not None:
             t = self._t(pos.x())                  # dragging the red line / green point
             if self._seek is not None:
@@ -427,11 +528,16 @@ class GroupTimeline(QWidget):
             self.update()
             return
         if self._drag is None:
+            over = self._lane_at(pos)
+            hover = over.cue_id if over is not None else None
+            if hover != self._hover:              # its fade squares show
+                self._hover = hover
+                self.update()
             if self.lanes and self._on_play_line(pos):
                 self.setCursor(Qt.SizeHorCursor)
             elif self.lanes and self._free_spot(pos):
                 self.setCursor(Qt.PointingHandCursor)
-            elif not self.locked and self._edge_at(pos) is not None:
+            elif not self.locked and (self._fade_at(pos) or self._edge_at(pos)) is not None:
                 self.setCursor(Qt.SizeHorCursor)
             else:
                 over = self._lane_at(pos) and not self.locked
@@ -504,6 +610,53 @@ class GroupTimeline(QWidget):
         self._place(ln, self._drag_delay, start0, len0, src0, marks0)
         self.notice.emit("No room there: cues on one row can't overlap. Drop it on a free stretch "
                          "of that row, or below the last row for a row of its own.")
+
+    def _fade_to(self, pos: QPointF, fine: bool) -> None:
+        """Drag a fade square: where the fade in ends, or where the fade out starts.
+        It snaps to the other cues (to line a fade up with a cue coming in); Shift:
+        fine steps, no snapping. The two fades never cross."""
+        ln, side, x0 = self._fade
+        if abs(pos.x() - x0) >= 2:
+            self._moved = True
+        if not self._moved:
+            return
+        t = self._t(pos.x())
+        snap = None if fine else self._snap_point(ln, t)
+        self._snap_t = snap
+        if snap is not None:
+            t = snap
+        step = 0.001 if fine or snap is not None else 0.01
+        other = ln.fade_out if side == "in" else ln.fade_in
+        v = t - ln.delay if side == "in" else ln.delay + ln.length - t
+        v = round(round(v / step) * step, 3)
+        v = max(0.0, min(v, _down3(ln.length - other)))
+        if side == "in":
+            ln.fade_in = v
+        else:
+            ln.fade_out = v
+        self.fadesChanged.emit(ln.cue_id, ln.fade_in, ln.fade_out)
+        self.update()
+
+    def _slip_to(self, pos: QPointF, fine: bool) -> None:
+        """Ctrl+drag: slide the sound inside the bar, which stays where it is (same
+        start time, same length, same fades). Not past either end of the file."""
+        ln, x0, start0, len0, src0, marks0 = self._slip
+        if abs(pos.x() - x0) >= 3:
+            self._moved = True
+        if not self._moved:
+            return
+        step = 0.001 if fine else 0.01
+        start = start0 - (pos.x() - x0) / self._px_per_s()   # drag right: earlier sound comes in
+        start = round(round(start / step) * step, 3)
+        start = max(0.0, min(start, _down3(ln.file_dur - len0)))
+        shift = start - start0
+        ln.start = start
+        if src0 is not None:
+            ln.src = (src0[0], start, start + len0)
+        ln.markers = [(off - shift, name) for off, name in marks0 if 0 <= off - shift <= len0]
+        end = start + len0
+        self.slipped.emit(ln.cue_id, start, None if end >= ln.file_dur - 0.001 else round(end, 3))
+        self.update()
 
     def _place(self, ln: Lane, pos: float, start0: float, len0, src0, marks0) -> None:
         """Put the cue whose content began at `start0` (in the file) at `pos` on the
@@ -612,6 +765,19 @@ class GroupTimeline(QWidget):
         super().keyPressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        over = self._lane_at(e.position())
+        self._hover = over.cue_id if over is not None else None
+        held = self._fade or self._slip
+        if held is not None:                      # a fade square, or the sound slid inside a bar
+            ln = held[0]
+            self._fade = self._slip = None
+            self._drag_scale = None
+            self._snap_t = None
+            if not self._moved:
+                self.cueClicked.emit(ln.cue_id)
+            self.setCursor(Qt.OpenHandCursor if self._lane_at(e.position()) else Qt.ArrowCursor)
+            self.update()
+            return
         if self._trim is not None:
             ln = self._trim[0]
             self._trim = None
@@ -641,6 +807,12 @@ class GroupTimeline(QWidget):
         elif ln is not None and target is not None and not self.locked:
             self._drop(ln, target, drag_from)
         self.update()
+
+    def leaveEvent(self, e):
+        if self._hover is not None:
+            self._hover = None
+            self.update()
+        super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         pos = e.position()
@@ -815,15 +987,23 @@ class GroupTimeline(QWidget):
                 p.setClipRect(r.adjusted(1, 1, -1, -1))
                 p.drawPixmap(r.topLeft(), pm)
                 p.restore()
-            # fades as dark wedges
+            # fades: darker above the fade's curve (drawn with the cue's fade shape)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(0, 0, 0, 110))
+            top, bot, steps = r.top(), r.bottom(), 16
             if ln.fade_in > 0:
                 w = min(r.width(), ln.fade_in * pps)
-                p.drawPolygon(QPolygonF([r.topLeft(), QPointF(r.left() + w, r.top()), r.bottomLeft()]))
+                curve = [QPointF(r.left() + w * k / steps,
+                                 bot - (bot - top) * shape_gain(k / steps, ln.fade_shape))
+                         for k in range(1, steps + 1)]
+                p.drawPolygon(QPolygonF([r.topLeft(), r.bottomLeft()] + curve))
             if ln.fade_out > 0 and ln.length is not None:
                 w = min(r.width(), ln.fade_out * pps)
-                p.drawPolygon(QPolygonF([QPointF(r.right() - w, r.top()), r.topRight(), r.bottomRight()]))
+                x0 = r.right() - w
+                curve = [QPointF(x0 + w * k / steps,
+                                 bot - (bot - top) * shape_gain(1 - k / steps, ln.fade_shape))
+                         for k in range(0, steps + 1)]
+                p.drawPolygon(QPolygonF(curve + [r.topRight()]))
             # markers: pink ticks (with their names on tall lanes)
             for off, name in ln.markers:
                 if ln.length is not None and not (0 <= off <= ln.length):
@@ -843,6 +1023,15 @@ class GroupTimeline(QWidget):
                     p.setPen(theme.col("tl_bar_text"))
                     p.drawText(QRectF(r.left() + 6, r.top() + 1, 200, 14), Qt.AlignLeft | Qt.AlignVCenter,
                                f"✂ first {cut:.2f} s cut")
+            held = (self._fade or (None,))[0] is ln
+            if not self.locked and not moving and (held or ln.cue_id in (self.selected, self._hover)):
+                h = self._fade_handles(ln, r)             # the fade squares, as in the waveform
+                if h is not None:
+                    s = self._handle_size()
+                    p.setBrush(theme.col("fade_line"))
+                    p.setPen(QPen(theme.col("tl_bg"), 1))
+                    for c in h.values():
+                        p.drawRect(QRectF(c.x() - s / 2, c.y() - s / 2, s, s))
             if ln.length is None:                       # still image: runs until stopped
                 p.setPen(QPen(theme.col("text"), 1, Qt.DotLine))
                 p.drawLine(QPointF(r.right(), r.center().y()), QPointF(self.width() - 6, r.center().y()))
@@ -858,6 +1047,8 @@ class GroupTimeline(QWidget):
                 if ln.fade_out > 0:
                     bits.append(f"fade out {ln.fade_out:g} s")
                 text = "  ·  ".join(bits)
+            if abs(ln.level_db) >= 0.05:                # its level, when it isn't as recorded
+                text += "  ·  silent" if ln.level_db <= -60 else f"  ·  {ln.level_db:+.1f} dB"
             if shared:                                  # several cues on this row: say which
                 text = f"{ln.label}  ·  {text}"
             tr = r.adjusted(6, 0, -4, 0)

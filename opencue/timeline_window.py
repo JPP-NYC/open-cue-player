@@ -86,7 +86,9 @@ class TimelineWindow(QWidget):
                            "to their markers (pink) and to the green point. Shift = fine steps, no snapping. "
                            "Drag it past GO to cut its start and line it up; drag its left or right edge "
                            "to trim it. Drag it up or down onto another row to put it there, "
-                           "or below the last row for a row of its own. ← / → nudge the selected cue "
+                           "or below the last row for a row of its own. The white squares at the top "
+                           "of a cue set its fades; Ctrl+drag slides the sound inside it; right-click "
+                           "for its level and fade shape. ← / → nudge the selected cue "
                            "by 10 ms (Shift: 1 ms). Ctrl+wheel zooms, Shift+wheel slides left or right. "
                            "Click a cue to edit it in the main window. "
                            "Markers are added in the cue's waveform (M).")
@@ -108,6 +110,10 @@ class TimelineWindow(QWidget):
         tl.rowChanged.connect(lambda cid, other: self.group() is not None
                               and self.main.move_lane_to_row(cid, other))
         tl.notice.connect(lambda msg: self.main.flash(msg))
+        tl.fadesChanged.connect(lambda cid, fi, fo: self.group() is not None
+                                and self.main.set_lane_fades(cid, fi, fo))
+        tl.slipped.connect(lambda cid, start, end: self.group() is not None
+                           and self.main.set_lane_slip(cid, start, end))
         tl.seekRequested.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.playFrom.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.zoomRequested.connect(lambda d, x: self.step_zoom(d, x))

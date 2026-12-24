@@ -110,6 +110,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_rows
 
+      - name: Fades, level and slip in a group's timeline
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_lane_edit
+
       - name: Decoded-audio cache (size, limit, clear)
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_cache

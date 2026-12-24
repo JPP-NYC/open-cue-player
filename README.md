@@ -13,7 +13,7 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## New in 0.18.7: several cues on one row of a group's timeline
+## New in 0.18.7: several cues on one row, fades and level right in a group's timeline
 
 - In a group whose cues start together, **several cues can share one row**
   of its timeline (the cue panel and the Timeline window), one after the
@@ -38,6 +38,20 @@ Linux is the most tested; the Mac and Windows versions are new (see
   time after GO, and each one keeps its own fades, level, trims and markers.
   Shows saved before 0.18.7 open with one cue per row, as before. Playlists
   keep one row per cue.
+- **Fades right on the lanes**, as in a cue's own waveform: the **white
+  squares** at the top of a bar (on the bar under the mouse and the one picked)
+  set where its fade in ends and its fade out starts. They snap to the other
+  cues, so a fade out can start exactly where the next cue comes in (a
+  crossfade); hold Shift for fine steps. The fades are drawn with the cue's
+  fade shape.
+- **Right-click a lane** for its **Level** (a slider, heard at once if it's
+  playing) and its **Fade shape** (Smooth, Linear, S-curve, Equal power). The
+  bar says its level when it isn't 0 dB.
+- **Ctrl+drag a bar** (⌘+drag on a Mac) to slide the sound inside it: the bar
+  stays where it is, same length and fades, and a different part of the file
+  plays, never past its start or end.
+- Markers and the vamp are still set in the cue's own waveform: click the bar.
+  Show Mode locks all of this, and Ctrl+Z takes it back.
 
 ## New in 0.18.5: Space plays and stops while editing, Reverse
 
@@ -923,7 +937,7 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_copy_paste`, `tests.test_rows`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
+`tests.test_copy_paste`, `tests.test_rows`, `tests.test_lane_edit`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to

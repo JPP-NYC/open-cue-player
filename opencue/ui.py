@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QKeySequenceEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
     QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QWidgetAction,
 )
 
 from opencue import APP_NAME, __version__
@@ -1496,6 +1496,8 @@ class Inspector(QFrame):
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
         self.timeline.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         self.timeline.rowChanged.connect(lambda cid, other: self.main.move_lane_to_row(cid, other))
+        self.timeline.fadesChanged.connect(lambda cid, fi, fo: self.main.set_lane_fades(cid, fi, fo))
+        self.timeline.slipped.connect(lambda cid, start, end: self.main.set_lane_slip(cid, start, end))
         self.timeline.notice.connect(lambda msg: self.main.flash(msg))
         self.timeline.seekRequested.connect(
             lambda t: self.cue and self.cue.is_group and self.main.play_group_from(self.cue, t))
@@ -4099,13 +4101,17 @@ class MainWindow(QMainWindow):
                 lanes.append(Lane(ch.id, f"{k}. {ch.name}", ch.kind, t + ch.delay, length,
                                   ch.fade_in, ch.fade_out, base=t, markers=marks, peaks=peaks,
                                   src=src, normalize=norm, start=ch.start, cut_room=room,
-                                  file_dur=dur if room or length else None))
+                                  file_dur=dur if room or length else None,
+                                  fade_shape=ch.fade_shape if ch.kind == "audio" else "linear",
+                                  level_db=ch.level_db))
                 t += ch.delay + (length if length is not None else 3.0)
             else:
                 lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
                                   length, ch.fade_in, ch.fade_out, markers=marks, peaks=peaks,
                                   src=src, normalize=norm, start=ch.start, cut_room=room,
-                                  file_dur=dur if room or length else None, row_key=ch.row_id))
+                                  file_dur=dur if room or length else None, row_key=ch.row_id,
+                                  fade_shape=ch.fade_shape if ch.kind == "audio" else "linear",
+                                  level_db=ch.level_db))
         return lanes
 
     def _span(self, cue: Cue) -> tuple[float, float]:
@@ -4226,6 +4232,76 @@ class MainWindow(QMainWindow):
             self.inspector._reflect_values()
             self.inspector._push_wave()
         self._cue_edited(child, False)
+
+    def set_lane_fades(self, cue_id: str, fade_in: float, fade_out: float):
+        """A fade square was dragged in a timeline: the cue's fade in and fade out."""
+        child = self.show_.find(cue_id)
+        if child is None or self.show_mode or not child.has_media:
+            return
+        fade_in, fade_out = max(0.0, round(fade_in, 3)), max(0.0, round(fade_out, 3))
+        length = child.play_length(self.media.duration(child))
+        if length is not None and fade_in + fade_out > length:
+            fade_out = max(0.0, round(length - fade_in, 3))
+        child.fade_in, child.fade_out = fade_in, fade_out
+        if self.inspector.cue is child:
+            self.inspector._reflect_values()
+            self.inspector._push_wave()
+        self._cue_edited(child, False)
+
+    def set_lane_slip(self, cue_id: str, start: float, end):
+        """Ctrl+drag in a timeline: the sound slid inside the bar (new Start and End,
+        same length)."""
+        child = self.show_.find(cue_id)
+        if child is None or self.show_mode or not child.has_media:
+            return
+        child.start = round(max(0.0, start), 3)
+        child.end = None if end is None else round(end, 3)
+        if self.inspector.cue is child:
+            self.inspector._reflect_values()
+            self.inspector._push_wave()
+        self._cue_edited(child, False)
+
+    def set_lane_level(self, cue: Cue, db: float):
+        """Right-click a lane ▸ Level: the cue's level, heard at once if it's playing."""
+        if self.show_mode or not cue.has_media:
+            return
+        cue.level_db = max(-60.0, min(6.0, round(db, 1)))
+        if self.inspector.cue is cue:
+            self.inspector.set_cue(cue)
+        self._cue_edited(cue, True)
+
+    def set_lane_shape(self, cue: Cue, shape: str):
+        """Right-click a lane ▸ Fade shape."""
+        if self._edit_blocked() or cue.kind != "audio" or shape not in FADE_SHAPES:
+            return
+        cue.fade_shape = shape
+        if self.inspector.cue is cue:
+            self.inspector.set_cue(cue)
+        self._cue_edited(cue, False)
+
+    def _level_action(self, m: QMenu, cue: Cue) -> None:
+        """A level slider in a lane's right-click menu (heard while it's dragged)."""
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(24, 4, 12, 4)
+        row.addWidget(QLabel("Level"))
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(-120, 12)                       # half-dB steps, as in the cue panel
+        slider.setValue(int(round(cue.level_db * 2)))
+        slider.setMinimumWidth(160)
+        value = QLabel()
+        value.setMinimumWidth(64)
+
+        def show(v):
+            value.setText("silent" if v <= -120 else f"{v / 2:+.1f} dB")
+        show(slider.value())
+        slider.valueChanged.connect(show)
+        slider.valueChanged.connect(lambda v: self.set_lane_level(cue, v / 2))
+        row.addWidget(slider, 1)
+        row.addWidget(value)
+        act = QWidgetAction(m)
+        act.setDefaultWidget(box)
+        m.addAction(act)
 
     def _group_of(self, cue: Cue | None) -> Cue | None:
         if cue is None:
@@ -5550,6 +5626,15 @@ class MainWindow(QMainWindow):
         m.addAction("Play this cue", lambda: self.fire(cue, audition=True))
         if self._row_mates(g, cue) and not self.show_mode and not g.is_playlist:
             m.addAction("Give it a row of its own", lambda: self.own_row(cue))
+        if cue.has_media and not self.show_mode:
+            m.addSeparator()
+            self._level_action(m, cue)
+            if cue.kind == "audio":
+                shapes = m.addMenu("Fade shape")
+                for value, label in FADE_SHAPES.items():
+                    a = shapes.addAction(label, lambda v=value: self.set_lane_shape(cue, v))
+                    a.setCheckable(True)
+                    a.setChecked(cue.fade_shape == value)
         self.add_copy_actions(m, cue)
         m.exec(where)
 
