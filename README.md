@@ -27,9 +27,6 @@ Linux is the most tested; the Mac and Windows versions are new (see
   there is a newer version and how to get it. It only looks when you ask.
 - **Mac menus:** started with `./run.sh`, the first menu is now called "Open Cue
   Player" instead of "Python". Settings and Quit are in that menu and in File.
-- **Python 3.12 or newer** is now needed to run from the source code, because
-  numpy 2.5.3 or newer is now required. `run.sh` and `run.bat` say so if yours is
-  too old. The Mac and Windows downloads carry their own Python.
 
 Fixed:
 
@@ -763,9 +760,6 @@ networks if you use OSC.
 
 ## Install (Ubuntu / Ubuntu Studio)
 
-Needs Python 3.12 or newer, which Ubuntu has had since 24.04
-(`python3 --version` shows yours).
-
 1. Install the system pieces (one time):
 
    ```
@@ -928,7 +922,7 @@ window takes the GO key.
   the phone awake.
 - Mac and Windows: new in 0.13 and not yet tried in a real show. The Mac
   version needs macOS 15 and an Apple silicon Mac. Running from the source
-  code on Mac or Windows works but needs Python 3.12 or newer, libmpv and ffmpeg installed
+  code on Mac or Windows works but needs Python, libmpv and ffmpeg installed
   by hand; the downloads are easier.
 - Coming next: multiple cue lists.
 
