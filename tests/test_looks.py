@@ -70,6 +70,12 @@ def main():
     # Settings stays in File on a Mac too (Qt would move it to the app menu),
     # so "File ▸ Settings" in messages and the README is right everywhere.
     assert w.a_settings.menuRole() == QAction.MenuRole.NoRole
+    if sys.platform == "darwin":        # Settings and Quit: also in the application menu
+        assert w.a_app_settings.menuRole() == QAction.MenuRole.PreferencesRole
+        assert w.a_app_settings.shortcut().isEmpty()    # (two Cmd+, would clash)
+        assert w.a_quit.menuRole() == QAction.MenuRole.NoRole
+        assert w.a_app_quit.menuRole() == QAction.MenuRole.QuitRole
+        assert w.a_app_quit.shortcut().isEmpty()        # (two Cmd+Q would clash)
     app.installEventFilter(KeyFilter(w))
     w.resize(1300, 900)
     w.show()

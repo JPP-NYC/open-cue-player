@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.5
+# Open Cue Player — prototype 0.18.6
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,40 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.6: VIDEO OUT, clearer groups, Check for Updates
+
+- **VIDEO OUT** (Mac only for now): a box at the bottom right shows a small
+  copy of the picture on the video screen, fades and black included. Choose how
+  often it is copied, from every 10 seconds to Live, or switch it Off.
+- **Unplugged screens:** a banner says when a screen that video cues use was
+  disconnected.
+- **Groups in the cue list** are easier to see: shaded rows, indented cues, and
+  a bracket that ends under the group's last cue, in the group's color if it has
+  one.
+- **Help ▸ Check for Updates** (on a Mac: in the Open Cue Player menu) says if
+  there is a newer version and how to get it. It only looks when you ask.
+- **Mac menus:** started with `./run.sh`, the first menu is now called "Open Cue
+  Player" instead of "Python". Settings and Quit are in that menu and in File.
+
+Fixed:
+
+- A group's name lost its bold after the group had played.
+- **Pasting a Stop, Fade, Memo, Wait, Start or Devamp cue** (Ctrl+V) while a cue
+  inside a group is selected puts it right after the group. It used to land in the
+  group, which never runs those cues.
+- **Duplicating cues picked in different groups** (Ctrl+D) keeps each copy in its
+  own group. They used to land together in the last one.
+- **Copy, Paste and Duplicate with a group in both the cue panel and the Timeline
+  window** act on the lane picked last, and it's highlighted in both. They could
+  act on one picked earlier in the other view.
+- **Reverse** (new in 0.18.5) keeps the peaks of a recording that goes above full
+  scale: its reversed copy is a WAV file instead of FLAC. It used to come out
+  distorted, even on a cue that's turned down.
+
+For people who build the app: the jobs that make the downloads can now only read
+the repository; only the last one, which adds the zips to the release, can change
+it. The menus are now tested on Windows and a Mac too.
 
 ## New in 0.18.5: Space plays and stops while editing, Reverse
 
@@ -788,6 +822,18 @@ networks if you use OSC.
   A cue paused on its own stays paused when the big PAUSE / RESUME is used.
   More than three cues in a lane fold into "+ N more" (hover it for the list).
   Click a row to select its cue in the list.
+- **VIDEO OUT** (Mac only for now): the box at the bottom right shows a small
+  copy of the picture the app is drawing on the video screen, fades and black
+  included. Its drop-down sets how often it is copied: **Off**, every 10, 5, 2
+  or 1 s (2 s to start with), or **Live** (about 10 a second). Nothing is copied
+  in between, nor when it's off or hidden (View ▸ Video Output Preview); a new
+  cue gets one copy right away. With video on several screens, click the picture
+  for the next one. It can't see the projector itself (switched off, wrong
+  input, bad cable after the computer).
+- **Groups in the list:** a group's rows are shaded, its cues are indented, and a
+  bracket beside them ends at a line under the last one. The bracket stays in
+  view while the rows are playing, fading or next up. Give the group a color to
+  color its bracket.
 - **Edit a cue:** select it and use the panel at the bottom.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
@@ -852,6 +898,14 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Look and Text size:** Dark, Booth or High contrast, and 100 % to 200 %.
   Also in the View menu, which works in Show Mode too.
 
+## Checking for a newer version
+
+**Help ▸ Check for Updates** (on a Mac: in the Open Cue Player menu) looks up
+the newest release on GitHub, compares it with yours and says how to get it.
+It only looks when you ask, and never installs anything. In Show Mode, or
+while cues play, the answer is a line at the bottom of the window, so no
+window takes the GO key.
+
 ## Limits of this prototype
 
 - One video at a time per screen; no projection mapping.
@@ -897,11 +951,14 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_copy_paste`, `tests.test_undo_go [a video file]`, and `tests.test_video <a bright video file>`.
+`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_menus`, `tests.test_updates`,
+`tests.test_undo_go [a video file]`,
+`tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
 GitHub runs all of them on Linux for every pull request and every change to
-main (`.github/workflows/tests.yml`).
+main (`.github/workflows/tests.yml`). The menu and update tests also run on
+Windows and a Mac.
 
 The Mac and Windows builds are made by `.github/workflows/build.yml`
 with the scripts in `packaging/`.

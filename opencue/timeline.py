@@ -93,6 +93,7 @@ class GroupTimeline(QWidget):
     slid = Signal(str, float, float)      # slid past GO: cue id, new delay, new start in the file
     endTrimmed = Signal(str, object)      # right edge dragged: cue id, new end in the file (None = its end)
     cueClicked = Signal(str)              # cue id
+    lanePicked = Signal(str)              # a lane pressed (it's highlighted now): cue id
     laneMenu = Signal(str, object)        # right-click on a cue's bar or name: cue id, where (global QPoint)
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
@@ -289,6 +290,7 @@ class GroupTimeline(QWidget):
             self._trim = (ln, side, pos.x(), ln.delay, ln.start, ln.length, ln.src, list(ln.markers))
             self._drag_scale = self._total()
             self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.SizeHorCursor)
@@ -300,8 +302,8 @@ class GroupTimeline(QWidget):
             self._drag_delay = ln.delay
             self._drag_from = (ln.start, ln.length, ln.src, list(ln.markers), ln.cut_room)
             self._drag_scale = self._total()
-            if self.selected != ln.cue_id:
-                self.selected = ln.cue_id
+            self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.ClosedHandCursor)

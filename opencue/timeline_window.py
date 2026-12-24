@@ -103,6 +103,7 @@ class TimelineWindow(QWidget):
         tl.slid.connect(self._slid)
         tl.endTrimmed.connect(lambda cid, end: self.group() is not None and self.main.set_lane_end(cid, end))
         tl.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        tl.lanePicked.connect(lambda cid: self.main.lane_picked(cid))
         tl.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         tl.seekRequested.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
         tl.playFrom.connect(lambda t: (g := self.group()) and self.main.play_group_from(g, t))
