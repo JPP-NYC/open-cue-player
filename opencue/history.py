@@ -23,7 +23,7 @@ FIELD_NAMES = {
     "params": "message", "hotkey": "hotkey", "midi_trigger": "MIDI trigger",
     "markers": "markers", "pin": "pin", "auto_level": "auto level",
     "fade_shape": "fade shape", "vamp_from": "vamp", "vamp_to": "vamp", "armed": "arm / disarm",
-    "cart": "in cart",
+    "cart": "in cart", "row_id": "timeline row",
 }
 
 

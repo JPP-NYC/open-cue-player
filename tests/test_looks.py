@@ -77,6 +77,15 @@ def main():
         assert w.a_app_quit.menuRole() == QAction.MenuRole.QuitRole
         assert w.a_app_quit.shortcut().isEmpty()        # (two Cmd+Q would clash)
     app.installEventFilter(KeyFilter(w))
+    # it opens wide enough for its top row (GO … UNDO, NOW PLAYING, STANDBY, the meter),
+    # or as wide as the screen: the meter used to be drawn over the STANDBY box (0.18.7)
+    screen_w = app.primaryScreen().availableGeometry().width()
+    assert w.width() >= min(w.minimumSizeHint().width(), screen_w), (w.width(), w.minimumSizeHint().width())
+    w.meter.set_channels(8)                      # a sound card with more outputs: a wider meter
+    w._fit_width()
+    assert w.width() >= min(w.minimumSizeHint().width(), screen_w)
+    w.meter.set_channels(2)
+    print("ok  the window opens wide enough for its top row, and widens for a bigger meter")
     w.resize(1300, 900)
     w.show()
     w.activateWindow()

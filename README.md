@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.6
+# Open Cue Player — prototype 0.18.7
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,54 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.7: several cues on one row, fades and level right in a group's timeline
+
+- In a group whose cues start together, **several cues can share one row**
+  of its timeline (the cue panel and the Timeline window), one after the
+  other, like clips on a track in an audio editor. A bit repeated ten times
+  is one row of ten bars, not ten rows. Each bar on a shared row shows its
+  cue's number and name, and the names column says how many cues the row has.
+- **Ctrl+D (Duplicate) and Ctrl+V (Paste)** put the copy on its original's
+  row, right after it, when there's room there. When there isn't (another
+  cue already follows the original), the copy gets a row of its own, just
+  under.
+- **Drag a cue up or down** onto another row to put it there: the row lights
+  up when there's room for it, red when it would overlap a cue there (then
+  it goes back where it was). Drag it **below the last row** for a row of its
+  own, at the bottom. Right-click ▸ **Give it a row of its own** does the
+  same, just under the row it was on. In the cue list, the cue moves next to
+  its new row-mates, in time order.
+- Cues on one row **never overlap**: a cue dragged, trimmed by its edges or
+  nudged with ← / → stops against the ones before and after it. Sounds that
+  overlap (an echo) go on separate rows. A cue whose delay is typed in so
+  that it overlaps another is drawn on a row just below.
+- Rows are only how the timeline looks: every cue still starts at its own
+  time after GO, and each one keeps its own fades, level, trims and markers.
+  Shows saved before 0.18.7 open with one cue per row, as before. Playlists
+  keep one row per cue.
+- **Fades right on the lanes**, as in a cue's own waveform: the **white
+  squares** at the top of a bar (on the bar under the mouse and the one picked)
+  set where its fade in ends and its fade out starts. They snap to the other
+  cues, so a fade out can start exactly where the next cue comes in (a
+  crossfade); hold Shift for fine steps. The fades are drawn with the cue's
+  fade shape.
+- **Right-click a lane** for its **Level** (a slider, heard at once if it's
+  playing) and its **Fade shape** (Smooth, Linear, S-curve, Equal power). The
+  bar says its level when it isn't 0 dB.
+- **Ctrl+drag a bar** (⌘+drag on a Mac) to slide the sound inside it: the bar
+  stays where it is, same length and fades, and a different part of the file
+  plays, never past its start or end.
+- Markers and the vamp are still set in the cue's own waveform: click the bar.
+  Show Mode locks all of this, and Ctrl+Z takes it back.
+
+## Fixed in 0.18.7: the meter over the STANDBY box
+
+- The window could open narrower than its top row needs (GO … UNDO, the
+  NOW PLAYING and STANDBY boxes, the meter), and the meter was drawn over
+  the STANDBY box until the window was resized. It now opens wide enough,
+  with a little room to spare (never wider than the screen), and widens when
+  the meter does (a sound card with more outputs) or the text gets bigger.
 
 ## New in 0.18.6: VIDEO OUT, clearer groups, Check for Updates
 
@@ -951,8 +999,8 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_menus`, `tests.test_updates`,
-`tests.test_undo_go [a video file]`,
+`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_rows`, `tests.test_lane_edit`,
+`tests.test_menus`, `tests.test_updates`, `tests.test_undo_go [a video file]`,
 `tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
 
