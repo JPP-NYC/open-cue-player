@@ -29,9 +29,11 @@ jobs:
       OPENCUE_MPV_OPTS: "gpu-sw=yes,ao=null"
       PYTHONUNBUFFERED: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -65,6 +67,18 @@ jobs:
       - name: Looks
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_looks
+
+      - name: Groups in the cue list
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_group_look
+
+      - name: Menus (Windows, Linux and Mac layouts)
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_menus
+
+      - name: Check for Updates
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_updates
 
       - name: Markers and timeline
         if: success() || failure()
@@ -130,6 +144,53 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video ../scratch/white.mp4
 
+      - name: VIDEO OUT box (the Mac way of showing video)
+        if: success() || failure()
+        env:
+          OPENCUE_MPV_OPTS: "gpu-sw=yes,ao=null,gpu-dumb-mode=yes"
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python -m tests.test_video_preview ../scratch/white.mp4
+
       - name: Video editor
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_video_editor
+
+  # The menus differ on a Mac, so look at them on real machines too.
+  menus:
+    name: Menus (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Mac
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    env:
+      PYTHONUNBUFFERED: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Python parts
+        run: python -m pip install -r requirements.txt
+
+      - name: Menus
+        run: python -m tests.test_menus
+
+      - name: Check for Updates
+        if: success() || failure()
+        run: python -m tests.test_updates
+
+      - name: Ask the real GitHub (information only; it limits how often it answers)
+        if: success() || failure()
+        continue-on-error: true
+        run: python -m tests.test_updates --real

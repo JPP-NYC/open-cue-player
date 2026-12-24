@@ -57,6 +57,60 @@ def set_app_icon(app) -> None:
         app.setWindowIcon(icon)
 
 
+def set_mac_menu_name(name: str) -> None:
+    """Name the Mac application menu (and its About, Hide and Quit items).
+
+    macOS takes that name from the running program's bundle, which is Python's own
+    when started with ./run.sh. Changes it in memory only, and must run before
+    QApplication starts. The packaged app has its own name already.
+    """
+    if sys.platform != "darwin" or getattr(sys, "frozen", False):
+        return
+    import ctypes
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        ptr = ctypes.c_void_p
+        cf.CFBundleGetMainBundle.restype = ptr
+        cf.CFBundleGetInfoDictionary.restype = ptr
+        cf.CFBundleGetInfoDictionary.argtypes = [ptr]
+        cf.CFStringCreateWithCString.restype = ptr
+        cf.CFStringCreateWithCString.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFDictionarySetValue.restype = None
+        cf.CFDictionarySetValue.argtypes = [ptr, ptr, ptr]
+        cf.CFRelease.restype = None
+        cf.CFRelease.argtypes = [ptr]
+        bundle = cf.CFBundleGetMainBundle()
+        info = cf.CFBundleGetInfoDictionary(bundle) if bundle else None
+        if not info:
+            return
+        utf8 = 0x08000100
+        key = cf.CFStringCreateWithCString(None, b"CFBundleName", utf8)
+        value = cf.CFStringCreateWithCString(None, name.encode("utf-8"), utf8)
+        cf.CFDictionarySetValue(info, key, value)       # (keeps its own references)
+        cf.CFRelease(key)
+        cf.CFRelease(value)
+    except (OSError, AttributeError) as e:              # only a name: never stop the app
+        print(f"Could not name the application menu: {e}", file=sys.stderr)
+
+
+def name_mac_settings_item(app) -> None:
+    """Qt calls the application menu's settings item "Preferences...". macOS has said
+    "Settings…" since version 13, as this app does everywhere. Qt takes the name from
+    its translations, so translate just that one."""
+    if sys.platform != "darwin":
+        return
+    from PySide6.QtCore import QTranslator
+
+    class MacMenuNames(QTranslator):
+        def translate(self, context, text, disambiguation=None, n=-1):
+            if context == "MAC_APPLICATION_MENU" and text.startswith("Preferences"):
+                return "Settings…"
+            return None                 # everything else: as Qt has it
+
+    app.mac_menu_names = MacMenuNames(app)
+    app.installTranslator(app.mac_menu_names)
+
+
 def main(argv=None) -> int:
     argv = sys.argv if argv is None else argv
     if any(a == "--self-test" or a.startswith("--self-test=") for a in argv[1:]):
@@ -66,11 +120,13 @@ def main(argv=None) -> int:
     from PySide6.QtWidgets import QApplication
 
     _opengl_setup()
+    set_mac_menu_name("Open Cue Player")
     app = QApplication(argv)
     app.setApplicationName("OpenCuePlayer")
     app.setOrganizationName("OpenCuePlayer")
     app.setApplicationDisplayName("Open Cue Player")
     app.setStyle("Fusion")
+    name_mac_settings_item(app)
     set_app_icon(app)
     # libmpv needs the C numeric locale (Qt changes it on start-up).
     locale.setlocale(locale.LC_NUMERIC, "C")

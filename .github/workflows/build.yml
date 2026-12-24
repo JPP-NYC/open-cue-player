@@ -23,19 +23,22 @@ on:
   push:
     branches: [mac-windows]
 
-permissions:
-  contents: write
+# Nothing by default. The jobs that build (and install outside packages) can only
+# read the code; only the last job, which runs none of it, can change a release.
+permissions: {}
 
 jobs:
   linux:
     name: Linux zip
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -53,18 +56,16 @@ jobs:
           unzip -l "dist/open-cue-player-$V.zip" | tail -1
 
       - name: Keep the zip with this run
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: OpenCuePlayer-Linux
           path: dist/open-cue-player-*.zip
 
-      - name: Add the zip to the release
-        if: github.event_name == 'release' || inputs.release_tag
-        run: gh release upload "${{ github.event.release.tag_name || inputs.release_tag }}" dist/open-cue-player-*.zip --clobber
-
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -76,14 +77,15 @@ jobs:
           - name: Windows
             os: windows-latest
     env:
-      GH_TOKEN: ${{ github.token }}
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       PYTHONUTF8: "1"
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -97,6 +99,8 @@ jobs:
       - name: Video and ffmpeg (Windows)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}      # gh downloads them; this token can only read
         run: |
           python packaging/fetch_windows_libs.py build/bin
           echo "HELPERS=$(for f in build/bin/*; do printf -- '--binary %s ' "$f"; done)" >> "$GITHUB_ENV"
@@ -131,19 +135,33 @@ jobs:
         shell: bash
         run: python packaging/check_app.py --video
 
-      - name: Bring Homebrew back (gh, used below, lives there)
-        if: always() && runner.os == 'macOS'
-        run: if [ -d /opt/homebrew-hidden ]; then sudo mv /opt/homebrew-hidden /opt/homebrew; fi
-
       - name: Keep the zip with this run
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: OpenCuePlayer-${{ runner.os }}
           path: |
             dist/OpenCuePlayer-*.zip
             build/selftest*.txt
 
-      - name: Add the zip to the release
-        if: github.event_name == 'release' || inputs.release_tag
-        shell: bash
-        run: gh release upload "${{ github.event.release.tag_name || inputs.release_tag }}" dist/OpenCuePlayer-*.zip --clobber
+  release:
+    name: Add the zips to the release
+    needs: [linux, build]
+    # Even if one system's build failed, the others' zips are still added.
+    if: ${{ !cancelled() && (github.event_name == 'release' || inputs.release_tag) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Get the zips from the jobs above
+        uses: actions/download-artifact@v8
+        with:
+          path: zips
+
+      - name: Add them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          find zips -name "*.zip" -print
+          find zips -name "*.zip" -print0 | xargs -0 -r gh release upload "$TAG" --clobber --

@@ -152,6 +152,7 @@ class GroupTimeline(QWidget):
     slid = Signal(str, float, float)      # slid past GO: cue id, new delay, new start in the file
     endTrimmed = Signal(str, object)      # right edge dragged: cue id, new end in the file (None = its end)
     cueClicked = Signal(str)              # cue id
+    lanePicked = Signal(str)              # a lane pressed (it's highlighted now): cue id
     laneMenu = Signal(str, object)        # right-click on a cue's bar or name: cue id, where (global QPoint)
     seekRequested = Signal(float)         # jump the running group/playlist to this time
     cursorMoved = Signal(float)           # green start point set (nothing playing)
@@ -458,6 +459,7 @@ class GroupTimeline(QWidget):
             self._fade = (ln, side, pos.x())
             self._drag_scale = self._total()
             self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.SizeHorCursor)
@@ -470,6 +472,7 @@ class GroupTimeline(QWidget):
             self._bounds = self._room(ln)
             self._drag_scale = self._total()
             self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.SizeHorCursor)
@@ -480,6 +483,7 @@ class GroupTimeline(QWidget):
             self._slip = (ln, pos.x(), ln.start, ln.length, ln.src, list(ln.markers))
             self._drag_scale = self._total()
             self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.ClosedHandCursor)
@@ -494,8 +498,8 @@ class GroupTimeline(QWidget):
             self._drag_target = None
             self._bounds = self._room(ln)
             self._drag_scale = self._total()
-            if self.selected != ln.cue_id:
-                self.selected = ln.cue_id
+            self.selected = ln.cue_id
+            self.lanePicked.emit(ln.cue_id)
             self._moved = False
             self._snap_t = None
             self.setCursor(Qt.ClosedHandCursor)

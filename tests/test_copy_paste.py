@@ -6,6 +6,7 @@ locks Paste; Undo takes a paste back; Ctrl+C in a text field copies text.
     OPENCUE_MPV_OPTS="gpu-sw=yes,ao=null" xvfb-run -a python -m tests.test_copy_paste
 """
 
+import copy
 import os
 import sys
 import tempfile
@@ -192,6 +193,61 @@ def main():
     w.set_show_mode(False, ask=False)
     print("ok  Undo takes a paste back; Show Mode locks Paste and Duplicate, not Copy")
 
+    # ------------------------------------------------------------ Stop, Fade, Wait… cues
+    # A group never runs a control cue inside it, so a paste may not put one there.
+    from opencue.model import CONTROL_KINDS, Cue
+    g2 = w.show_.find(group.id)
+    kids = [c.id for c in g2.children]
+    for kind in CONTROL_KINDS:
+        w._clipboard = [Cue(kind=kind)]
+        w.select_cue(kids[0])
+        c = w.paste_cues()[0]
+        assert c.kind == kind and w.show_.parent_of(c.id) is None, f"a {kind} cue went in the group"
+        assert w.show_.cues.index(c) == w.show_.cues.index(g2) + 1
+    w._clipboard = [Cue(kind="stop"), copy.deepcopy(g2.children[0])]   # with an audio cue: together
+    w.select_cue(kids[0])
+    assert all(w.show_.parent_of(c.id) is None for c in w.paste_cues())
+    assert [c.id for c in g2.children] == kids
+    print("ok  Stop, Fade, Wait… cues pasted from inside a group go after it")
+
+    # ... nor from a lane in the group's timeline: Ctrl+V on it, or its right-click menu
+    w._clipboard = [Cue(kind="stop")]
+    for by_menu in (False, True):
+        w.tree.clearSelection()
+        w.select_cue(g2.id)
+        w.inspector.timeline.selected = kids[0]
+        c = w.paste_cues(after=g2.children[0] if by_menu else None)[0]
+        assert w.show_.cues.index(c) == w.show_.cues.index(g2) + 1 and w._selected() is c
+    assert [c.id for c in g2.children] == kids
+    print("ok  ... and from a lane in the group's timeline too")
+
+    # ------------------------------------------------------------ duplicate across groups
+    a, b = Cue(kind="group", number="90"), Cue(kind="group", number="91", group_mode="playlist")
+    a.children = [copy.deepcopy(g2.children[0])]
+    b.children = [copy.deepcopy(g2.children[1]), copy.deepcopy(g2.children[0])]
+    lone = copy.deepcopy(g2.children[0])
+    for c in (*a.children, *b.children, lone):
+        c.id = Cue(kind=c.kind).id
+    lone.number, b.children[0].delay = "92", 0.5
+    originals = [a.children[0], b.children[0], lone]
+    w.show_.cues += [a, b, lone]
+    w._populate(select_id=originals[0].id)
+    w._commit_undo()
+    order = [c.id for c in w.show_.cues]
+    for c in originals:
+        w.items[c.id].setSelected(True)
+    made = w.duplicate_cues()
+    assert [w.show_.parent_of(c.id) for c in made] == [a, b, None], "a copy left its group"
+    assert a.children == [originals[0], made[0]] and b.children[1] is made[1]
+    assert made[0].delay > originals[0].delay and made[1].delay == 0.5    # as in one group
+    assert w.show_.cues[-2:] == [lone, made[2]] and len({c.number for c in made}) == 3
+    assert {c.id for c in w._selected_cues()} == {c.id for c in made}
+    w._commit_undo()
+    w.undo()                                   # one Undo takes them all back
+    assert [c.id for c in w.show_.cues] == order
+    assert [len(w.show_.find(g.id).children) for g in (a, b)] == [1, 2]
+    print("ok  Duplicate with cues from several groups: each copy stays in its own group")
+
     # ------------------------------------------------------------ keys
     w.tree.setFocus()
     w.select_cue(w.show_.find(door.id).id)
@@ -285,6 +341,17 @@ def main():
     pasted = w.paste_cues()
     assert len(pasted) == 1 and pasted[0] in g.children and len(g.children) == n_kids + 1
     assert w._selected() is g and wtl.selected == pasted[0].id
+    # a lane picked in one view is the one picked in the other: no older pick is left behind
+    one, two = g.children[0], g.children[1]
+    for here, there in ((tl, wtl), (wtl, tl)):
+        drag_lane(here, one, 6)
+        assert tl.selected == wtl.selected == one.id
+        drag_lane(there, two, 6)
+        assert tl.selected == wtl.selected == two.id
+        w.activateWindow()
+        w.tree.setFocus()                      # (as when the Edit menu is used)
+        w.copy_cues()
+        assert w._clipboard[0].id == two.id, "Copy took the lane picked earlier in the other view"
     tw.close()
     w.select_cue(door.id)
     w.tree.clearSelection()
@@ -447,6 +514,18 @@ def main():
     w.set_show_mode(False, ask=False)
     print("ok  Reverse: the part between the trims, backwards, in a new file; markers mirrored;"
           " the original untouched; Undo; twice = forwards; locked in Show Mode")
+
+    # a file that goes above full scale (float WAV, loud MP3): its peaks survive, for a turned-down cue
+    sf.write(src / "Hot.wav", ramp * 2, rate, subtype="FLOAT")                # up to 1.6
+    w.add_files([str(src / "Hot.wav")], None, len(w.show_.cues))
+    hot = w.show_.cues[-1]
+    assert wait(20, lambda: w.media.state(hot) == "ready")
+    assert w.reverse_cue(hot) and Path(hot.path).name == "Hot-reversed.wav", hot.path
+    data, _ = sf.read(hot.path, dtype="float32")
+    assert np.allclose(data[:, 0], ramp[::-1] * 2, atol=1e-6), "the peaks were cut off"
+    assert wait(20, lambda: w.media.state(hot) == "ready")
+    assert w.media.audio[hot.path].peak > 1.5
+    print("ok  Reverse keeps what goes above full scale (as a float WAV)")
 
     w.close()
     print("all copy / paste tests passed")

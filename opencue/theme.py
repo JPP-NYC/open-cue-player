@@ -24,6 +24,7 @@ _DARK = dict(
     window="#15171c", panel="#1c1f26", base="#181a20", alt="#1b1e25", field="#252932",
     button="#262a33", button_hover="#2e333d", border="#2e333d", grid="#23272f",
     scroll="#3a4250", text="#e8ebf1", dim="#9aa3b2", faint="#8a93a3", disabled="#5d6472",
+    group_bg="#232a36", group_line="#8fa3bf",
     accent="#3a74bd", accent_text="#ffffff",
     error="#ff8a80", warn="#ffb74d", ok="#7ee08a", error_cell_bg="", error_cell_fg="",
     play_bg="#1b4f86", play_fg="#ffffff", fade_bg="#f0a04b", fade_fg="#1a1206",
@@ -52,6 +53,7 @@ _BOOTH = dict(
     window="#0a0806", panel="#110d0a", base="#0d0a08", alt="#0f0c09", field="#1a1410",
     button="#1a1410", button_hover="#2a2018", border="#2a2018", grid="#1a1410",
     scroll="#3a2a1a", text="#d9a066", dim="#a07a52", faint="#9c774f", disabled="#6e5232",
+    group_bg="#1b130c", group_line="#8a6038",
     accent="#a07a52", accent_text="#0a0806",
     error="#ff8a70", warn="#e8964f", ok="#8fd69c", error_cell_bg="", error_cell_fg="",
     play_bg="#3d2a12", play_fg="#ffc37a", fade_bg="#1a0f07", fade_fg="#e8964f",
@@ -81,6 +83,7 @@ _CONTRAST = dict(
     window="#000000", panel="#000000", base="#000000", alt="#121212", field="#000000",
     button="#000000", button_hover="#333333", border="#ffffff", grid="#5c5c5c",
     scroll="#cfcfcf", text="#ffffff", dim="#cfcfcf", faint="#a6a6a6", disabled="#8f8f8f",
+    group_bg="#262626", group_line="#ffffff",
     accent="#ffd400", accent_text="#000000",
     error="#ff7070", warn="#ffb000", ok="#3ddc84", error_cell_bg="#b00020", error_cell_fg="#ffffff",
     play_bg="#00e5ff", play_fg="#000000", fade_bg="#ff9e1b", fade_fg="#000000",
@@ -425,6 +428,8 @@ QPushButton#undoBtn[live="true"] QLabel {{ color:{h['undo_on_fg']}; }}
 QFrame#nowBox {{ background:{h['now_bg']}; border:{bb}px solid {h['now_line']}; border-radius:8px; }}
 QFrame#nowBox QLabel {{ color:{h['now_text']}; background:transparent; }}
 QFrame#nowBox QLabel#nowCap {{ color:{h['now_cap']}; }}
+QFrame#videoOutBox {{ background:{h['panel']}; border:{bb}px solid {h['tl_video']}; border-radius:8px; }}
+QFrame#videoOutBox QToolButton {{ border-color:{h['border']}; padding:1px 16px 1px 6px; }}
 QFrame#sbBox {{ background:{h['sbx_bg']}; border:{bb}px solid {h['sbx_line']}; border-radius:8px; }}
 QFrame#sbBox QLabel {{ color:{h['sbx_text']}; background:transparent; }}
 QFrame#sbBox QLabel#sbCap {{ color:{h['sbx_cap']}; }}

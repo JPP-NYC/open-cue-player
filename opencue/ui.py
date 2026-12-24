@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter,
     QKeySequenceEdit, QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
-    QTreeWidget, QTreeWidgetItem,
+    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget, QWidgetAction,
 )
 
@@ -40,11 +40,14 @@ from opencue.timeline_window import TimelineWindow
 from opencue.video import STILL_EXTS, VideoOutput
 from opencue import theme
 from opencue.nowplaying import NowEntry, NowLanes
+from opencue.videoout import RATE_DEFAULT, VideoOutBox
 from opencue.undogo import UNDO_WINDOW, UndoGo
+from opencue.updates import RELEASES_PAGE, UpdateChecker, how_to_update, is_newer
 from opencue.waveform import MIN_LEN, PlayingStrip, WaveformView, fmt_time
 
 ROLE_ID = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+ROLE_COLOR = Qt.ItemDataRole.UserRole + 2        # the cue's own color, "#rrggbb" or None
 
 COLS = ["", "#", "Name", "Then", "Type", "Out", "Length", "Fade in", "Fade out", "Level", "Status"]
 (C_PLAYHEAD, C_NUM, C_NAME, C_THEN, C_TYPE, C_OUT, C_LEN, C_FI, C_FO, C_LEVEL,
@@ -456,6 +459,10 @@ class Settings:
                               lambda s, v: s.q.setValue("cache/limit_gb", int(v)))
     video_keep_black = property(lambda s: s._get("video/keep_black", False, bool),
                                 lambda s, v: s.q.setValue("video/keep_black", v))
+    preview_box = property(lambda s: s._get("video/preview_box", True, bool),
+                           lambda s, v: s.q.setValue("video/preview_box", v))
+    preview_rate = property(lambda s: s._get("video/preview_rate", RATE_DEFAULT, float),
+                            lambda s, v: s.q.setValue("video/preview_rate", float(v)))
     @property
     def video_windowed(self) -> bool:
         """Video in a window (for testing). Automatic until the user ticks or unticks it
@@ -663,6 +670,32 @@ class MediaManager(QObject):
 # Widgets
 # ======================================================================
 
+class CueRowDelegate(QStyledItemDelegate):
+    """Shades a group's rows and indents the names of the cues in it. A row that is
+    playing, fading or next up keeps its own color."""
+
+    INDENT = 20
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if (option.backgroundBrush.style() == Qt.BrushStyle.NoBrush
+                and self.parent().group_place(index)[0]):
+            option.backgroundBrush = QBrush(theme.col("group_bg"))
+
+    def paint(self, painter, option, index):
+        if index.column() == C_NAME and index.parent().isValid():
+            # the row's color fills the indent too; only the words move over
+            brush = index.data(Qt.ItemDataRole.BackgroundRole)
+            if option.state & QStyle.StateFlag.State_Selected:
+                brush = QBrush(theme.col("sb_bg"))
+            elif brush is None or brush.style() == Qt.BrushStyle.NoBrush:
+                brush = QBrush(theme.col("group_bg"))
+            painter.fillRect(option.rect, brush)
+            option = QStyleOptionViewItem(option)
+            option.rect = option.rect.adjusted(theme.px(self.INDENT), 0, 0, 0)
+        super().paint(painter, option, index)
+
+
 class CueTree(QTreeWidget):
     filesDropped = Signal(list, object, int)    # paths, group id (or None), insert index
     orderChanged = Signal()
@@ -681,6 +714,7 @@ class CueTree(QTreeWidget):
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(True)
         self.setAcceptDrops(True)
+        self.setItemDelegate(CueRowDelegate(self))
         self.locked = False                   # Show Mode: no dragging, no dropping files
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         h = self.header()
@@ -703,6 +737,36 @@ class CueTree(QTreeWidget):
     @staticmethod
     def is_group_item(item) -> bool:
         return item is not None and item.data(0, ROLE_KIND) == "group"
+
+    def group_place(self, index) -> tuple[bool, bool]:
+        """(the row belongs to a group with cues in it, it is the last row shown of it)."""
+        parent = index.parent()
+        if parent.isValid():
+            return True, index.row() == self.model().rowCount(parent) - 1
+        first = index.siblingAtColumn(0)
+        has_cues = self.model().rowCount(first) > 0
+        return has_cues, has_cues and not self.isExpanded(first)
+
+    def drawRow(self, painter, option, index):
+        """An open group: a bracket down the left of its cues, and a line where it ends.
+        The bracket is beside the rows' own colors, so it shows while they play."""
+        super().drawRow(painter, option, index)
+        in_group, last = self.group_place(index)
+        child = index.parent().isValid()
+        if not in_group or (last and not child):            # not a group, or a closed one
+            return
+        head = index.parent() if child else index.siblingAtColumn(0)
+        line = QColor(head.data(ROLE_COLOR) or theme.col("group_line"))
+        top, bottom, gutter = option.rect.top(), option.rect.bottom() + 1, self.columnWidth(C_PLAYHEAD)
+        x, thick = 6 - self.header().offset(), 4
+        if not child:                                       # just under the group's arrow
+            painter.fillRect(x, bottom - 5, thick, 5, line)
+            return
+        painter.fillRect(x - 6, top, gutter, bottom - top, theme.col("group_bg"))
+        painter.fillRect(x, top, thick, bottom - top - (4 if last else 0), line)
+        if last:
+            painter.fillRect(x, bottom - 8, gutter - 12, thick, line)
+            painter.fillRect(0, bottom - 1, self.viewport().width(), 1, line)
 
     def file_target(self, e) -> tuple:
         """Where dropped files go: (group id or None, index in that list)."""
@@ -1494,6 +1558,7 @@ class Inspector(QFrame):
         self.timeline.slid.connect(self._timeline_slid)
         self.timeline.endTrimmed.connect(lambda cid, end: self.main.set_lane_end(cid, end))
         self.timeline.cueClicked.connect(lambda cid: self.main.select_cue(cid))
+        self.timeline.lanePicked.connect(lambda cid: self.main.lane_picked(cid))
         self.timeline.laneMenu.connect(lambda cid, where: self.main.lane_menu(cid, where))
         self.timeline.rowChanged.connect(lambda cid, other: self.main.move_lane_to_row(cid, other))
         self.timeline.fadesChanged.connect(lambda cid, fi, fo: self.main.set_lane_fades(cid, fi, fo))
@@ -3324,6 +3389,7 @@ class MainWindow(QMainWindow):
         self.show_ = Show()
         self.items: dict[str, QTreeWidgetItem] = {}
         self._running: set[str] = set()
+        self.updates: UpdateChecker | None = None     # made by the first Check for Updates
         self._top_running: dict[str, bool] = {}      # top-level cue id -> was stopping
         self._pending: dict[str, QTimer] = {}         # video cues waiting out a delay
         self._group_started: dict[str, float] = {}
@@ -3372,6 +3438,8 @@ class MainWindow(QMainWindow):
         self.last_go = 0.0
         self.last_esc = 0.0
         self._screen_warned = False
+        self._screens_seen = len(QApplication.screens())   # the most connected so far
+        self._screens_lost: list[int] = []            # video screens unplugged since (banner is up)
         self.history = History()
         self._clipboard: list = []               # Edit ▸ Copy: copies of cues, for Paste
         self.undo_timer = QTimer(self)           # quick bursts of edits = one undo step
@@ -3699,7 +3767,20 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.tree)
-        split.addWidget(self.inspector)
+        # the cue panel, and in its bottom right corner what the video output shows
+        low = QWidget()
+        lh = QHBoxLayout(low)
+        lh.setContentsMargins(0, 0, 0, 0)
+        lh.setSpacing(8)
+        lh.addWidget(self.inspector, 4)
+        self.video_box = VideoOutBox(self.video, self._cue_label)
+        self.video_box.set_rate(self.settings.preview_rate)
+        self.video_box.setMinimumWidth(210)
+        self.video_box.setMaximumWidth(320)
+        self.video_box.rateChanged.connect(lambda r: setattr(self.settings, "preview_rate", r))
+        lh.addWidget(self.video_box, 1, Qt.AlignmentFlag.AlignBottom)
+        self.video_box.setVisible(self.video.can_preview and self.settings.preview_box)
+        split.addWidget(low)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         # drag the line between the list and the cue panel to give a group's timeline room
@@ -3737,14 +3818,26 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.a_settings = act(m, "Settings…", self.open_settings, "Ctrl+,")
         # Keep Settings in the File menu on a Mac too: by default Qt moves it to the
-        # application menu (as "Preferences…"), but the app's messages and the README
-        # all say File ▸ Settings. Cmd+, still opens it.
+        # application menu, but the app's messages and the README all say
+        # File ▸ Settings. A Mac gets a second one there, where Mac users look for it.
         self.a_settings.setMenuRole(QAction.MenuRole.NoRole)
+        if sys.platform == "darwin":
+            # Qt gives this one its Cmd+, itself: no shortcut here, or it would clash.
+            # (Its name in the menu comes from app.name_mac_settings_item.)
+            self.a_app_settings = act(m, "Settings…", self.open_settings)
+            self.a_app_settings.setMenuRole(QAction.MenuRole.PreferencesRole)
         self.a_reconnect = act(m, "Reconnect Audio Output", self.reconnect_audio)
         self.a_reconnect.setToolTip("Looks for sound devices again (one plugged in since the app "
                                     "started) and reopens the outputs chosen in Settings")
         m.addSeparator()
-        act(m, "Quit", self.close, "Ctrl+Q")
+        self.a_quit = act(m, "Quit", self.close, "Ctrl+Q")
+        if sys.platform == "darwin":
+            # Qt would move Quit out of File into the application menu. Keep it here,
+            # and add a second one for Qt to move, so both close the window the same
+            # way. That one gets its Cmd+Q from Qt: no shortcut here, or it would clash.
+            self.a_quit.setMenuRole(QAction.MenuRole.NoRole)
+            self.a_app_quit = act(m, "Quit Open Cue Player", self.close)
+            self.a_app_quit.setMenuRole(QAction.MenuRole.QuitRole)
 
         m = mb.addMenu("&Edit")
         self.a_undo = act(m, "Undo", self.undo, "Ctrl+Z")
@@ -3843,12 +3936,43 @@ class MainWindow(QMainWindow):
         a = act(m, "Bigger Text", lambda: self.step_text(1), "Ctrl+=")
         a.setShortcuts([QKeySequence("Ctrl+="), QKeySequence("Ctrl++")])
         act(m, "Smaller Text", lambda: self.step_text(-1), "Ctrl+-")
+        if self.video.can_preview:
+            m.addSeparator()
+            self.a_preview = act(m, "Video Output Preview", self._preview_shown)
+            self.a_preview.setCheckable(True)
+            self.a_preview.setChecked(self.settings.preview_box)
         if sys.platform != "darwin":                  # the Mac menu bar has no room for it
             mb.setCornerWidget(self._look_bar(), Qt.Corner.TopRightCorner)
 
         m = mb.addMenu("&Help")
         act(m, "Keyboard Shortcuts", self.show_shortcuts, "F1")
+        self.a_updates = act(m, "Check for Updates…", self.check_updates)
+        # On a Mac it belongs in the application menu, near About (Qt moves it there).
+        self.a_updates.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
         act(m, "About", self.about)
+
+    def _preview_shown(self):
+        on = self.a_preview.isChecked()
+        self.settings.preview_box = on
+        self.video_box.setVisible(on)
+
+    def _cue_label(self, cue_id: str) -> str:
+        cue = self.show_.find(cue_id)
+        return f"{cue.number}  {cue.name}".strip() if cue is not None else ""
+
+    def _check_screens(self):
+        """A screen that video cues use was unplugged: say so until it is back."""
+        n = len(QApplication.screens())
+        self._screens_seen = max(self._screens_seen, n)
+        lost = []
+        in_window = self.settings._get("video/windowed_chosen", False, bool) and \
+            self.settings.video_windowed
+        if n < self._screens_seen and not in_window:
+            lost = sorted({c.screen for c in self.show_.all_cues()
+                           if c.kind == "video" and n <= c.screen < self._screens_seen})
+        if lost != self._screens_lost:
+            self._screens_lost = lost
+            self._update_banner()
 
     def _look_bar(self) -> QWidget:
         """Look and text size, at the right of the menu bar: quick to change mid-show
@@ -3946,6 +4070,7 @@ class MainWindow(QMainWindow):
         self.playing_strip.restyle()
         self.now_lanes.restyle()
         self.meter.restyle()
+        self.video_box.restyle()
         self.tree.restyle()
         for icon, b in self.tool_buttons.items():
             b.defaultAction().setIcon(tool_icon(icon))
@@ -4616,6 +4741,9 @@ class MainWindow(QMainWindow):
 
     def _update_banner(self):
         msgs = []
+        for i in self._screens_lost:
+            msgs.append(f"⚠ Screen {i + 1} was disconnected, and video cues play on it. "
+                        "Check its cable and power.")
         if self._stall_seen:
             msgs.append(f"⚠ The audio output ({self.engine.device_name}) stopped: was it unplugged "
                         "or switched off? Connect it again, then File ▸ Reconnect Audio Output.")
@@ -4710,10 +4838,7 @@ class MainWindow(QMainWindow):
                  Qt.ItemFlag.ItemIsDragEnabled)
         if cue.is_group:
             flags |= Qt.ItemFlag.ItemIsDropEnabled        # cues can be dropped into a group
-            f = item.font(C_NAME)
-            f.setBold(True)
-            for c in (C_NUM, C_NAME):
-                item.setFont(c, f)
+            self._bold_group(item)
         item.setFlags(flags)
         item.setTextAlignment(C_NUM, Qt.AlignmentFlag.AlignCenter)
         item.setTextAlignment(C_OUT, Qt.AlignmentFlag.AlignCenter)
@@ -4724,6 +4849,12 @@ class MainWindow(QMainWindow):
             item.addChild(self._make_item(ch))
         self._refresh_row(cue)
         return item
+
+    def _bold_group(self, item):
+        f = item.font(C_NAME)
+        f.setBold(True)
+        for c in (C_NUM, C_NAME):
+            item.setFont(c, f)
 
     def _duration(self, cue: Cue):
         return self.media.duration(cue)
@@ -4744,6 +4875,9 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         hexc = CUE_COLORS.get(cue.color, ("", None))[1]
+        if item.data(0, ROLE_COLOR) != hexc:
+            item.setData(0, ROLE_COLOR, hexc)
+            self.tree.viewport().update()              # a group's bracket has its color
         if cue.id not in self._running:
             item.setBackground(C_PLAYHEAD, QBrush(QColor(hexc)) if hexc else QBrush())
         name = (("⊘ " if not cue.armed else "") + ("⚑ " if cue.flagged else "") + cue.name
@@ -5607,6 +5741,16 @@ class MainWindow(QMainWindow):
                 return self.show_.find(tl.selected)
         return None
 
+    def lane_picked(self, cue_id: str) -> None:
+        """A lane pressed in the cue panel's timeline or the Timeline window is
+        highlighted in both, so Copy / Paste / Duplicate never act on an older pick."""
+        g = self.show_.parent_of(cue_id)
+        if g is None:
+            return
+        for tl in self._group_timelines(g):
+            tl.selected = cue_id
+            tl.update()
+
     def _group_timelines(self, g: Cue) -> list:
         out = [self.inspector.timeline] if self.inspector.cue is g else []
         if self._tl_visible() and self.timeline_win.group() is g:
@@ -5709,7 +5853,8 @@ class MainWindow(QMainWindow):
 
     def duplicate_cues(self, cues: list | None = None) -> list:
         """Edit ▸ Duplicate (Ctrl+D): a copy of the selected cues (or `cues`)
-        right after them. The clipboard stays as it was."""
+        right after them. Cues picked in different groups each stay in their own:
+        the copies go after the last one picked there. The clipboard stays as it was."""
         self._finish_typing()                 # a half-typed name counts first
         if cues:
             return self._insert_copies(cues, cues[-1], stay=self._stay_for(cues[-1]))
@@ -5718,8 +5863,24 @@ class MainWindow(QMainWindow):
         if not cues:
             self.flash("Select a cue to duplicate.")
             return []
+        places: dict = {}                     # the group's id (None: the main list) -> its cues
+        for c in cues:
+            parent = self.show_.parent_of(c.id)
+            places.setdefault(parent.id if parent is not None else None, []).append(c)
         stay = self._selected() if lane is not None and cues == [lane] else None
-        return self._insert_copies(cues, cues[-1], stay=stay)
+        made = []
+        for picked in places.values():
+            made += self._insert_copies(picked, picked[-1], stay=stay)
+        if made and len(places) > 1:
+            self._select_copies(made)
+            self.flash(f"Duplicated {len(made)} cues, each in its own group or list.")
+        return made
+
+    def _select_copies(self, made: list):
+        self.tree.clearSelection()
+        self.tree.setCurrentItem(self.items[made[0].id])
+        for c in made:
+            self.items[c.id].setSelected(True)
 
     def _copy_row(self, group: Cue, src: Cue, cue: Cue) -> None:
         """A copy going into `group` (cues start together): the copy of a cue of that
@@ -5751,11 +5912,13 @@ class MainWindow(QMainWindow):
         group, row, note = None, len(self.show_.cues), ""
         if after is not None:
             parent = self.show_.parent_of(after.id)
-            if parent is not None and not any(c.is_group for c in sources):
+            if parent is not None and not any(c.is_group or c.is_control for c in sources):
                 group, row = parent, parent.children.index(after) + 1
             elif parent is not None:
                 row = self.show_.cues.index(parent) + 1
-                note = " (after the group: a group can't go inside a group)"
+                what = ("a group" if any(c.is_group for c in sources)
+                        else f"a {CONTROL_LABELS[next(c.kind for c in sources if c.is_control)][0]} cue")
+                note = f" (after the group: {what} can't go inside a group)"
             else:
                 row = self.show_.cues.index(after) + 1
         container = group.children if group is not None else self.show_.cues
@@ -5811,10 +5974,7 @@ class MainWindow(QMainWindow):
                 tl.selected = made[-1].id
                 tl.update()
         else:
-            self.tree.clearSelection()
-            self.tree.setCurrentItem(self.items[made[0].id])
-            for c in made:
-                self.items[c.id].setSelected(True)
+            self._select_copies(made)
         n = len(made)
         what = f"cue {made[0].number}" if n == 1 else f"{n} cues ({made[0].number}–{made[-1].number})"
         later = f", starting {shift:.1f} s later" if shift > 0 else ""
@@ -5834,9 +5994,11 @@ class MainWindow(QMainWindow):
 
     def reverse_cue(self, cue: Cue) -> bool:
         """Right-click ▸ Reverse: the part the cue plays (between its trims) is
-        written backwards to a new FLAC file, and the cue plays that file. The
-        original file is never changed; Ctrl+Z goes back. Fades, level, delay
-        stay; markers and the vamp are mirrored; Reverse again plays it forwards."""
+        written backwards to a new file, and the cue plays that file. It is FLAC,
+        or a 32-bit float WAV if the sound goes above full scale: FLAC can't hold
+        that, and the cue's level may bring it back down. The original file is
+        never changed; Ctrl+Z goes back. Fades, level, delay stay; markers and the
+        vamp are mirrored; Reverse again plays it forwards."""
         if self._edit_blocked() or cue is None or cue.kind != "audio":
             return False
         asset = self.media.audio.get(cue.path)
@@ -5853,21 +6015,22 @@ class MainWindow(QMainWindow):
             return False
         folder = self._reverse_folder()
         stem = Path(cue.path).stem
-        dest = folder / f"{stem}-reversed.flac"
+        ext, fmt, sub = (("wav", "WAV", "FLOAT") if asset.peak > 1.0 else ("flac", "FLAC", "PCM_24"))
+        dest = folder / f"{stem}-reversed.{ext}"
         n = 2
         while dest.exists():
-            dest = folder / f"{stem}-reversed-{n}.flac"
+            dest = folder / f"{stem}-reversed-{n}.{ext}"
             n += 1
         import numpy as np
         import soundfile as sf
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             with sf.SoundFile(str(dest), "w", asset.rate, asset.data.shape[1],
-                              format="FLAC", subtype="PCM_24") as f:
+                              format=fmt, subtype=sub) as f:
                 pos = e
                 while pos > s:                           # from the end, a block at a time
                     a = max(s, pos - REVERSE_BLOCK)
-                    f.write(np.clip(asset.data[a:pos][::-1], -1.0, 1.0))
+                    f.write(np.ascontiguousarray(asset.data[a:pos][::-1]))
                     pos = a
         except Exception as exc:                         # disk full, no permission…
             try:
@@ -7585,6 +7748,8 @@ class MainWindow(QMainWindow):
 
     def _tick(self):
         st = self._statuses()
+        self._check_screens()
+        self.video_box.refresh()
         if self.paused and not (self._paused_ids & set(st)):
             self._clear_pause()                       # everything it held has stopped
         self._run_playlists(st)
@@ -7635,6 +7800,8 @@ class MainWindow(QMainWindow):
                     item.setBackground(c, QBrush())
                     item.setForeground(c, QBrush())
                     item.setData(c, Qt.ItemDataRole.FontRole, None)
+                if cue.is_group:
+                    self._bold_group(item)                  # its name stays bold after it plays
         stopped = self._running - now_running
         self._running = now_running
         for cid in stopped:
@@ -8172,6 +8339,43 @@ class MainWindow(QMainWindow):
             f"Video: {'libmpv available' if self.video.available else 'not available (install libmpv)'}<br><br>"
             f"Python {sys.version.split()[0]}<br>"
             f"Start-up: {getattr(self, 'startup_report', '')}"))
+
+    def check_updates(self):
+        if self.updates is None:
+            self.updates = UpdateChecker(self)
+            self.updates.found.connect(self._update_answer)
+            self.updates.failed.connect(self._update_failed)
+        if self.updates.check():
+            self.flash("Checking for updates…", ms=15000)
+
+    def _show_going_on(self) -> bool:
+        """No window may open now: it would take the GO key and Esc."""
+        return bool(self.show_mode or self._running or self._pending
+                    or QApplication.activeModalWidget() is not None)
+
+    def _update_answer(self, latest: str):
+        newer = is_newer(latest, __version__)
+        title = f"Version {latest} is available." if newer else "No newer version."
+        if self._show_going_on():
+            self.flash(f"{title} You have {__version__}.", ms=15000)
+            return
+        self.flash(title)
+        box = QMessageBox(QMessageBox.Icon.Information, "Check for Updates", title, parent=self)
+        text = f"You have {__version__}. The newest release is {latest}."
+        page = None
+        if newer:
+            text += f"\n\n{how_to_update()}"
+            page = box.addButton("Open Releases Page", QMessageBox.ButtonRole.ActionRole)
+        box.setInformativeText(text)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Close))
+        box.exec()
+        if page is not None and box.clickedButton() is page:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
+
+    def _update_failed(self, why: str):
+        self.flash(f"Could not check for updates. {why}", error=True, ms=15000)
 
     # ------------------------------------------------------------ closing
 
