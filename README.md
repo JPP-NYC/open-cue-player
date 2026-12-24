@@ -53,6 +53,14 @@ Linux is the most tested; the Mac and Windows versions are new (see
 - Markers and the vamp are still set in the cue's own waveform: click the bar.
   Show Mode locks all of this, and Ctrl+Z takes it back.
 
+## Fixed in 0.18.7: the meter over the STANDBY box
+
+- The window could open narrower than its top row needs (GO … UNDO, the
+  NOW PLAYING and STANDBY boxes, the meter), and the meter was drawn over
+  the STANDBY box until the window was resized. It now opens wide enough,
+  with a little room to spare (never wider than the screen), and widens when
+  the meter does (a sound card with more outputs) or the text gets bigger.
+
 ## New in 0.18.5: Space plays and stops while editing, Reverse
 
 - **Space plays, Space stops** while editing: with "GO stays on the cue" on

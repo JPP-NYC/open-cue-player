@@ -3414,6 +3414,7 @@ class MainWindow(QMainWindow):
         self.autosave_timer.setInterval(1200)
         self.autosave_timer.timeout.connect(self.autosave)
         self.resize(1200, 820)
+        self._fit_width()                     # (the top row may need more than 1200 px)
         self._update_title()
         self._init_show_defaults()
         self.audio_seconds = 0.0
@@ -3430,6 +3431,7 @@ class MainWindow(QMainWindow):
             self._configure_video_audio()
             if hasattr(self, "meter"):
                 self.meter.set_channels(e.channels)
+                self._fit_width()
         return e
 
     def _start_audio(self):
@@ -3448,6 +3450,7 @@ class MainWindow(QMainWindow):
         self.audio_seconds = time.perf_counter() - t0
         self._configure_video_audio()
         self.meter.set_channels(self.engine.channels)
+        self._fit_width()                     # more outputs: a wider meter
         self._setup_audition()
         self._setup_control()
         self._update_banner()
@@ -3892,6 +3895,22 @@ class MainWindow(QMainWindow):
         self._restyle()
         self.flash(f"Look: {theme.name_of(look)}, text {pct} %")
 
+    def _fit_width(self) -> None:
+        """Make the window wide enough for its top row (GO … UNDO, NOW PLAYING and
+        STANDBY at their narrowest, the meter), with a little room to spare, never
+        wider than the screen. Without this the window could open narrower than
+        that row (1200 px asked, about 1260 needed), and the meter was drawn over
+        the STANDBY box until the window was resized. The meter widens once the
+        sound card's outputs are known, and bigger text widens the buttons."""
+        if self.isMaximized() or self.isFullScreen():
+            return
+        need = self.minimumSizeHint().width() + theme.px(160)
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            need = min(need, scr.availableGeometry().width())
+        if self.width() < need:
+            self.resize(need, self.height())
+
     def step_text(self, step: int):
         sizes = list(theme.TEXT_SIZES)
         i = sizes.index(theme.scale()) if theme.scale() in sizes else 0
@@ -3913,6 +3932,7 @@ class MainWindow(QMainWindow):
         self.stop_btn.restyle()
         self.pause_btn.restyle()
         self.undo_btn.restyle()
+        QTimer.singleShot(0, self._fit_width)    # bigger text: a wider top row
         cap = theme.font(-1, bold=True)
         cap.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 110)
         self.now_caption.setFont(cap)
