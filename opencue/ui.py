@@ -32,7 +32,7 @@ from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
 from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, Cue, Show, clean_markers, group_length,
-                           kind_for_path, new_row_id, parse_time, spans_clash,
+                           join_row, kind_for_path, new_row_id, parse_time, spans_clash,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
 from opencue.timeline import MIN_KEEP, GroupTimeline, Lane, TimelineZoom
@@ -4276,7 +4276,9 @@ class MainWindow(QMainWindow):
         """A lane was dragged onto another row of its group's timeline: it shares
         the row of the cue `other_id`, or (other_id "") gets a row of its own at
         the bottom. In the cue list it moves next to its new row-mates, in time
-        order, so the list reads like the timeline. Playing doesn't change."""
+        order, so the list reads like the timeline (row-mates listed out of time
+        order, after a delay was typed in, are put right too). See
+        join_row. Playing doesn't change."""
         child = self.show_.find(cue_id)
         g = self.show_.parent_of(cue_id)
         if child is None or g is None or g.is_playlist or self._edit_blocked():
@@ -4285,22 +4287,21 @@ class MainWindow(QMainWindow):
         other = self.show_.find(other_id) if other_id else None
         if other_id and (other is None or other is child or self.show_.parent_of(other_id) is not g):
             return
-        g.children.remove(child)
         if other is not None:
             if not other.row_id:
                 other.row_id = new_row_id()
             child.row_id = other.row_id
-            mates = self._row_mates(g, child)
-            later = next((c for c in mates if c.delay > child.delay), None)
-            row = g.children.index(later) if later is not None else g.children.index(mates[-1]) + 1
-            g.children.insert(row, child)
+            g.children[:] = join_row(g.children, child)
             msg = f"{what} now shares a row with cue {other.number}." if other.number else \
                 f"{what} now shares a row."
         else:
             child.row_id = ""
+            g.children.remove(child)
             g.children.append(child)
             msg = f"{what} has a row of its own."
         self._move_item(g, child)
+        for c in g.children:                              # and any that were put in time order
+            self._move_item(g, c)                         # (from the top: those above are in place)
         self.flash(msg)
         self._cue_edited(child, False)
 
@@ -4318,7 +4319,7 @@ class MainWindow(QMainWindow):
         """Put a cue's row in the list where it now is among its group's cues."""
         parent = self.items.get(g.id)
         item = self.items.get(child.id)
-        if parent is None or item is None:
+        if parent is None or item is None or parent.indexOfChild(item) == g.children.index(child):
             return
         current = self.tree.currentItem() is item
         picked = item.isSelected()

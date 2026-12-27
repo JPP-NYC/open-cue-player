@@ -9,6 +9,7 @@ saved with the show; playlists keep one row per cue.
 
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -28,7 +29,7 @@ from PySide6.QtTest import QTest                      # noqa: E402
 from PySide6.QtWidgets import QApplication            # noqa: E402
 
 from opencue.app import dark_palette                  # noqa: E402
-from opencue.model import Cue, Show, spans_clash      # noqa: E402
+from opencue.model import Cue, Show, join_row, spans_clash      # noqa: E402
 from opencue.timeline import GroupTimeline, Lane      # noqa: E402
 from opencue.ui import KeyFilter, MainWindow, Settings  # noqa: E402
 
@@ -70,6 +71,45 @@ def layout_alone():
     print("ok  layout: shared rows in time order, overlaps one row down, own rows, playlists")
 
 
+def joining_a_row():
+    """join_row on many made-up groups: which cue a number stands for never changes,
+    the row is in time order, and without twins nobody else changes places."""
+    def cue(name, delay, row, number=""):
+        return Cue(kind="audio", name=name, delay=delay, row_id=row, number=number)
+
+    # Aikido's case: the row's cue 5 has a twin on another row. Both can be right.
+    a, other, b, c, m = (cue("a", 30, "r", "5"), cue("other", 0, "", "5"), cue("b", 20, "r"),
+                         cue("c", 0, "r"), cue("m", 10, "r"))
+    assert [x.name for x in join_row([a, other, b, c, m], m)] == ["c", "m", "b", "a", "other"]
+
+    rnd = random.Random(37)
+    for _ in range(3000):
+        n = rnd.randint(2, 8)
+        numbers = rnd.choice((None, "12", "1234", "pair"))   # None: every number once
+        cues = [cue(str(k), rnd.randint(0, 5), rnd.choice(("r", "r", "s", "")),
+                    rnd.choice(numbers) if numbers in ("12", "1234") else f"n{k}") for k in range(n)]
+        child = rnd.choice(cues)
+        child.row_id = "r"
+        if sum(x.row_id == "r" for x in cues) < 2:
+            continue
+        if numbers == "pair":                             # just two twins, on different rows
+            x, y = rnd.sample(cues, 2)
+            if x.row_id and x.row_id == y.row_id:
+                continue
+            x.number = y.number = "5"
+        new = join_row(cues, child)
+        assert sorted(x.name for x in new) == sorted(x.name for x in cues)
+        for num in {x.number for x in cues}:
+            assert [x.name for x in new if x.number == num] == [x.name for x in cues if x.number == num]
+        if numbers in (None, "pair"):
+            row = [x.delay for x in new if x.row_id == "r"]
+            assert row == sorted(row), row
+            assert [x.name for x in new if x.row_id == "s"] == [x.name for x in cues if x.row_id == "s"]
+        if numbers is None:
+            assert [x.name for x in new if x.row_id != "r"] == [x.name for x in cues if x.row_id != "r"]
+    print("ok  joining a row: time order, and a number used twice still stands for the same cue")
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("OpenCuePlayer")
@@ -77,6 +117,7 @@ def main():
     app.setStyle("Fusion")
     dark_palette(app)
     layout_alone()
+    joining_a_row()
 
     def wait(seconds, until=None):
         end = time.monotonic() + seconds
@@ -220,6 +261,68 @@ def main():
     assert c2.row_id == "" and w.show_.find(g.id).children[-1].id == l2.id, \
         [c.number for c in w.show_.find(g.id).children]
     print("ok  Undo takes a row change back")
+
+    # ------------------------------------------------------------ onto a row whose list order is off
+    # Typed-in delays don't move a cue in the list, so a row's cues can be listed
+    # out of time order. A cue that joins the row puts the row in time order.
+    def listed():
+        item = w.items[g2.id]
+        return [item.child(k).data(0, Qt.ItemDataRole.UserRole) for k in range(item.childCount())]
+
+    for delays, joins_at in (((0, 30, 20), 10),      # the first later cue in the list isn't the next in time
+                             ((20, 30, 0), 10),      # the one before it in time is listed last
+                             ((30, 20, 0), 40)):     # after all of them
+        before = {c.id for c in w.show_.cues}
+        w.add_files([l1.path] * 5, None, len(w.show_.cues))
+        five = [c for c in w.show_.cues if c.id not in before]
+        assert wait(15, lambda: all(w.media.state(c) == "ready" for c in five))
+        w.tree.clearSelection()
+        for c in five:
+            w.items[c.id].setSelected(True)
+        g2 = w.group_selected()
+        a, other, b, c, mover = g2.children            # `other` is on a row of its own, among them
+        for cue, delay in zip((a, b, c, mover), (*delays, joins_at)):
+            cue.delay = float(delay)
+        a.row_id = b.row_id = c.row_id = "shared"
+        w.move_lane_to_row(mover.id, a.id)
+        wait(0.2)
+        row = [x for x in g2.children if x.row_id == "shared"]
+        assert mover in row and [x.delay for x in row] == sorted(x.delay for x in row), \
+            (delays, joins_at, [x.delay for x in row])
+        assert g2.children.index(other) in (1, 2) and len(g2.children) == 5
+        assert listed() == [x.id for x in g2.children], (delays, joins_at)
+        w.select_cue(g2.id)
+        wait(0.3)
+        assert [x.id for x in row] in row_ids(), (row_ids(), [x.id for x in row])
+    print("ok  joining a row whose cues were listed out of time order puts them in time order")
+
+    # Two cues with the same number: Stop, Fade, Go to… use the first one in the
+    # list, so joining a row must not change which one that is.
+    for k, who in enumerate(("row-mates", "a cue on another row", "the dragged cue")):
+        before = {c.id for c in w.show_.cues}
+        w.add_files([l1.path] * 5, None, len(w.show_.cues))
+        five = [c for c in w.show_.cues if c.id not in before]
+        assert wait(15, lambda: all(w.media.state(c) == "ready" for c in five))
+        w.tree.clearSelection()
+        for c in five:
+            w.items[c.id].setSelected(True)
+        g2 = w.group_selected()
+        a, other, b, c, mover = g2.children
+        for cue, delay in zip((a, b, c, mover), (30.0, 20.0, 0.0, 10.0)):
+            cue.delay = delay
+        a.row_id = b.row_id = c.row_id = "shared"
+        a.number, twin = f"Dup{k}", {"row-mates": b, "a cue on another row": other, "the dragged cue": mover}[who]
+        twin.number = f" dup{k} "                        # numbers match without case or spaces
+        assert w.show_.find_number(f"dup{k}") is a
+        w.move_lane_to_row(mover.id, c.id)
+        wait(0.2)
+        assert mover.row_id == "shared" and w.show_.find_number(f"dup{k}") is a, who
+        # the row is in time order; only twins on that same row can be in the way of it
+        rest = [x.delay for x in g2.children if x.row_id == "shared"
+                and (twin is other or x not in (a, twin))]
+        assert rest == sorted(rest), (who, rest)
+        assert len(g2.children) == 5 and listed() == [x.id for x in g2.children], who
+    print("ok  joining a row never changes which cue a number used twice stands for")
 
     # ------------------------------------------------------------ right-click: a row of its own
     g = w.show_.find(g.id)

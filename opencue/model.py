@@ -49,6 +49,42 @@ def new_row_id() -> str:
 CLASH_SLACK = 0.002                # s: overlaps this small don't count (times are kept in ms)
 
 
+def join_row(cues: list, child) -> list:
+    """The cues of a group in their new list order, now that `child` (one of them)
+    has the row_id of the row it joins: next to its row-mates, and the whole row in
+    time order. Cues with the same number keep their order in the list, because
+    Stop, Fade, Go to… use the first one; where that and the time order can't both
+    be had, the number wins. Otherwise the other cues stay in the order they were."""
+    was = {c.id: k for k, c in enumerate(cues)}
+
+    def twins(a, b) -> bool:
+        n = a.number.strip().lower()
+        return bool(n) and n == b.number.strip().lower()
+
+    row = sorted((c for c in cues if c.row_id == child.row_id), key=lambda c: (c.delay, c is child))
+    for c in list(row):                                   # twins on the row itself
+        places = [k for k, o in enumerate(row) if twins(o, c)]
+        for k, o in zip(places, sorted((row[k] for k in places), key=lambda o: was[o.id])):
+            row[k] = o
+    left = [c for c in cues if c is not child]
+    places = [k for k, c in enumerate(left) if c.row_id == child.row_id]
+    k = next(k for k, c in enumerate(row) if c is child)
+    left.insert(places[k] if k < len(places) else places[-1] + 1, child)
+    places = [k for k, c in enumerate(left) if c.row_id == child.row_id]
+    for k, c in zip(places, row):
+        left[k] = c
+    # Twins on different rows: a cue waits for the twin that was above it, and for
+    # those before it on its own row. (With no twins this changes nothing.)
+    out = []
+    while left:
+        free = [c for c in left if not any(twins(o, c) and was[o.id] < was[c.id] for o in left)]
+        pick = next((c for c in free if not (c.row_id and any(
+            o.row_id == c.row_id for o in left[:left.index(c)]))), free[0])
+        left.remove(pick)
+        out.append(pick)
+    return out
+
+
 def spans_clash(a0: float, a1: float, b0: float, b1: float) -> bool:
     """Do two stretches of time [a0, a1] and [b0, b1] overlap? Touching ends don't.
     A moment (a0 == a1) clashes with a clip it falls inside of, and with the same moment."""
