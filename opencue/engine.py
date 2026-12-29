@@ -79,6 +79,19 @@ def fade_curve(x: np.ndarray) -> np.ndarray:
     return x * x
 
 
+def envelope(volume, rate: int):
+    """A volume line [(seconds in the file, gain)] as numpy arrays for np.interp:
+    (frames, gains), or (None, None) when it changes nothing (no points, or all at
+    full level). np.interp holds the first and last gains beyond the ends."""
+    if not volume:
+        return None, None
+    pts = sorted((float(t), max(0.0, min(1.0, float(g)))) for t, g in volume)
+    if all(g >= 1.0 for _t, g in pts):
+        return None, None
+    return (np.array([t * rate for t, _g in pts], dtype=np.float64),
+            np.array([g for _t, g in pts], dtype=np.float64))
+
+
 def shaped(x: np.ndarray, shape: str) -> np.ndarray:
     """A cue's own fade in / out shape (Cue.fade_shape), 0..1 in -> 0..1 out."""
     if shape == "linear":
@@ -127,11 +140,11 @@ class Voice:
                  "ramp_from", "ramp_to", "ramp_left", "ramp_total",
                  "stop_left", "stop_total", "done",
                  "pause_x", "pause_step", "held", "shape", "loop_a", "loop_b",
-                 "parked", "park_was_paused")
+                 "parked", "park_was_paused", "env_f", "env_g")
 
     def __init__(self, cue_id, asset: AudioAsset, start_s, end_s,
                  level_db, fade_in_s, fade_out_s, outs=(0, 1), from_s=None,
-                 delay_s=0.0, shape="smooth", vamp=None):
+                 delay_s=0.0, shape="smooth", vamp=None, volume=None):
         r = asset.rate
         self.serial = next(_serial)
         self.cue_id = cue_id
@@ -169,6 +182,8 @@ class Voice:
         self.parked = None           # UNDO: stopped, but kept (silent, in place) for this token
         self.park_was_paused = False
         self.loop_a = self.loop_b = -1   # vamp: from loop_b back to loop_a, until devamp()
+        self.env_f = self.env_g = None   # volume line: point frames and gains (see envelope())
+        self.set_volume(volume)
         if vamp is not None:
             a = max(self.start, int(vamp[0] * r))
             b = min(self.end - 1, int(vamp[1] * r))
@@ -180,6 +195,10 @@ class Voice:
     @property
     def vamping(self) -> bool:
         return self.loop_b > 0
+
+    def set_volume(self, volume) -> None:
+        """The cue's volume line (Cue.volume_points): [(seconds in the file, gain)]."""
+        self.env_f, self.env_g = envelope(volume, self.asset.rate)
 
     def devamp(self) -> None:
         """Stop looping: at the end of this pass it plays on to its end."""
@@ -308,6 +327,10 @@ class Voice:
             g = None
 
         idx = None
+        env_f, env_g = self.env_f, self.env_g     # (read once: set_volume may swap them)
+        if env_f is not None:                     # the volume line, by place in the file
+            idx = np.arange(p0, p0 + m, dtype=np.float64)
+            g = np.interp(idx, env_f, env_g) * (self.level if g is None else g)
         if self.fade_in and p0 < self.start + self.fade_in:
             idx = np.arange(p0, p0 + m, dtype=np.float64)
             ramp = shaped(np.clip((idx - self.start) / self.fade_in, 0.0, 1.0), self.shape)
@@ -502,10 +525,11 @@ class AudioEngine:
     def play(self, cue_id: str, asset: AudioAsset, start: float, end: float | None,
              level_db: float, fade_in: float, fade_out: float,
              outs=(0, 1), from_pos: float | None = None, delay: float = 0.0,
-             restart: bool = True, shape: str = "smooth", vamp=None) -> bool:
+             restart: bool = True, shape: str = "smooth", vamp=None, volume=None) -> bool:
         """Start a cue (after `delay` seconds, timed to the sample).
         Returns False if its outputs don't exist on this device (it then
-        plays on outputs 1+2 instead)."""
+        plays on outputs 1+2 instead). `volume`: the cue's volume line,
+        [(seconds in the file, gain)] (see envelope())."""
         if asset.rate != self.rate:
             raise ValueError("asset decoded at a different sample rate")
         ok = all(o < self.channels for o in outs)
@@ -514,7 +538,8 @@ class AudioEngine:
         first = from_pos if from_pos is not None and from_pos > start else start
         asset.pretouch(int(first * asset.rate))
         voice = Voice(cue_id, asset, start, end, level_db, fade_in, fade_out,
-                      outs=outs, from_s=from_pos, delay_s=delay, shape=shape, vamp=vamp)
+                      outs=outs, from_s=from_pos, delay_s=delay, shape=shape, vamp=vamp,
+                      volume=volume)
         self.last_serial = voice.serial
         if restart:   # GO on a playing cue: quick fade of the old one
             self._cmds.put(("stop", cue_id, int(0.03 * self.rate)))
@@ -535,6 +560,10 @@ class AudioEngine:
 
     def set_level(self, cue_id: str, level_db: float) -> None:
         self._cmds.put(("level", cue_id, db_to_gain(level_db)))
+
+    def set_volume(self, cue_id: str, volume) -> None:
+        """A playing cue's volume line was edited: it follows the new one at once."""
+        self._cmds.put(("volume", cue_id, envelope(volume, self.rate)))
 
     def pause_all(self, fade: float = 0.0) -> None:
         """Pause: everything playing (or waiting out a delay) fades out and holds
@@ -641,6 +670,10 @@ class AudioEngine:
                 for v in voices:
                     if v.serial < cmd[1]:
                         stop(v, cmd[2])
+            elif op == "volume":
+                for v in voices:
+                    if v.cue_id == cmd[1]:
+                        v.env_f, v.env_g = cmd[2]
             elif op == "level":
                 for v in voices:
                     if v.cue_id == cmd[1]:

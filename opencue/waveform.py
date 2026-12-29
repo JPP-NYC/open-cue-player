@@ -13,16 +13,20 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from opencue import theme
+from opencue.model import VOLUME_FLOOR, gain_db, volume_at, volume_gain
 
 MIN_LEN = 0.05      # shortest allowed cue, seconds
 HIT = 8             # pixels, how close the mouse must be to grab a handle
 MIN_VIEW = 0.2      # zoomed all the way in: this many seconds across the waveform
 RAW_LIMIT = 1_500_000   # zoomed in to fewer samples than this: draw from the samples themselves
 HANDLE_HALF = 6     # pixels the trim triangles and fade squares reach past their line
+POINT_R = 4.5       # pixels: radius of a volume point's dot
+LINE_HIT = 6        # pixels: how close a double-click must be to the volume line to add a point
+POINT_GAP = 0.01    # seconds: closest two volume points can be
 
 # Colors come from the look (theme.py): wave, wave_off, trim (yellow handles), fade_line,
 # playhead (red), cursor (the green point), ruler, marker (pink, apart from the trims).
@@ -85,7 +89,10 @@ class WaveformView(QWidget):
     playFrom = Signal(float)        # double click: play from here
     markersChanged = Signal(list)   # a marker was dragged: all markers [{"t", "name"}]
     markerEdit = Signal(int)        # double-click on a marker: edit its time / name
-    menuRequested = Signal(float, int, QPoint)   # right-click: time, marker index (-1), where
+    menuRequested = Signal(float, int, int, QPoint)   # right-click: time, marker index (-1),
+                                                      # volume point index (-1), where
+    volumeChanged = Signal(list)    # a volume point added or dragged: all points [{"t", "db"}]
+    pointEdit = Signal(int)         # double-click on a volume point: type its time / level
     viewChanged = Signal(float, float)   # zoom / scroll: the seconds shown, first and last
 
     def __init__(self, parent=None):
@@ -115,6 +122,12 @@ class WaveformView(QWidget):
         self.cursor: float | None = None      # listening point
         self.markers: list[dict] = []         # [{"t": seconds in the file, "name": ""}]
         self.vamp: tuple | None = None        # (from, to): the vamp loop, drawn as a band
+        self.points: list[dict] = []          # volume points [{"t": seconds in the file, "db"}]
+        self.points_on = False                # the cue can have volume points (audio cues)
+        self._hover_point = -1                # the volume point under the mouse (its dB shown)
+        self._hover_seg = -1                  # the stretch of line from point i to i + 1 under it
+        self._grab: tuple | None = None       # dragging a volume point: (press pos, t, gain);
+                                              # a stretch of line: (press pos, gain i, gain i + 1)
         self.message = "Select an audio cue to see its waveform"
         self._drag: str | None = None
         self._press: QPointF | None = None
@@ -126,7 +139,11 @@ class WaveformView(QWidget):
                         "double-click it to name it. Right-click to add or delete markers (M adds one).\n"
                         "Drag the bright part (between the yellow markers) to slide it along the file:\n"
                         "same length, same fades. Ctrl+wheel zooms; Shift+wheel (or the wheel) moves\n"
-                        "along when zoomed in.")
+                        "along when zoomed in.\n"
+                        "Audio: double-click the white line (or right-click) to add a volume point; drag\n"
+                        "a point up or down for its level, left or right to move it (Shift: fine steps).\n"
+                        "Drag the line between two points to move both up or down together (a region).\n"
+                        "Double-click a point to type its level; right-click it to delete it.")
 
     # ------------------------------------------------------------ data in
 
@@ -138,6 +155,7 @@ class WaveformView(QWidget):
         self.duration = 0.0
         self.message = message
         self.play_pos = None
+        self._hover_point = self._hover_seg = -1
         self._reset_view()
         self.update()
 
@@ -274,6 +292,18 @@ class WaveformView(QWidget):
         self.markers = [dict(m) for m in markers]
         self.update()
 
+    def set_volume_points(self, points: list, enabled: bool = True) -> None:
+        """The cue's volume points (audio cues; `enabled` False: none, nothing to add)."""
+        if self._drag and self._drag.startswith("p:"):
+            return                          # don't fight the mouse
+        self.points_on = bool(enabled)
+        self.points = [dict(p) for p in points] if enabled else []
+        if not 0 <= self._hover_point < len(self.points):
+            self._hover_point = -1
+        if not 0 <= self._hover_seg < len(self.points) - 1:
+            self._hover_seg = -1
+        self.update()
+
     def marker_numbers(self) -> dict[int, int]:
         """Index in self.markers -> its number on screen (1 = earliest)."""
         order = sorted(range(len(self.markers)), key=lambda i: self.markers[i]["t"])
@@ -319,11 +349,63 @@ class WaveformView(QWidget):
             return 0.0
         return min(self.duration, max(0.0, v0 + (x - a.left()) / a.width() * (v1 - v0)))
 
+    def _vol_top(self) -> float:
+        """Where the volume line is at the cue's full level (0 dB)."""
+        return self._area().top() + 4
+
+    def _vy(self, gain: float) -> float:
+        """The height of a gain (0 = silent, at the bottom; 1 = the cue's level, at the top)."""
+        top, bottom = self._vol_top(), self._area().bottom()
+        return bottom - (bottom - top) * max(0.0, min(1.0, gain))
+
+    def _vgain(self, y: float) -> float:
+        top, bottom = self._vol_top(), self._area().bottom()
+        return max(0.0, min(1.0, (bottom - y) / max(1.0, bottom - top)))
+
+    def env(self, t: float) -> float:
+        """The volume line's gain at `t` seconds in the file (1.0 with no points)."""
+        return volume_at(self.points, t)
+
+    def point_pos(self, i: int) -> QPointF:
+        p = self.points[i]
+        return QPointF(self._x(p["t"]), self._vy(volume_gain(p["db"])))
+
+    def point_at(self, pos: QPointF) -> int:
+        """The volume point under the mouse (the nearest within reach), or -1."""
+        best, dist = -1, (HIT + 1) ** 2
+        for i in range(len(self.points)):
+            c = self.point_pos(i)
+            d = (pos.x() - c.x()) ** 2 + (pos.y() - c.y()) ** 2
+            if d < dist:
+                best, dist = i, d
+        return best
+
+    def segment_at(self, pos: QPointF) -> int:
+        """On the volume line between points i and i + 1 (not on a point): i, else -1.
+        Dragging it moves both points up or down together."""
+        if not self.points_on or self.locked or len(self.points) < 2:
+            return -1
+        t = self._t(pos.x())
+        for i in range(len(self.points) - 1):
+            if self.points[i]["t"] < t < self.points[i + 1]["t"]:
+                return i if abs(pos.y() - self._vy(self.env(t))) <= LINE_HIT else -1
+        return -1
+
+    def on_line(self, pos: QPointF) -> bool:
+        """On the volume line, between the trims: where a double-click adds a point."""
+        if not self.points_on or not self.loaded or self.locked or not self.duration:
+            return False
+        t = self._t(pos.x())
+        if not self.start <= t <= self.end:
+            return False
+        return abs(pos.y() - self._vy(self.env(t))) <= LINE_HIT
+
     def _handles(self) -> dict[str, QPointF]:
         a = self._area()
-        return {
-            "fade_in": QPointF(self._x(self.start + self.fade_in), a.top() + 4),
-            "fade_out": QPointF(self._x(self.end - self.fade_out), a.top() + 4),
+        t_in, t_out = self.start + self.fade_in, self.end - self.fade_out
+        return {                            # the fade squares sit on the volume line
+            "fade_in": QPointF(self._x(t_in), self._vy(self.env(t_in))),
+            "fade_out": QPointF(self._x(t_out), self._vy(self.env(t_out))),
             "start": QPointF(self._x(self.start), a.bottom()),
             "end": QPointF(self._x(self.end), a.bottom()),
         }
@@ -342,11 +424,17 @@ class WaveformView(QWidget):
             return "fade_in" if pos.x() <= h["fade_in"].x() else "fade_out"
         if near:
             return near[0]
+        i = self.point_at(pos)
+        if i >= 0:
+            return f"p:{i}"
         best, dist = None, HIT + 1
         for name in ("start", "end"):                      # whole marker line
             d = abs(pos.x() - h[name].x())
             if d < dist:
                 best, dist = name, d
+        seg = self.segment_at(pos)
+        if seg >= 0 and best is None:                      # the line between two points
+            return f"s:{seg}"
         m = self.marker_at(pos.x())
         if m >= 0:
             dm = abs(pos.x() - self._x(self.markers[m]["t"]))
@@ -363,6 +451,15 @@ class WaveformView(QWidget):
             self._press = None if self._drag else e.position()
             if self._drag and self._drag.startswith("m:"):
                 self._press = e.position()          # a click (no move) listens from the marker
+            self._grab = None
+            if self._drag and self._drag.startswith("p:"):
+                p = self.points[int(self._drag[2:])]
+                self._grab = (e.position(), p["t"], volume_gain(p["db"]))
+            elif self._drag and self._drag.startswith("s:"):
+                i = int(self._drag[2:])
+                self._press = e.position()          # a click (no move) still sets the green point
+                self._grab = (e.position(), volume_gain(self.points[i]["db"]),
+                              volume_gain(self.points[i + 1]["db"]))
             self._slide = None
             if (not self._drag and self.loaded and not self.locked and self.duration
                     and self._x(self.start) < e.position().x() < self._x(self.end)
@@ -371,6 +468,17 @@ class WaveformView(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if e.button() != Qt.LeftButton or not self.loaded:
+            return
+        i = self.point_at(e.position()) if not self.locked else -1
+        if i >= 0:
+            self._drag = None
+            self.pointEdit.emit(i)
+            return
+        hit = self._hit(e.position())
+        if self.on_line(e.position()) and (hit is None or hit.startswith("s:")):
+            self._drag = None
+            self._press = None
+            self.add_point(self._t(e.position().x()))
             return
         m = self.marker_at(e.position().x())
         if m >= 0 and not self.locked:
@@ -388,7 +496,25 @@ class WaveformView(QWidget):
         if not self.loaded or not self.duration:
             return
         x = e.pos().x()
-        self.menuRequested.emit(round(self._t(x), 3), self.marker_at(x), e.globalPos())
+        pt = self.point_at(QPointF(e.pos())) if self.points_on else -1
+        self.menuRequested.emit(round(self._t(x), 3), self.marker_at(x) if pt < 0 else -1, pt,
+                                e.globalPos())
+
+    def add_point(self, t: float) -> int:
+        """A new volume point at `t`, on the line where it is now (it changes nothing
+        until it's dragged). Returns its index, or -1 (no room: too close to another)."""
+        if not self.points_on or not self.duration:
+            return -1
+        t = round(min(max(0.0, t), self.duration), 3)
+        if any(abs(p["t"] - t) < POINT_GAP for p in self.points):
+            return -1
+        self.points.append({"t": t, "db": gain_db(self.env(t))})
+        self.points.sort(key=lambda p: p["t"])
+        i = next(k for k, p in enumerate(self.points) if p["t"] == t)
+        self._hover_point = i
+        self.update()
+        self.volumeChanged.emit([dict(p) for p in self.points])
+        return i
 
     def mouseMoveEvent(self, e):
         pos = e.position()
@@ -409,9 +535,25 @@ class WaveformView(QWidget):
             return
         if not self._drag:
             hit = self._hit(pos)
-            self.setCursor(Qt.SizeHorCursor if hit else
+            hover = int(hit[2:]) if hit and hit.startswith("p:") else -1
+            seg = int(hit[2:]) if hit and hit.startswith("s:") else -1
+            if (hover, seg) != (self._hover_point, self._hover_seg):
+                self._hover_point, self._hover_seg = hover, seg
+                self.update()
+            self.setCursor(Qt.SizeAllCursor if hover >= 0 else Qt.SizeVerCursor if seg >= 0 else
+                           Qt.SizeHorCursor if hit else
                            Qt.PointingHandCursor if self.loaded and self.marker_at(pos.x()) >= 0
                            else Qt.ArrowCursor)
+            return
+        if self._drag.startswith("p:"):
+            self._drag_point(int(self._drag[2:]), pos, bool(e.modifiers() & Qt.ShiftModifier))
+            return
+        if self._drag.startswith("s:"):
+            if self._press is not None and abs(pos.y() - self._press.y()) < 3 \
+                    and abs(pos.x() - self._press.x()) < 4:
+                return                              # not moved yet: maybe just a click
+            self._press = None
+            self._drag_segment(int(self._drag[2:]), pos, bool(e.modifiers() & Qt.ShiftModifier))
             return
         t = self._t(pos.x())
         if self._drag.startswith("m:"):
@@ -440,6 +582,66 @@ class WaveformView(QWidget):
         self.update()
         self.trimsChanged.emit(self.start, self.end, self.fade_in, self.fade_out)
 
+    def _drag_point(self, i: int, pos: QPointF, fine: bool) -> None:
+        """Move volume point i: left / right in time (never past its neighbors), up /
+        down in level (top = the cue's level, bottom = silent). Shift: a tenth as far."""
+        if self._grab is None or not 0 <= i < len(self.points):
+            return
+        p0, t0, g0 = self._grab
+        t, g = self._t(pos.x()), self._vgain(pos.y())
+        if fine:
+            t, g = t0 + (t - t0) * 0.1, g0 + (g - g0) * 0.1
+        lo = self.points[i - 1]["t"] + POINT_GAP if i > 0 else 0.0
+        hi = self.points[i + 1]["t"] - POINT_GAP if i + 1 < len(self.points) else self.duration
+        new = {"t": round(min(max(t, lo), hi), 3), "db": gain_db(max(0.0, min(1.0, g)))}
+        self._hover_point = i
+        if new != self.points[i]:
+            self.points[i] = new
+            self.update()
+            self.volumeChanged.emit([dict(p) for p in self.points])
+
+    def _drag_segment(self, i: int, pos: QPointF, fine: bool) -> None:
+        """Move points i and i + 1 up or down together, by the same amount (the ramps on
+        either side follow): a region's volume. Shift: a tenth as far."""
+        if self._grab is None or not 0 <= i < len(self.points) - 1:
+            return
+        p0, g0, g1 = self._grab
+        d = self._vgain(pos.y()) - self._vgain(p0.y())
+        if fine:
+            d *= 0.1
+        d = max(-min(g0, g1), min(1.0 - max(g0, g1), d))      # both stay between silent and 0 dB
+        a = dict(self.points[i], db=gain_db(g0 + d))
+        b = dict(self.points[i + 1], db=gain_db(g1 + d))
+        self._hover_seg = i
+        if (a, b) != (self.points[i], self.points[i + 1]):
+            self.points[i], self.points[i + 1] = a, b
+            self.update()
+            self.volumeChanged.emit([dict(p) for p in self.points])
+
+    def add_region(self, a: float, d: float, ramp: float) -> bool:
+        """Four volume points for a region from a to d, as in Mixbus: one at each end and
+        one `ramp` seconds inside each end, all on the line where it is now (nothing
+        changes until the line between the middle two is dragged). False: no room."""
+        if not self.points_on or not self.duration:
+            return False
+        a, d = round(max(0.0, a), 3), round(min(self.duration, d), 3)
+        ramp = min(ramp, (d - a) / 3)
+        if ramp < POINT_GAP or any(a - POINT_GAP < p["t"] < d + POINT_GAP for p in self.points):
+            return False
+        ts = [a, round(a + ramp, 3), round(d - ramp, 3), d]
+        self.points += [{"t": t, "db": gain_db(self.env(t))} for t in ts]
+        self.points.sort(key=lambda p: p["t"])
+        self._hover_seg = next(k for k, p in enumerate(self.points) if p["t"] == ts[1])
+        self.update()
+        self.volumeChanged.emit([dict(p) for p in self.points])
+        return True
+
+    def leaveEvent(self, e):
+        if (self._hover_point >= 0 or self._hover_seg >= 0) and not self._drag:
+            self._hover_point = self._hover_seg = -1
+            self.update()
+        super().leaveEvent(e)
+
     def mouseReleaseEvent(self, e):
         dragged_marker = bool(self._drag and self._drag.startswith("m:") and self._marker_moved)
         if (self._press is not None and self.loaded and not dragged_marker and
@@ -453,6 +655,7 @@ class WaveformView(QWidget):
         self._drag = None
         self._press = None
         self._slide = None
+        self._grab = None
         self._marker_moved = False
         if dragged_marker:
             self.markers.sort(key=lambda m: m["t"])
@@ -517,24 +720,15 @@ class WaveformView(QWidget):
         p.fillRect(QRectF(a.left(), a.top(), xs - a.left(), a.height()), dim)
         p.fillRect(QRectF(xe, a.top(), a.right() - xe, a.height()), dim)
 
-        # fade envelope
-        top, bottom = a.top() + 4, a.bottom()
-        xs, xe = self._x(self.start), self._x(self.end)
-        xfi, xfo = self._x(self.start + self.fade_in), self._x(self.end - self.fade_out)
-        env = QPainterPath(QPointF(xs, bottom if self.fade_in > 0 else top))
-        if self.fade_in > 0:
-            for k in range(1, 21):
-                u = k / 20
-                env.lineTo(xs + (xfi - xs) * u, bottom - (bottom - top) * u * u)
-        env.lineTo(xfo, top)
-        if self.fade_out > 0:
-            for k in range(1, 21):
-                u = 1 - k / 20
-                env.lineTo(xfo + (xe - xfo) * (k / 20), bottom - (bottom - top) * u * u)
-        else:
-            env.lineTo(xe, top)
+        # the volume line: what's heard (fades × volume points); where the volume
+        # points' own line differs (inside the fades, outside the trims) it shows faintly
+        if self.points:
+            faint = QColor(theme.col("fade_line"))
+            faint.setAlpha(110)
+            p.setPen(QPen(faint, 1.0, Qt.DashLine))
+            p.drawLines(self._line(v0, v1, fades=False))
         p.setPen(QPen(theme.col("fade_line"), 1.5))
-        p.drawPath(env)
+        p.drawLines(self._line(self.start, self.end, fades=True))
 
         # markers and handles
         h = self._handles()
@@ -551,6 +745,7 @@ class WaveformView(QWidget):
         for name in ("fade_in", "fade_out"):
             c = h[name]
             p.drawRect(QRectF(c.x() - 5, c.y() - 5, 10, 10))
+        self._paint_points(p, a, f)
 
         vamp = self.vamp
         if vamp is not None:                 # the vamp loop: a band with ⟲ at its top
@@ -583,6 +778,106 @@ class WaveformView(QWidget):
             p.setPen(QPen(theme.col("playhead"), 2))
             p.drawLine(QPointF(x, a.top() - 4), QPointF(x, a.bottom()))
         p.restore()
+
+    def _gains(self, ts: np.ndarray, fades: bool) -> np.ndarray:
+        """The volume line's gain at the times `ts` (fades: times the fade in / out,
+        drawn as before, u²). Same line as env() / model.volume_at, all at once."""
+        if self.points:
+            g = np.interp(ts, [p["t"] for p in self.points],
+                          [volume_gain(p["db"]) for p in self.points])
+        else:
+            g = np.ones_like(ts)
+        if fades:
+            if self.fade_in > 0:
+                u = np.clip((ts - self.start) / self.fade_in, 0.0, 1.0)
+                g = g * u * u
+            if self.fade_out > 0:
+                u = np.clip((self.end - ts) / self.fade_out, 0.0, 1.0)
+                g = g * u * u
+        return g
+
+    def _line(self, t0: float, t1: float, fades: bool) -> list[QLineF]:
+        """The volume line from t0 to t1 (clipped to what's in view), as segments (drawn
+        one by one: much quicker than one joined path). It's straight between volume
+        points, so only the fades get small steps."""
+        v0, v1 = self._view()
+        a, b = max(t0, v0 - 1e-6), min(t1, v1 + 1e-6)
+        if b < a:
+            return []
+        parts = [np.array([a, b] + [pt["t"] for pt in self.points if a < pt["t"] < b], dtype=float)]
+        if fades:
+            for f0, f1 in ((self.start, self.start + self.fade_in),
+                           (self.end - self.fade_out, self.end)):
+                lo, hi = max(a, f0), min(b, f1)
+                if hi > lo:
+                    steps = int(min(64, max(8, (self._x(hi) - self._x(lo)) / 4)))
+                    parts.append(np.linspace(lo, hi, steps + 1))
+        ts = np.unique(np.concatenate(parts))
+        g = np.clip(self._gains(ts, fades), 0.0, 1.0)
+        area = self._area()
+        top, bottom = self._vol_top(), area.bottom()
+        span = (v1 - v0) or 1.0
+        xs = area.left() + (ts - v0) / span * area.width()
+        ys = bottom - (bottom - top) * g
+        pts = [QPointF(x, y) for x, y in zip(xs.tolist(), ys.tolist())]
+        return [QLineF(q0, q1) for q0, q1 in zip(pts, pts[1:])]
+
+    def _paint_points(self, p: QPainter, a: QRectF, font: QFont):
+        """The volume points: dots on the line (dimmer outside the trims); the one under
+        the mouse or being dragged is bigger and says its level and time."""
+        if not self.points:
+            return
+        v0, v1 = self._view()
+        for i, pt in enumerate(self.points):
+            if not v0 - 1 <= pt["t"] <= v1 + 1:
+                continue
+            c = self.point_pos(i)
+            col = QColor(theme.col("fade_line"))
+            if not self.start <= pt["t"] <= self.end:
+                col.setAlpha(120)
+            big = i == self._hover_point and not self.locked
+            r = POINT_R + (1.5 if big else 0.0)
+            p.setPen(QPen(theme.col("wave_bg"), 1.2))
+            p.setBrush(col)
+            p.drawEllipse(c, r, r)
+        def level(db):
+            return ("silent" if db <= VOLUME_FLOOR else "0 dB" if db >= 0 else
+                    f"{db:.1f} dB".replace("-", "−"))
+
+        k = self._hover_seg
+        if not self.locked and 0 <= k < len(self.points) - 1:     # the stretch of line to drag
+            c0, c1 = self.point_pos(k), self.point_pos(k + 1)
+            p.setPen(QPen(theme.col("fade_line"), 3.0))
+            p.drawLine(c0, c1)
+            for q in (c0, c1):
+                p.setPen(QPen(theme.col("wave_bg"), 1.2))
+                p.setBrush(theme.col("fade_line"))
+                p.drawEllipse(q, POINT_R + 1.0, POINT_R + 1.0)
+            d0, d1 = self.points[k]["db"], self.points[k + 1]["db"]
+            text = level(d0) if d0 == d1 else f"{level(d0)} → {level(d1)}"
+            self._paint_label(p, a, font, QPointF((c0.x() + c1.x()) / 2, (c0.y() + c1.y()) / 2), text)
+        i = self._hover_point
+        if self.locked or not 0 <= i < len(self.points):
+            return
+        pt, c = self.points[i], self.point_pos(i)
+        self._paint_label(p, a, font, c, f"{level(pt['db'])}  ·  {fmt_time(pt['t'])}")
+
+    def _paint_label(self, p: QPainter, a: QRectF, font: QFont, c: QPointF, text: str):
+        """A small label above `c` (below it when there's no room above)."""
+        p.setFont(font)
+        fm = p.fontMetrics()
+        box = QRectF(0, 0, fm.horizontalAdvance(text) + 10, fm.height() + 4)
+        box.moveCenter(QPointF(c.x(), c.y() - POINT_R - 6 - box.height() / 2))
+        if box.top() < a.top():                     # no room above: say it below
+            box.moveTop(c.y() + POINT_R + 6)
+        box.moveLeft(min(max(box.left(), a.left()), a.right() - box.width()))
+        p.setPen(Qt.NoPen)
+        bg = QColor(theme.col("wave_bg"))
+        bg.setAlpha(225)
+        p.setBrush(bg)
+        p.drawRoundedRect(box, 3, 3)
+        p.setPen(theme.col("fade_line"))
+        p.drawText(box, Qt.AlignCenter, text)
 
     def _paint_markers(self, p: QPainter, a: QRectF, font: QFont):
         """Pink lines with a tag at the top: the marker's number, or its name."""

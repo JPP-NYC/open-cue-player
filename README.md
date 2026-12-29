@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.7
+# Open Cue Player — prototype 0.18.8
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -12,6 +12,54 @@ Runs on Linux, macOS and Windows. Downloads for every version are on the
 the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
+
+## New in 0.18.8: volume points on a cue's volume line
+
+- An audio cue's white volume line can now go up and down **between** the fade
+  in and the fade out, like the gain line on a region in Ardour or Mixbus: to
+  bring a song down under an announcement and back up, or to swell a part.
+- **Double-click the white line** to add a volume point there. It goes on the
+  line where it already is, so nothing changes until you move it. Or
+  **right-click** the waveform ▸ **Add volume point here**. Double-clicking away
+  from the line still plays from that spot.
+- **Drag a point up or down** for its level, **left or right** to move it. Its
+  level and time show while the mouse is on it. Hold **Shift** for fine steps.
+  A point never moves past the points on either side of it.
+- **A region, as in Mixbus:** drag the **line between two points** up or down
+  and both points move together, so the ramps on either side follow. With four
+  points, the middle stretch is the region's volume: drag it down to duck the
+  song under an announcement, back up to bring it in. **Right-click ▸ Add a
+  volume region here** puts the four points in at once (flat, so nothing
+  changes until you drag the middle stretch); right-click between two markers
+  ▸ **Add a volume region between the markers around here** fits it between
+  them. Drag the inner points left or right to make the ramps longer or
+  shorter.
+- **Double-click a point** to type its exact level (dB) and time, or to delete
+  it. **Right-click a point** ▸ **Delete this volume point**; right-click
+  anywhere ▸ **Delete all volume points**.
+- The top of the waveform is the cue's own **Level** (0 dB), the bottom is
+  silent: a point goes from the cue's level down to silent. To make a part
+  louder than the rest, raise the Level and pull the other points down.
+- Between two points the level goes in a straight line. Before the first point
+  and after the last one it stays where that point is. The fades still work on
+  top, and the white squares sit on the line. Where the points' own line isn't
+  what's heard (inside the fades, past the trims), it's drawn faintly.
+- Points belong to the music: moving the trims, sliding the excerpt or
+  playing from the middle doesn't move them. A vamp loop follows them too, and
+  **Reverse** turns them around with the sound.
+- If the cue is playing (▶ Play), you hear a change while you drag. Show Mode
+  locks the points, Ctrl+Z takes them back, Copy / Paste / Duplicate keep them.
+- A group's timeline draws each cue's volume line (thin, with dots). The
+  points are set in the cue's own waveform for now: click the bar. Audio cues
+  only for now (not a video's sound).
+
+## Fixed in 0.18.8: a cue dragged onto a shared row
+
+- In a group's timeline, a cue dragged onto a row shared with other cues could
+  land in the wrong place in the cue list when a delay had been typed in (the
+  timeline and what played were right). The whole row now goes in time order
+  in the list as the cue joins it. Thanks to Mike Zilinskas (zilinskas on
+  GitHub), PR #39.
 
 ## New in 0.18.7: several cues on one row, fades and level right in a group's timeline
 
@@ -886,6 +934,10 @@ networks if you use OSC.
   - Drag the **yellow markers** on the waveform to set start and end.
     **Ctrl+wheel** (or − / + / Fit) zooms in to trim precisely.
   - Drag the **white squares** to set the fade-in and fade-out.
+  - **Double-click the white line** (audio) to add a **volume point**, then drag
+    it up or down to bring that part down or back up. Right-click ▸ **Add a
+    volume region here** gives four points; drag the line between the middle two
+    to set the region's volume (see "New in 0.18.8").
   - **Click** the waveform to set the green **listening point**, then ▶ Play
     to hear your edit from there. Double-click plays straight away.
   - **M** adds a pink **marker** (at the playhead while it plays, otherwise at
@@ -999,7 +1051,7 @@ The window tests need a display (or `xvfb-run -a`): `tests.test_ui`,
 `tests.test_show_tools`, `tests.test_playlist`, `tests.test_show_control`,
 `tests.test_video_editor`, `tests.test_markers_timeline`, `tests.test_looks`,
 `tests.test_auto_level`, `tests.test_pause`, `tests.test_slide`, `tests.test_theater`,
-`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_rows`, `tests.test_lane_edit`,
+`tests.test_group_look`, `tests.test_copy_paste`, `tests.test_rows`, `tests.test_lane_edit`, `tests.test_volume_points`,
 `tests.test_menus`, `tests.test_updates`, `tests.test_undo_go [a video file]`,
 `tests.test_video_preview <a bright video file>`, and `tests.test_video <a bright video file>`.
 `OPENCUE_VIDEO=embedded` runs them with the Mac way of showing video.
