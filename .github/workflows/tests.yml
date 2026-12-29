@@ -128,6 +128,10 @@ jobs:
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_lane_edit
 
+      - name: Volume points on a cue's volume line
+        if: success() || failure()
+        run: xvfb-run -a python -m tests.test_volume_points
+
       - name: Decoded-audio cache (size, limit, clear)
         if: success() || failure()
         run: xvfb-run -a python -m tests.test_cache

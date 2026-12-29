@@ -40,8 +40,9 @@ bar under the mouse and on the picked one) set where its fade in ends and its
 fade out starts; they snap to the other cues, to line a fade up with a cue
 coming in. Fades are drawn with the cue's fade shape. Ctrl+drag a bar to slide
 the sound inside it (its start time, length and fades stay). Right-click a bar
-for its level and fade shape. Markers and the vamp are set in the cue's own
-waveform (click the bar).
+for its level and fade shape. Markers, the vamp and volume points are set in
+the cue's own waveform (click the bar); a cue's volume points show here as a
+thin line with dots.
 
 The same widget draws the timeline in the cue panel and the big one in the
 Timeline window. Both show each cue's waveform in its bar (once a lane is tall
@@ -59,7 +60,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QAbstractScrollArea, QLabel, QSizePolicy, QToolButton, QWidget
 
 from opencue import theme
-from opencue.model import spans_clash
+from opencue.model import spans_clash, volume_at
 from opencue.waveform import wave_pixmap
 
 LABEL_W = 170
@@ -100,7 +101,7 @@ def _down3(t: float) -> float:
 class Lane:
     def __init__(self, cue_id, label, kind, delay, length, fade_in, fade_out, base=0.0,
                  markers=None, peaks=None, src=None, normalize=False, start=0.0, cut_room=0.0,
-                 file_dur=None, row_key=None, fade_shape="linear", level_db=0.0):
+                 file_dur=None, row_key=None, fade_shape="linear", level_db=0.0, volume=None):
         self.cue_id, self.label, self.kind = cue_id, label, kind
         self.delay, self.length = delay, length      # delay = where the bar starts
         self.fade_in, self.fade_out = fade_in, fade_out
@@ -117,6 +118,8 @@ class Lane:
         self.row = 0                                 # the row it's drawn on (set by the layout)
         self.fade_shape = fade_shape                 # how its fades are drawn (Cue.fade_shape)
         self.level_db = level_db                     # its level, said on the bar when not 0 dB
+        self.volume = list(volume or [])             # its volume points, [{"t": seconds from
+                                                     # the bar's start, "db"}] (drawn, not edited)
 
     def extent(self) -> tuple[float, float]:
         """The stretch of time it takes on its row (a still image: to the end)."""
@@ -1008,6 +1011,8 @@ class GroupTimeline(QWidget):
                                  bot - (bot - top) * shape_gain(1 - k / steps, ln.fade_shape))
                          for k in range(0, steps + 1)]
                 p.drawPolygon(QPolygonF(curve + [r.topRight()]))
+            if ln.volume and ln.length is not None:   # volume points: a thin line with dots
+                self._paint_volume(p, ln, r, pps)
             # markers: pink ticks (with their names on tall lanes)
             for off, name in ln.markers:
                 if ln.length is not None and not (0 <= off <= ln.length):
@@ -1115,6 +1120,21 @@ class GroupTimeline(QWidget):
             p.setPen(Qt.NoPen)
             p.drawPolygon(QPolygonF([QPointF(x - 5, RULER_H - 9), QPointF(x + 5, RULER_H - 9),
                                      QPointF(x, RULER_H - 2)]))
+
+    def _paint_volume(self, p: QPainter, ln: Lane, r: QRectF, pps: float) -> None:
+        top, bot = r.top() + 2, r.bottom() - 2
+        offs = [0.0] + [v["t"] for v in ln.volume if 0.0 < v["t"] < ln.length] + [ln.length]
+        pts = [QPointF(r.left() + min(r.width(), o * pps),
+                       bot - (bot - top) * volume_at(ln.volume, o)) for o in offs]
+        col = QColor(theme.col("fade_line"))
+        col.setAlpha(200)
+        p.setPen(QPen(col, 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolyline(QPolygonF(pts))
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        for q in pts[1:-1]:
+            p.drawEllipse(q, 2.5, 2.5)
 
     def _ruler_step(self) -> float:
         px = max(1.0, self.width() - LABEL_W)

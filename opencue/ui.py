@@ -31,7 +31,8 @@ from opencue.engine import AudioEngine, get_sd, rescan_devices
 from opencue import midi, osc, showcontrol
 from opencue.checks import check_show
 from opencue.history import History
-from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, Cue, Show, clean_markers, group_length,
+from opencue.model import (CONTROL_KINDS, FADE_SHAPES, SHOW_EXT, VOLUME_FLOOR, Cue, Show,
+                           clean_markers, clean_volume_points, gain_db, group_length, volume_at,
                            join_row, kind_for_path, new_row_id, parse_time, spans_clash,
                            playlist_passes, make_show_file, output_choices, output_label,
                            parse_output)
@@ -1572,6 +1573,8 @@ class Inspector(QFrame):
         self.wave.markersChanged.connect(self._markers_dragged)
         self.wave.markerEdit.connect(self.edit_marker)
         self.wave.menuRequested.connect(self._wave_menu)
+        self.wave.volumeChanged.connect(self._volume_dragged)
+        self.wave.pointEdit.connect(self.edit_volume_point)
         self.marker_btn.clicked.connect(lambda: self.add_marker())
         self.pin_box.clicked.connect(self._pin_changed)
         self.wave.cursorMoved.connect(self._cursor_moved)
@@ -2063,11 +2066,161 @@ class Inspector(QFrame):
         c.markers = clean_markers(markers)
         self.edited.emit(c, False)
 
-    def _wave_menu(self, t: float, index: int, where):
+    # ------------------------------------------------------------ volume points
+
+    @staticmethod
+    def _point_text(pt: dict) -> str:
+        db = pt["db"]
+        level = "silent" if db <= VOLUME_FLOOR else "0 dB" if db >= 0 else f"{db:.1f} dB"
+        return f"{level} at {fmt_time(pt['t'])}"
+
+    def _volume_cue(self) -> Cue | None:
+        c = self.cue
+        if c is None or c.kind != "audio" or not self.duration or not self.wave.loaded:
+            return None
+        return c
+
+    def _store_points(self, c: Cue, points: list, what: str = ""):
+        c.volume_points = clean_volume_points(points)
+        if c is self.cue:
+            self.wave.set_volume_points(c.volume_points)
+        self.main.volume_live(c)
+        self.edited.emit(c, False)
+        if what:
+            self.main.flash(what)
+
+    def _volume_dragged(self, points: list):
+        """A point added (double-click) or dragged in the waveform."""
+        c = self._volume_cue()
+        if c is None:
+            return
+        added = len(points) == len(c.volume_points) + 1
+        c.volume_points = clean_volume_points(points)
+        self.main.volume_live(c)
+        self.edited.emit(c, False)
+        if added:
+            self.main.flash("Volume point added. Drag it up or down for its level, left or right "
+                            "to move it; double-click it to type a level, right-click to delete it.")
+
+    def add_volume_point(self, t: float) -> bool:
+        """A volume point at `t` seconds in the file, on the line where it is now."""
+        if self.main._edit_blocked():
+            return False
+        c = self._volume_cue()
+        if c is None:
+            return False
+        if self.wave.add_point(t) < 0:
+            self.main.flash(f"There is already a volume point at {fmt_time(t)}.")
+            return False
+        return True
+
+    def add_volume_region(self, t: float, between: tuple | None = None) -> bool:
+        """Four volume points for a region, as in Mixbus: the line between the middle two
+        is then dragged down (or up) to set the region's volume, and the ramps follow.
+        `between`: the region's ends (two markers); else it starts at t, about a fifth
+        of what's in view long (2 to 30 s), inside the trims."""
+        if self.main._edit_blocked():
+            return False
+        c = self._volume_cue()
+        if c is None:
+            return False
+        wv = self.wave
+        if between is not None:
+            a, d = between
+            ramp = min(1.0, (d - a) / 4)
+        else:
+            v0, v1 = wv._view()
+            width = min(30.0, max(2.0, 0.2 * (v1 - v0)))
+            ramp = min(1.5, max(0.2, 0.1 * width))
+            a, d = t, t + width
+            if d > wv.end:                                # near the end: it ends at the end trim
+                a, d = max(wv.start, wv.end - width), wv.end
+            a = max(a, wv.start)
+        if not wv.add_region(a, d, ramp):
+            self.main.flash("No room for a volume region there: it would run into other volume "
+                            "points (or the cue is too short). Delete them or try elsewhere.",
+                            error=True)
+            return False
+        self.main.flash(f"Volume region from {fmt_time(a)} to {fmt_time(d)}: drag the line between "
+                        "its two middle points down (or up) to set its volume; drag a point to "
+                        "change a ramp.", ms=10000)
+        return True
+
+    def edit_volume_point(self, index: int):
+        """Type a volume point's level (dB) and its time in the file."""
+        c = self._volume_cue()
+        if c is None or not (0 <= index < len(c.volume_points)) or self.main._edit_blocked():
+            return
+        pt = c.volume_points[index]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Volume point")
+        form = QFormLayout(dlg)
+        level = QDoubleSpinBox()
+        level.setRange(VOLUME_FLOOR, 0.0)
+        level.setDecimals(1)
+        level.setSingleStep(1.0)
+        level.setSuffix(" dB")
+        level.setSpecialValueText("silent")              # shown at −60 dB
+        level.setValue(float(pt["db"]))
+        level.setToolTip("0 dB = the cue's own level (the top of the waveform); −60 = silent")
+        when = QDoubleSpinBox()
+        lo = c.volume_points[index - 1]["t"] + 0.01 if index > 0 else 0.0
+        hi = (c.volume_points[index + 1]["t"] - 0.01 if index + 1 < len(c.volume_points)
+              else float(self.duration))
+        when.setRange(lo, max(lo, hi))
+        when.setDecimals(3)
+        when.setSingleStep(0.1)
+        when.setSuffix(" s")
+        when.setValue(float(pt["t"]))
+        when.setToolTip("Seconds from the start of the file (between the points before and after it)")
+        form.addRow("Level", level)
+        form.addRow("Time in the file", when)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        delete = bb.addButton("Delete point", QDialogButtonBox.ButtonRole.DestructiveRole)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        delete.clicked.connect(lambda: dlg.done(2))
+        form.addRow(bb)
+        level.setFocus()
+        level.selectAll()
+        res = dlg.exec()
+        if res == 2:
+            self.delete_volume_point(index)
+            return
+        if res != QDialog.DialogCode.Accepted:
+            return
+        points = [dict(x) for x in c.volume_points]
+        points[index] = {"t": round(when.value(), 3), "db": round(level.value(), 1)}
+        self._store_points(c, points)
+
+    def delete_volume_point(self, index: int):
+        c = self._volume_cue()
+        if c is None or not (0 <= index < len(c.volume_points)) or self.main._edit_blocked():
+            return
+        what = self._point_text(c.volume_points[index])
+        points = [dict(x) for k, x in enumerate(c.volume_points) if k != index]
+        self._store_points(c, points, f"Volume point ({what}) deleted (Ctrl+Z brings it back).")
+
+    def delete_all_volume_points(self):
+        c = self._volume_cue()
+        if c is None or not c.volume_points or self.main._edit_blocked():
+            return
+        n = len(c.volume_points)
+        self._store_points(c, [], f"{n} volume point{'s' if n > 1 else ''} deleted "
+                                  "(Ctrl+Z brings them back).")
+
+    def _wave_menu(self, t: float, index: int, point: int, where):
         c = self.cue
         if c is None or not c.has_media:
             return
         m = QMenu(self)
+        on_point = c.kind == "audio" and 0 <= point < len(c.volume_points)
+        if on_point and not self.main.show_mode:
+            what = self._point_text(c.volume_points[point])
+            m.addAction(f"Volume point ({what}): set level / time…",
+                        lambda: self.edit_volume_point(point))
+            m.addAction("Delete this volume point", lambda: self.delete_volume_point(point))
+            m.addSeparator()
         if index >= 0 and not self.main.show_mode:
             num = self.wave.marker_numbers().get(index, index + 1)
             label = self.wave.markers[index].get("name") or str(num)
@@ -2083,6 +2236,20 @@ class Inspector(QFrame):
             a = m.addAction("Delete all markers", self.delete_all_markers)
             a.setEnabled(bool(c.markers))
             if c.kind == "audio":
+                m.addSeparator()
+                if not on_point:
+                    m.addAction(f"Add volume point here ({fmt_time(t)})",
+                                lambda: self.add_volume_point(t))
+                    m.addAction(f"Add a volume region here (4 points, from {fmt_time(t)})",
+                                lambda: self.add_volume_region(t))
+                    marks = c.marker_times()
+                    before = [x for x in marks if x <= t]
+                    after = [x for x in marks if x > t]
+                    if before and after:
+                        m.addAction("Add a volume region between the markers around here",
+                                    lambda: self.add_volume_region(t, (before[-1], after[0])))
+                a = m.addAction("Delete all volume points", self.delete_all_volume_points)
+                a.setEnabled(bool(c.volume_points))
                 m.addSeparator()
                 start = c.vamp_from if c.has_vamp else None
                 end = c.vamp_to if c.has_vamp else None
@@ -2461,6 +2628,8 @@ class Inspector(QFrame):
             if is_group else "")
         self.fill_triggers()
         self.wave.set_markers(cue.markers if cue is not None and cue.has_media else [])
+        self.wave.set_volume_points(cue.volume_points if kind == "audio" else [],
+                                    enabled=kind == "audio")
         if kind != "audio":
             self.wave.set_vamp(None, None)
         self.pin_box.setChecked(bool(cue is not None and cue.pin))
@@ -3597,6 +3766,11 @@ class MainWindow(QMainWindow):
     def _engines(self) -> list:
         return [self.engine] + ([self.aud_engine] if self.aud_engine is not None else [])
 
+    def volume_live(self, cue: Cue) -> None:
+        """A cue's volume points changed: if it's playing, it follows them at once."""
+        for eng in self._engines():
+            eng.set_volume(cue.id, cue.volume_line())
+
     def audio_playing(self, cue_id: str) -> bool:
         return any(e.is_playing(cue_id) for e in self._engines())
 
@@ -4225,6 +4399,8 @@ class MainWindow(QMainWindow):
             dur = self.media.duration(ch)
             length = ch.play_length(dur)
             marks, peaks, src, norm = [], None, None, False
+            vol = [{"t": p["t"] - ch.start, "db": p["db"]} for p in ch.volume_points] \
+                if ch.kind == "audio" else []
             room = 0.0                     # how much of its start sliding past GO may cut
             if ch.has_media and length is not None and not ch.path.lower().endswith(tuple(STILL_EXTS)):
                 room = max(0.0, round(length - max(MIN_KEEP, ch.fade_in + ch.fade_out), 3))
@@ -4248,7 +4424,7 @@ class MainWindow(QMainWindow):
                                   src=src, normalize=norm, start=ch.start, cut_room=room,
                                   file_dur=dur if room or length else None,
                                   fade_shape=ch.fade_shape if ch.kind == "audio" else "linear",
-                                  level_db=ch.level_db))
+                                  level_db=ch.level_db, volume=vol))
                 t += ch.delay + (length if length is not None else 3.0)
             else:
                 lanes.append(Lane(ch.id, f"{ch.number}  {ch.name}".strip(), ch.kind, ch.delay,
@@ -4256,7 +4432,7 @@ class MainWindow(QMainWindow):
                                   src=src, normalize=norm, start=ch.start, cut_room=room,
                                   file_dur=dur if room or length else None, row_key=ch.row_id,
                                   fade_shape=ch.fade_shape if ch.kind == "audio" else "linear",
-                                  level_db=ch.level_db))
+                                  level_db=ch.level_db, volume=vol))
         return lanes
 
     def _span(self, cue: Cue) -> tuple[float, float]:
@@ -6047,6 +6223,14 @@ class MainWindow(QMainWindow):
         cue.path, cue.start, cue.end = str(dest), 0.0, None
         cue.markers = clean_markers([dict(m, t=round(end - float(m["t"]), 3)) for m in cue.markers
                                      if start <= float(m.get("t", -1)) <= end])
+        if cue.volume_points:                            # the volume line, mirrored too
+            pts = [dict(p, t=round(end - float(p["t"]), 3)) for p in cue.volume_points
+                   if start < float(p["t"]) < end]
+            if any(not start < float(p["t"]) < end for p in cue.volume_points):
+                for at in (start, end):                  # what a point past a trim held: kept
+                    pts.append({"t": round(end - at, 3),
+                                "db": gain_db(volume_at(cue.volume_points, at))})
+            cue.volume_points = clean_volume_points(pts)
         if cue.has_vamp:
             lo, hi = end - cue.vamp_to, end - cue.vamp_from
             cue.vamp_from, cue.vamp_to = (max(0.0, round(lo, 3)), min(length, round(hi, 3)))
@@ -7259,7 +7443,7 @@ class MainWindow(QMainWindow):
             ok = engine.play(cue.id, asset, cue.start, cue.end, level,
                              cue.fade_in, cue.fade_out, outs=outs,
                              from_pos=from_pos, delay=delay, restart=restart,
-                             shape=cue.fade_shape, vamp=vamp)
+                             shape=cue.fade_shape, vamp=vamp, volume=cue.volume_line())
             if vamp is not None and (from_pos is None or from_pos < cue.vamp_to):
                 self._vamp_live.add(cue.id)
             else:
@@ -8330,7 +8514,11 @@ class MainWindow(QMainWindow):
             "  drag the yellow markers — trim start and end\n"
             "  drag the white squares — set the fades\n"
             "  pink lines are your markers: click one to listen from it, drag it to move it,\n"
-            "  double-click it to name it; right-click to add or delete markers"))
+            "  double-click it to name it; right-click to add or delete markers\n"
+            "  audio: double-click the white line to add a volume point; drag a point up / down\n"
+            "  for its level, left / right to move it (Shift: fine); double-click it to type a\n"
+            "  level; right-click to add or delete points, or a region (4 points)\n"
+            "  drag the line between two points — move both up / down together (a region)"))
 
     def about(self):
         QMessageBox.about(self, APP_NAME, (

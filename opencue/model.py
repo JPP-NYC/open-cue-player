@@ -13,6 +13,7 @@ another computer (USB stick, backup drive) and still open intact.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import uuid
@@ -166,6 +167,11 @@ class Cue:
     fade_others_time: float = 3.0  # ... over this many seconds
     armed: bool = True             # False: GO and triggers pass over it (it plays nothing)
     cart: bool = False             # shown as a button in the Cart window
+    volume_points: list = field(default_factory=list)   # audio: the volume line between the
+                                   # fades, [{"t": seconds in the file, "db": level}] in time
+                                   # order; 0 dB = the cue's own level, -60 = silent. Straight
+                                   # lines between points; before the first and after the last
+                                   # the level holds. [] = the cue's level all the way.
     row_id: str = ""               # cue in a group whose cues start together: cues with the
                                    # same row_id share one row of the group's timeline, one
                                    # after the other ("" = a row of its own). Changes nothing
@@ -222,6 +228,12 @@ class Cue:
             return None
         return max(0.0, end - self.start)
 
+    def volume_line(self) -> list[tuple[float, float]]:
+        """The volume points as the engine takes them: [(seconds in the file, gain)]."""
+        if self.kind != "audio":
+            return []
+        return [(float(p["t"]), volume_gain(float(p["db"]))) for p in self.volume_points]
+
     def marker_times(self) -> list[float]:
         """The markers' times in the file, earliest first (bad entries left out)."""
         out = []
@@ -244,6 +256,55 @@ def clean_markers(markers) -> list[dict]:
         out.append({"t": t, "name": str(m.get("name", "") or "")})
     out.sort(key=lambda m: m["t"])
     return out
+
+
+VOLUME_FLOOR = -60.0               # dB: a volume point this low is silent
+
+
+def clean_volume_points(points) -> list[dict]:
+    """Volume points as saved: {"t", "db"} in time order, times to the ms, levels to
+    0.1 dB between -60 (silent) and 0 (the cue's level). Two points at the same
+    time: the later one in the list wins."""
+    by_t: dict[float, float] = {}
+    for p in points or []:
+        try:
+            t = round(max(0.0, float(p["t"])), 3)
+            db = round(min(0.0, max(VOLUME_FLOOR, float(p["db"]))), 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(t) and math.isfinite(db):
+            by_t[t] = db
+    return [{"t": t, "db": by_t[t]} for t in sorted(by_t)]
+
+
+def volume_gain(db: float) -> float:
+    """A volume point's level as a gain: 0 dB = 1, -60 dB or lower = silent."""
+    return 0.0 if db <= VOLUME_FLOOR else 10.0 ** (db / 20.0)
+
+
+def gain_db(gain: float) -> float:
+    """The other way: a gain (0..1) as a volume point's level, rounded to 0.1 dB."""
+    if gain <= 0.001:
+        return VOLUME_FLOOR
+    return round(min(0.0, max(VOLUME_FLOOR, 20.0 * math.log10(gain))), 1)
+
+
+def volume_at(points: list[dict], t: float) -> float:
+    """The volume line's gain at `t` seconds in the file: straight (in gain) between
+    points, held before the first and after the last; 1.0 with no points.
+    The engine does the same with numpy (np.interp)."""
+    if not points:
+        return 1.0
+    if t <= points[0]["t"]:
+        return volume_gain(points[0]["db"])
+    if t >= points[-1]["t"]:
+        return volume_gain(points[-1]["db"])
+    for a, b in zip(points, points[1:]):
+        if a["t"] <= t <= b["t"]:
+            ga, gb = volume_gain(a["db"]), volume_gain(b["db"])
+            span = b["t"] - a["t"]
+            return ga if span <= 0 else ga + (gb - ga) * (t - a["t"]) / span
+    return 1.0
 
 
 def playlist_passes(group: Cue) -> int | None:
@@ -466,6 +527,9 @@ class Show:
                 d["path"] = str(path)
             cue = Cue(**d)
             cue.markers = clean_markers(cue.markers) if isinstance(cue.markers, list) else []
+            cue.volume_points = (clean_volume_points(cue.volume_points)
+                                 if cue.kind == "audio" and isinstance(cue.volume_points, list)
+                                 else [])
             if cue.fade_shape not in FADE_SHAPES:
                 cue.fade_shape = "smooth"
             cue.fade_others = bool(cue.fade_others)
