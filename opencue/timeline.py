@@ -73,7 +73,7 @@ MIN_KEEP = 0.1                        # sliding past GO always leaves this much 
 EDGE_PX = 6                           # px inside a bar's edge that grab the edge (trim)
 EVENT_KINDS = ("network", "midi")     # cues that fire once: drawn as a moment, not a clip
 
-# Colors come from the look (theme.py): tl_bg, tl_lane, tl_audio, tl_video, tl_event, tl_sel…
+# Colors come from the look (theme.py): window, tl_lane, tl_audio, tl_video, tl_event, tl_sel…
 GRAB = 6                              # px either side of the red line that grab it
 
 
@@ -889,7 +889,7 @@ class GroupTimeline(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), theme.col("tl_bg"))
+        p.fillRect(self.rect(), theme.col("window"))
         if not self.lanes:
             p.setPen(theme.col("dim"))
             p.drawText(self.visibleRegion().boundingRect(), Qt.AlignCenter, self.empty_text)
@@ -967,7 +967,7 @@ class GroupTimeline(QWidget):
                 x = r.center().x()
                 p.setPen(QPen(theme.col("tl_event"), 1, Qt.DotLine))
                 p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
-                p.setPen(outline or QPen(theme.col("tl_bg"), 1))
+                p.setPen(outline or QPen(theme.col("window"), 1))
                 p.setBrush(theme.col("tl_event"))
                 d = min(8.0, self.lane_h / 2 - 2)
                 p.drawPolygon(QPolygonF([QPointF(x, mid - d), QPointF(x + d, mid),
@@ -985,7 +985,7 @@ class GroupTimeline(QWidget):
             if moving and not fits:
                 col = QColor(theme.col("error"))
                 col.setAlpha(150)
-            p.setPen(outline or (QPen(theme.col("tl_bg"), 1) if shared else Qt.NoPen))
+            p.setPen(outline or (QPen(theme.col("window"), 1) if shared else Qt.NoPen))
             p.setBrush(col)
             p.drawRoundedRect(r, 4, 4)
             pm = self._wave_for(ln, r)
@@ -996,7 +996,7 @@ class GroupTimeline(QWidget):
                 p.restore()
             # fades: darker above the fade's curve (drawn with the cue's fade shape)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(0, 0, 0, 110))
+            p.setBrush(theme.veil(110))
             top, bot, steps = r.top(), r.bottom(), 16
             if ln.fade_in > 0:
                 w = min(r.width(), ln.fade_in * pps)
@@ -1037,8 +1037,8 @@ class GroupTimeline(QWidget):
                 h = self._fade_handles(ln, r)             # the fade squares, as in the waveform
                 if h is not None:
                     s = self._handle_size()
-                    p.setBrush(theme.col("fade_line"))
-                    p.setPen(QPen(theme.col("tl_bg"), 1))
+                    p.setBrush(theme.col("tl_line"))
+                    p.setPen(QPen(theme.col("window"), 1))
                     for c in h.values():
                         p.drawRect(QRectF(c.x() - s / 2, c.y() - s / 2, s, s))
             if ln.length is None:                       # still image: runs until stopped
@@ -1068,7 +1068,7 @@ class GroupTimeline(QWidget):
 
         p.setOpacity(1.0)
         # the names column, drawn last so it stays readable over scrolled bars
-        p.fillRect(QRectF(lx, 0, LABEL_W - 4, self.height()), theme.col("tl_bg"))
+        p.fillRect(QRectF(lx, 0, LABEL_W - 4, self.height()), theme.col("window"))
         p.setFont(small)
         p.setPen(theme.col("dim"))
         p.drawText(QRectF(lx + 8, 2, LABEL_W - 12, 18), Qt.AlignLeft | Qt.AlignVCenter, "GO →")
@@ -1099,7 +1099,7 @@ class GroupTimeline(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(theme.col("tl_sel"))
             p.drawRoundedRect(pill, 5, 5)
-            p.setPen(theme.col("tl_bg"))
+            p.setPen(theme.col("window"))
             p.drawText(pill, Qt.AlignCenter, txt)
 
         edge = lx + LABEL_W - 6                    # lines hidden behind the names column
@@ -1109,7 +1109,7 @@ class GroupTimeline(QWidget):
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
         if self.cursor is not None and self._x(self.cursor) >= edge:
             x = self._x(self.cursor)
-            p.setPen(QPen(theme.col("cursor"), 2))
+            p.setPen(QPen(theme.col("ok"), 2))
             p.drawLine(QPointF(x, RULER_H - 4), QPointF(x, self.height()))
         play = self._seek if self._seek is not None else self.play_pos
         if play is not None and play >= 0 and self._x(play) >= edge:
@@ -1126,7 +1126,7 @@ class GroupTimeline(QWidget):
         offs = [0.0] + [v["t"] for v in ln.volume if 0.0 < v["t"] < ln.length] + [ln.length]
         pts = [QPointF(r.left() + min(r.width(), o * pps),
                        bot - (bot - top) * volume_at(ln.volume, o)) for o in offs]
-        col = QColor(theme.col("fade_line"))
+        col = QColor(theme.col("tl_line"))
         col.setAlpha(200)
         p.setPen(QPen(col, 1.2))
         p.setBrush(Qt.NoBrush)
