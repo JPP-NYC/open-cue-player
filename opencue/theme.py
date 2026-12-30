@@ -1,9 +1,12 @@
 """Looks: every color the app uses, for each built-in look, in one place.
 
-Three looks (File ▸ Settings, or View ▸ Look):
+Three looks with every color picked by hand (File ▸ Settings, or View ▸ Look):
   Dark            today's look, tidied: playing is blue, fading orange, standby amber
   Booth           nothing bright, so the operator's eyes stay used to the dark
   High contrast   black and white, thick borders, Atkinson Hyperlegible
+
+and the color themes (Dracula, Nord, GitHub Light…), which are eleven colors each:
+palettes.py works out the rest.
 
 Widgets ask for a color by its role (`col("dim")`, `hx("error")`) when they
 paint, so switching looks only needs a repaint. Text size scales the whole app.
@@ -15,7 +18,10 @@ from pathlib import Path
 
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 
-LOOKS = {"dark": "Dark", "booth": "Booth", "contrast": "High contrast"}
+from opencue.palettes import PALETTES, roles
+
+BUILT_IN = {"dark": "Dark", "booth": "Booth", "contrast": "High contrast"}
+LOOKS = {**BUILT_IN, **{key: p.label for key, p in PALETTES.items()}}
 TEXT_SIZES = (100, 125, 150, 175, 200)
 FONT_DIR = Path(__file__).resolve().parent / "fonts"
 
@@ -36,16 +42,16 @@ _DARK = dict(
     banner_bg="#7f1d1d", banner_fg="#ffffff", chip_bg="#c2410c", chip_fg="#ffffff",
     badge_err="#b71c1c", badge_warn="#8a6d00", badge_fg="#ffffff",
     now_bg="#132a45", now_line="#4c8fd6", now_text="#ffffff", now_cap="#8cc8ff", now_num="#b9d3ee",
-    now_track="#0c1b2c", now_fill="#8cc8ff", now_fading="#f0a04b", now_play="#ff6b6b", now_video="#c3a8ff",
-    sbx_bg="#2e2a14", sbx_line="#f5c542", sbx_text="#fff6d6", sbx_cap="#f5c542", sbx_hint="#d8cfa8",
-    wave_bg="#181a20", wave="#5aa9e6", wave_off="#3a4250", wave_peak="#3d78b8", wave_core="#8cc8ff",
-    wave_mid="#3a4250", trim="#f5c542", fade_line="#ffffff",
-    playhead="#ff4d4d", cursor="#7ee08a", ruler="#9aa3b2", marker="#f07ad8", marker_text="#1a0f18",
+    now_track="#0c1b2c", now_fading="#f0a04b", now_play="#ff6b6b", now_video="#c3a8ff",
+    sbx_bg="#2e2a14", sbx_text="#fff6d6", sbx_cap="#f5c542", sbx_hint="#d8cfa8",
+    wave="#5aa9e6", wave_off="#3a4250", wave_peak="#3d78b8", wave_core="#8cc8ff",
+    trim="#f5c542", fade_line="#ffffff",
+    playhead="#ff4d4d", marker="#f07ad8", marker_text="#1a0f18",
     film_bg="#0b0c0f",
-    tl_bg="#15171c", tl_lane="#1c1f26", tl_audio="#2f6fb3", tl_video="#7b5fb3", tl_event="#e0a33a",
-    tl_sel="#f5c542", tl_bar_text="#ffffff", tl_wave="#d6eaff/150", tl_marker_text="#ffc2ef",
-    m_bg="#1c1f26", m_track="#262a33", m_ok="#3fb067", m_hot="#f5c542", m_clip="#e53935",
-    icon="#d7dce4", icon_stop="#ef5350", then_none="#43a047", then_follow="#f5c542",
+    tl_lane="#1c1f26", tl_line="#ffffff", tl_audio="#2f6fb3", tl_video="#7b5fb3",
+    tl_event="#e0a33a", tl_sel="#f5c542", tl_bar_text="#ffffff", tl_wave="#d6eaff/150", tl_marker_text="#ffc2ef",
+    m_track="#262a33", m_ok="#3fb067", m_hot="#f5c542", m_clip="#e53935",
+    icon="#d7dce4", icon_stop="#ef5350", then_none="#43a047",
     then_cont="#5aa9e6", flag_on="#ffb74d", flag_bg="#4a3a1a",
 )
 
@@ -66,16 +72,16 @@ _BOOTH = dict(
     banner_bg="#2e1010", banner_fg="#ff9a8a", chip_bg="#3d2a12", chip_fg="#ffc37a",
     badge_err="#5a1a14", badge_warn="#3d2a12", badge_fg="#ffc37a",
     now_bg="#17110b", now_line="#6b4a26", now_text="#ffc37a", now_cap="#ffc37a", now_num="#a07a52",
-    now_track="#0d0a08", now_fill="#ffc37a", now_fading="#e8964f", now_play="#ff8a70", now_video="#d98ab8",
-    sbx_bg="#2a1f10", sbx_line="#d9a066", sbx_text="#ffe0b8", sbx_cap="#ffe0b8", sbx_hint="#c49a6c",
-    wave_bg="#0d0a08", wave="#a8743c", wave_off="#2a2018", wave_peak="#6b4a26", wave_core="#a8743c",
-    wave_mid="#2a2018", trim="#d9a066", fade_line="#d9a066",
-    playhead="#ff8a70", cursor="#8fd69c", ruler="#a07a52", marker="#d98ab8", marker_text="#0a0806",
+    now_track="#0d0a08", now_fading="#e8964f", now_play="#ff8a70", now_video="#d98ab8",
+    sbx_bg="#2a1f10", sbx_text="#ffe0b8", sbx_cap="#ffe0b8", sbx_hint="#c49a6c",
+    wave="#a8743c", wave_off="#2a2018", wave_peak="#6b4a26", wave_core="#a8743c",
+    trim="#d9a066", fade_line="#d9a066",
+    playhead="#ff8a70", marker="#d98ab8", marker_text="#0a0806",
     film_bg="#060504",
-    tl_bg="#0a0806", tl_lane="#110d0a", tl_audio="#4a3418", tl_video="#3a2430", tl_event="#a8743c",
-    tl_sel="#ffc37a", tl_bar_text="#ffc37a", tl_wave="#ffc37a/90", tl_marker_text="#e8a8d0",
-    m_bg="#110d0a", m_track="#1a1410", m_ok="#7a5a2e", m_hot="#c49a6c", m_clip="#c0503a",
-    icon="#d9a066", icon_stop="#ff8a70", then_none="#6f9a6f", then_follow="#d9a066",
+    tl_lane="#110d0a", tl_line="#d9a066", tl_audio="#4a3418", tl_video="#3a2430",
+    tl_event="#a8743c", tl_sel="#ffc37a", tl_bar_text="#ffc37a", tl_wave="#ffc37a/90", tl_marker_text="#e8a8d0",
+    m_track="#1a1410", m_ok="#7a5a2e", m_hot="#c49a6c", m_clip="#c0503a",
+    icon="#d9a066", icon_stop="#ff8a70", then_none="#6f9a6f",
     then_cont="#8fa3b8", flag_on="#ffc37a", flag_bg="#3d2a12",
 )
 
@@ -95,22 +101,24 @@ _CONTRAST = dict(
     banner_bg="#b00020", banner_fg="#ffffff", chip_bg="#ff9e1b", chip_fg="#000000",
     badge_err="#ff5c5c", badge_warn="#ffd400", badge_fg="#000000",
     now_bg="#00e5ff", now_line="#00e5ff", now_text="#000000", now_cap="#000000", now_num="#000000",
-    now_track="#00a6b8", now_fill="#000000", now_fading="#000000", now_play="#ffffff", now_video="#000000",
-    sbx_bg="#ffd400", sbx_line="#ffd400", sbx_text="#000000", sbx_cap="#000000", sbx_hint="#000000",
-    wave_bg="#000000", wave="#ffffff", wave_off="#5c5c5c", wave_peak="#8f8f8f", wave_core="#ffffff",
-    wave_mid="#5c5c5c", trim="#ffd400", fade_line="#ffd400",
-    playhead="#ff5c5c", cursor="#3ddc84", ruler="#cfcfcf", marker="#ff7ad9", marker_text="#000000",
+    now_track="#00a6b8", now_fading="#000000", now_play="#ffffff", now_video="#000000",
+    sbx_bg="#ffd400", sbx_text="#000000", sbx_cap="#000000", sbx_hint="#000000",
+    wave="#ffffff", wave_off="#5c5c5c", wave_peak="#8f8f8f", wave_core="#ffffff",
+    trim="#ffd400", fade_line="#ffd400",
+    playhead="#ff5c5c", marker="#ff7ad9", marker_text="#000000",
     film_bg="#000000",
-    tl_bg="#000000", tl_lane="#141414", tl_audio="#00e5ff", tl_video="#c58aff", tl_event="#ffd400",
-    tl_sel="#ffffff", tl_bar_text="#000000", tl_wave="#000000/150", tl_marker_text="#000000",
-    m_bg="#000000", m_track="#333333", m_ok="#3ddc84", m_hot="#ffd400", m_clip="#ff5c5c",
-    icon="#ffffff", icon_stop="#ff5c5c", then_none="#3ddc84", then_follow="#ffd400",
+    tl_lane="#141414", tl_line="#ffd400", tl_audio="#00e5ff", tl_video="#c58aff",
+    tl_event="#ffd400", tl_sel="#ffffff", tl_bar_text="#000000", tl_wave="#000000/150", tl_marker_text="#000000",
+    m_track="#333333", m_ok="#3ddc84", m_hot="#ffd400", m_clip="#ff5c5c",
+    icon="#ffffff", icon_stop="#ff5c5c", then_none="#3ddc84",
     then_cont="#00e5ff", flag_on="#000000", flag_bg="#ffd400",
 )
 
-THEMES = {"dark": _DARK, "booth": _BOOTH, "contrast": _CONTRAST}
+THEMES = {"dark": _DARK, "booth": _BOOTH, "contrast": _CONTRAST,
+          **{key: roles(p) for key, p in PALETTES.items()}}
 # line widths (px): ordinary borders, the NOW PLAYING / STANDBY boxes
-_LINES = {"dark": (1, 2), "booth": (1, 2), "contrast": (2, 3)}
+_LINES = {"contrast": (2, 3)}
+_LINE = (1, 2)
 
 _state = {"name": "dark", "scale": 100, "version": 0, "base_pt": None, "base_family": None,
           "fonts": None, "mono": None}
@@ -134,6 +142,13 @@ def name_of(look: str) -> str:
     return LOOKS.get(look, look)
 
 
+def groups() -> list[tuple[str, list[str]]]:
+    """Every look, as the menus list them: (heading, looks)."""
+    return [("Looks", list(BUILT_IN)),
+            ("Dark themes", [k for k, p in PALETTES.items() if not p.light]),
+            ("Light themes", [k for k, p in PALETTES.items() if p.light])]
+
+
 def valid(look: str) -> str:
     return look if look in THEMES else "dark"
 
@@ -150,21 +165,32 @@ def _raw(role: str, look: str | None = None) -> str:
     return THEMES[look or _state["name"]][role]
 
 
-def col(role: str) -> QColor:
-    """The current look's color for `role`, as a QColor (see-through where the look says)."""
+def _qcolor(v: str) -> QColor:
+    if not v:
+        return QColor(0, 0, 0, 0)
+    h, _, a = v.partition("/")
+    c = QColor(h)
+    if a:
+        c.setAlpha(int(a))
+    return c
+
+
+def col(role: str, look: str | None = None) -> QColor:
+    """The current look's color for `role`, as a QColor (see-through where the look says).
+    `look`: another look's color instead (for its picture in the theme picker)."""
+    if look is not None:
+        return _qcolor(_raw(role, look))
     c = _qcolors.get(role)
     if c is None:
-        v = _raw(role)
-        if not v:
-            c = QColor(0, 0, 0, 0)
-        elif "/" in v:
-            h, a = v.split("/")
-            c = QColor(h)
-            c.setAlpha(int(a))
-        else:
-            c = QColor(v)
-        _qcolors[role] = c
+        c = _qcolors[role] = _qcolor(_raw(role))
     return QColor(c)
+
+
+def veil(alpha: int) -> QColor:
+    """A see-through shadow over what's trimmed off or faded out: lighter on a light theme,
+    where black would turn a waveform into a dark block."""
+    p = PALETTES.get(_state["name"])
+    return QColor(0, 0, 0, alpha // 3 if p is not None and p.light else alpha)
 
 
 def hx(role: str) -> str:
@@ -173,11 +199,11 @@ def hx(role: str) -> str:
 
 
 def line() -> int:
-    return _LINES[_state["name"]][0]
+    return _LINES.get(_state["name"], _LINE)[0]
 
 
 def box_line() -> int:
-    return _LINES[_state["name"]][1]
+    return _LINES.get(_state["name"], _LINE)[1]
 
 
 def px(n: float) -> int:
@@ -430,7 +456,7 @@ QFrame#nowBox QLabel {{ color:{h['now_text']}; background:transparent; }}
 QFrame#nowBox QLabel#nowCap {{ color:{h['now_cap']}; }}
 QFrame#videoOutBox {{ background:{h['panel']}; border:{bb}px solid {h['tl_video']}; border-radius:8px; }}
 QFrame#videoOutBox QToolButton {{ border-color:{h['border']}; padding:1px 16px 1px 6px; }}
-QFrame#sbBox {{ background:{h['sbx_bg']}; border:{bb}px solid {h['sbx_line']}; border-radius:8px; }}
+QFrame#sbBox {{ background:{h['sbx_bg']}; border:{bb}px solid {h['trim']}; border-radius:8px; }}
 QFrame#sbBox QLabel {{ color:{h['sbx_text']}; background:transparent; }}
 QFrame#sbBox QLabel#sbCap {{ color:{h['sbx_cap']}; }}
 QFrame#sbBox QLabel#sbHint, QFrame#sbBox QLabel#sbDetails {{ color:{h['sbx_hint']}; }}
@@ -439,7 +465,7 @@ QFrame#nowBox QLabel[role="dim"] {{ color:{h['now_num']}; }}
 QFrame#nowBox QLabel#laneVideo {{ color:{h['now_video']}; }}
 QFrame#nowBox QLabel#laneAudio {{ color:{h['now_cap']}; }}
 QFrame#nowBox QWidget#laneHead {{ border-bottom:1px solid {h['now_line']}; }}
-QFrame#nowBox QLabel#laneWhere {{ color:{h['now_text']}; background:{h['tl_video']};
+QFrame#nowBox QLabel#laneWhere {{ color:{h['tl_bar_text']}; background:{h['tl_video']};
     border-radius:3px; padding:0px 4px; }}
 QFrame#nowBox QLabel#laneWord {{ color:{h['now_fading']}; }}
 QFrame#nowBox QLabel#laneWord[state="paused"] {{ color:{h['now_num']}; }}

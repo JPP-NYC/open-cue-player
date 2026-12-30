@@ -289,7 +289,7 @@ def then_icon(mode: str):
         p.setBrush(theme.col("then_none"))
         p.drawEllipse(QPointF(10, 10), 5.5, 5.5)
     else:
-        col = theme.col("then_follow") if mode == "follow" else theme.col("then_cont")
+        col = theme.col("trim") if mode == "follow" else theme.col("then_cont")
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(col)
 
@@ -936,7 +936,7 @@ class Meter(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         bw = theme.line()
         p.setPen(QPen(theme.col("border"), bw))
-        p.setBrush(theme.col("m_bg"))
+        p.setBrush(theme.col("panel"))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(bw / 2, bw / 2, -bw / 2, -bw / 2), 8, 8)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setFont(theme.font(size=7))
@@ -2872,13 +2872,17 @@ class SettingsDialog(QDialog):
         outer.addWidget(scroll)
 
         self.look = QComboBox()
-        for key, label in theme.LOOKS.items():
-            self.look.addItem(label, key)
+        for k, (_title, looks) in enumerate(theme.groups()):
+            if k:
+                self.look.insertSeparator(self.look.count())
+            for key in looks:
+                self.look.addItem(theme.name_of(key), key)
         self.look.setCurrentIndex(max(0, self.look.findData(settings.look)))
         self.look.setToolTip("Dark: the usual look.\n"
                              "Booth: nothing bright on screen, for a dark booth.\n"
                              "High contrast: black and white, thick borders, an easy-to-read font.\n"
-                             "Also in the View menu (and at the right of the menu bar).")
+                             "Then the color themes, dark ones first.\n"
+                             "View ▸ Look ▸ Browse Themes shows a picture of each one.")
         self.text_size = QComboBox()
         for pct in theme.TEXT_SIZES:
             self.text_size.addItem(f"{pct} %", pct)
@@ -3591,6 +3595,7 @@ class MainWindow(QMainWindow):
         self._countdown: tuple | None = None          # (ends at, monotonic; label) for the stage display
         self.undo_go = UndoGo(self)                   # UNDO: take back the last GO / STOP for a few s
         self.cart_win = None
+        self.theme_win = None
         self.remote = None                            # the web remote / stage display server
         self._hotkeys: dict[str, str] = {}            # "F5" -> cue id
         self._midi_map: dict[str, str] = {}           # "note:1:60" -> cue id
@@ -4095,11 +4100,14 @@ class MainWindow(QMainWindow):
         lm = m.addMenu("Look")
         self.look_acts, self.size_acts = {}, {}
         group = QActionGroup(self)
-        for key, label in theme.LOOKS.items():
-            a = act(lm, label, lambda _=False, k=key: self.set_look(k))
-            a.setCheckable(True)
-            group.addAction(a)
-            self.look_acts[key] = a
+        self.a_themes = act(lm, "Browse Themes…", self.open_themes)
+        for _title, looks in theme.groups():
+            lm.addSeparator()
+            for key in looks:
+                a = act(lm, theme.name_of(key), lambda _=False, k=key: self.set_look(k))
+                a.setCheckable(True)
+                group.addAction(a)
+                self.look_acts[key] = a
         sm = m.addMenu("Text Size")
         group = QActionGroup(self)
         for pct in theme.TEXT_SIZES:
@@ -4160,7 +4168,7 @@ class MainWindow(QMainWindow):
         set_role(lab, "dim")
         h.addWidget(lab)
         self.look_btns = {}
-        for key, label in theme.LOOKS.items():
+        for key, label in theme.BUILT_IN.items():
             b = QToolButton()
             b.setText(label)
             b.setCheckable(True)
@@ -4169,6 +4177,13 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _=False, k=key: self.set_look(k))
             h.addWidget(b)
             self.look_btns[key] = b
+        self.themes_btn = QToolButton()                # lit while a color theme is in use
+        self.themes_btn.setText("Themes…")
+        self.themes_btn.setCheckable(True)
+        self.themes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.themes_btn.setToolTip("Color themes, with a picture of each  (View ▸ Look ▸ Browse Themes)")
+        self.themes_btn.clicked.connect(self.open_themes)
+        h.addWidget(self.themes_btn)
         h.addSpacing(10)
         lab = QLabel("Text")
         set_role(lab, "dim")
@@ -4183,6 +4198,15 @@ class MainWindow(QMainWindow):
         self.size_btn.setMenu(menu)
         h.addWidget(self.size_btn)
         return bar
+
+    def open_themes(self):
+        """View ▸ Look ▸ Browse Themes."""
+        from opencue.themepicker import ThemePicker
+        if hasattr(self, "themes_btn"):                # (the click itself toggled the button)
+            self.themes_btn.setChecked(theme.current() not in theme.BUILT_IN)
+        if self.theme_win is None:
+            self.theme_win = ThemePicker(self)
+        self.theme_win.open()
 
     def set_look(self, look: str | None = None, pct: int | None = None):
         """Switch the look and/or the text size, right away (it's saved for next time)."""
@@ -4223,6 +4247,10 @@ class MainWindow(QMainWindow):
             a.setChecked(pct == theme.scale())
         for key, b in getattr(self, "look_btns", {}).items():
             b.setChecked(key == theme.current())
+        if hasattr(self, "themes_btn"):
+            self.themes_btn.setChecked(theme.current() not in theme.BUILT_IN)
+        if self.theme_win is not None:
+            self.theme_win.restyle()
         if hasattr(self, "size_btn"):
             self.size_btn.setText(f"{theme.scale()} %")
         self.go_btn.restyle()
@@ -4665,9 +4693,9 @@ class MainWindow(QMainWindow):
             self.timeline_win.refresh()
 
     def keys_here(self) -> bool:
-        """GO and Esc work in this window, in the Timeline window and in the Cart."""
+        """GO and Esc work in this window, the Timeline window, the Cart and the Themes window."""
         aw = QApplication.activeWindow()
-        return aw is self or (aw is not None and aw in (self.timeline_win, self.cart_win))
+        return aw is self or (aw is not None and aw in (self.timeline_win, self.cart_win, self.theme_win))
 
     # ------------------------------------------------------------ cart
 
@@ -8500,7 +8528,7 @@ class MainWindow(QMainWindow):
             "Ctrl+Shift+T — Timeline window: a group's cues side by side, big\n"
             "Ctrl+Shift+K — Cart: a pad of buttons for the cues ticked “In cart”\n"
             "Ctrl+Shift+L — Load to time: the next GO starts the standby cue partway in\n"
-            "Ctrl+= / Ctrl+- — bigger / smaller text (View ▸ Look: Dark, Booth, High contrast)\n"
+            "Ctrl+= / Ctrl+- — bigger / smaller text (View ▸ Look: Dark, Booth, High contrast, themes)\n"
             "M — add a marker to the selected cue (at the playhead while it plays,\n"
             "      otherwise at the green point)\n\n"
             "The GO key and Esc also work when a video window has focus.\n"

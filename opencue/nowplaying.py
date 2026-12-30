@@ -59,7 +59,7 @@ class _Bar(QWidget):
     def __init__(self):
         super().__init__()
         self.frac = 0.0
-        self.role = "now_fill"
+        self.role = "now_cap"
         self.setFixedHeight(theme.px(6))
         self.setFixedWidth(theme.px(48))
 
@@ -261,7 +261,7 @@ class LaneRow(QWidget):
         self.word.setProperty("state", e.state)
         frac = (e.elapsed / e.length) if e.length else (1.0 if e.elapsed >= 0 else 0.0)
         role = ("now_fading" if e.state == "fade" else "wave_off" if e.state == "paused"
-                else "tl_video" if e.kind == "video" else "now_fill")
+                else "tl_video" if e.kind == "video" else "now_cap")
         self.bar.set(frac if e.length or e.state != "vamp" else 1.0, role)
         self.time.setText(e.time_text())
         self.buttons.set_state(e)

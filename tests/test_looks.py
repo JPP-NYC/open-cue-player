@@ -1,4 +1,4 @@
-"""Looks (Dark, Booth, High contrast), text size, and the NOW PLAYING / STANDBY boxes.
+"""Looks (Dark, Booth, High contrast, color themes), text size, and the NOW PLAYING / STANDBY boxes.
 
     OPENCUE_MPV_OPTS="gpu-sw=yes,ao=null" xvfb-run -a python -m tests.test_looks
 """
@@ -144,6 +144,34 @@ def main():
     w._refresh_row(c3)
     print("ok  Booth and High contrast while cues play; errors on a red cell in High contrast")
 
+    # ------------------------------------------------------------ color themes and their window
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    w.themes_btn.click()
+    wait(0.5, lambda: app.activeWindow() is w.theme_win)
+    pick = w.theme_win
+    assert pick.isVisible() and set(pick.cards) == set(theme.LOOKS)
+    assert pick.cards["contrast"].isChecked() and not w.themes_btn.isChecked()
+    for look in theme.PALETTES:
+        pick.cards[look].click()                             # shown on the main window at once
+        wait(0.05)
+        assert theme.current() == look and s.look == look and w.look_acts[look].isChecked()
+        assert pick.cards[look].isChecked() and w.themes_btn.isChecked()
+        assert row.background(C_NAME).color() == theme.col("play_bg"), look
+        assert w.engine.is_playing(c1.id)
+        w.grab().save(str(SHOTS / f"looks-theme-{look}.png"))
+    assert "High contrast" in pick.back.text()
+    pick.grab().save(str(SHOTS / "looks-themes-window.png"))
+    fired, w.go = [], lambda: fired.append(1)                # Space is still GO in this window
+    QTest.keyClick(pick, Qt.Key.Key_Space)
+    del w.go
+    assert fired == [1]
+    pick.back.click()
+    assert theme.current() == "contrast" and s.look == "contrast" and not pick.back.isEnabled()
+    pick.done.click()
+    assert not pick.isVisible()
+    print("ok  color themes: a picture of each, a click shows it at once, Back undoes it")
+
     # ------------------------------------------------------------ text size
     w.set_look(pct=150)
     wait(0.2)
@@ -167,6 +195,7 @@ def main():
     # ------------------------------------------------------------ Settings dialog
     dlg = SettingsDialog(s, w)
     assert dlg.look.currentData() == "contrast" and dlg.text_size.currentData() == 150
+    assert all(dlg.look.findData(k) >= 0 for k in theme.LOOKS)
     dlg.look.setCurrentIndex(dlg.look.findData("dark"))
     dlg.text_size.setCurrentIndex(dlg.text_size.findData(100))
     dlg.apply()

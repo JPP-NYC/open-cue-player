@@ -13,6 +13,21 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
+## Color themes
+
+- **Twelve color themes** besides Dark, Booth and High contrast. Dark ones:
+  Dracula, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark.
+  Light ones: Catppuccin Latte, GitHub Light, Solarized Light, Rosé Pine Dawn,
+  Matcha Zen, Frostbyte.
+- **View ▸ Look ▸ Browse Themes** (or **Themes…** at the right of the menu bar)
+  shows a picture of each. A click puts it on right away; **Back to …** returns
+  to the look you had. Cues play on, and GO and Esc keep working meanwhile.
+- GO is green, STOP red, playing blue, fading orange and standby yellow in
+  every theme. The light themes are bright: for rehearsals and daylight, not
+  a dark booth.
+- For developers: a theme is eleven colors in `opencue/palettes.py`, and the
+  app works out the rest. `tests.test_core` checks that each can be read.
+
 ## New in 0.18.8: volume points on a cue's volume line
 
 - An audio cue's white volume line can now go up and down **between** the fade
@@ -995,7 +1010,8 @@ Press **F1** in the app for all keyboard shortcuts.
 - **Show video in a window:** for testing on one monitor. It's on by itself
   with a single monitor and off as soon as a second screen is connected,
   until you change it. In a window, the Screen picked for each cue isn't used.
-- **Look and Text size:** Dark, Booth or High contrast, and 100 % to 200 %.
+- **Look and Text size:** Dark, Booth, High contrast or a color theme, and
+  100 % to 200 %.
   Also in the View menu, which works in Show Mode too.
 
 ## Checking for a newer version
@@ -1073,6 +1089,10 @@ in the `LICENSE` file.
 The High contrast look uses the Atkinson Hyperlegible fonts (Braille
 Institute of America), which come with the app under the SIL Open Font
 License 1.1: see `opencue/fonts/OFL.txt`.
+
+The color themes come from [ccthemes](https://github.com/livlign/ccthemes) and
+[PoshPalette](https://github.com/livlign/posh-palette), MIT License: see
+`opencue/palettes.py`.
 
 ## Trademarks
 

@@ -696,6 +696,58 @@ def test_looks_complete():
     print("ok  Looks: every look has every color, the High contrast fonts are there")
 
 
+def _color_gap(a: str, b: str) -> float:
+    """How different two colors look (distance in OKLab, times 100)."""
+    def lab(c):
+        v = np.array([int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)])
+        v = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+        lms = np.cbrt(np.array([[0.41222, 0.53633, 0.05145], [0.21190, 0.68070, 0.10740],
+                                [0.08830, 0.28172, 0.62998]]) @ v)
+        return np.array([[0.21045, 0.79362, -0.00407], [1.97800, -2.42859, 0.45059],
+                         [0.02590, 0.78277, -0.80868]]) @ lms
+    return 100 * float(np.linalg.norm(lab(a) - lab(b)))
+
+
+def test_themes_readable():
+    """Every color theme: words can be read, and cue states can't be mistaken for each other."""
+    try:
+        from opencue import theme
+    except ImportError as e:
+        print(f"skip themes check (Qt's graphics libraries can't load here: {e})")
+        return
+    from itertools import combinations
+    from opencue.palettes import PALETTES, contrast
+    lights = [k for k, p in PALETTES.items() if p.light]
+    assert len(PALETTES) == 12 and len(lights) == 6, lights
+    assert sorted(k for _t, ks in theme.groups() for k in ks) == sorted(theme.LOOKS)
+    grounds = ("window", "panel", "base", "alt", "field")
+    pairs = [(fg, bg, 4.5) for fg in ("text", "dim", "faint", "error", "warn", "ok") for bg in grounds]
+    pairs += [(s + "_fg", s + "_bg", 4.5) for s in ("play", "fade", "sb", "wait", "aud", "go", "stop",
+                                                    "pause", "resume", "undo_on", "banner", "chip")]
+    pairs += [(fg, bg, 4.5) for fg in ("now_text", "now_cap", "now_num", "now_fading", "now_video")
+              for bg in ("now_bg",)]
+    pairs += [(fg, "sbx_bg", 4.5) for fg in ("sbx_text", "sbx_cap", "sbx_hint")]
+    pairs += [("text", "button", 4.5), ("text", "button_hover", 4.5), ("accent_text", "accent", 4.5),
+              ("tl_bar_text", "tl_audio", 4.5), ("tl_bar_text", "tl_video", 4.5), ("tl_line", "tl_audio", 4.5),
+              ("dim", "film_bg", 4.5),
+              ("badge_fg", "badge_err", 4.5), ("badge_fg", "badge_warn", 4.5), ("disabled", "panel", 2.0),
+              ("marker_text", "marker", 4.5), ("flag_on", "flag_bg", 4.5)]
+    pairs += [(fg, "base", 3.0) for fg in ("wave", "trim", "playhead", "marker", "fade_line")]
+    for look in PALETTES:
+        t = theme.THEMES[look]
+        for fg, bg, need in pairs:
+            got = contrast(t[fg], t[bg])
+            assert got >= need, (look, fg, bg, round(got, 2))
+        for a, b in combinations(("play_bg", "fade_bg", "sb_bg", "wait_bg", "base"), 2):
+            assert _color_gap(t[a], t[b]) >= 5, (look, a, b, _color_gap(t[a], t[b]))
+        assert _color_gap(t["go_bg"], t["stop_bg"]) >= 20, look
+    import re                 # a color the app asks for by a name no look has would stop it painting
+    for f in Path(theme.__file__).parent.glob("*.py"):
+        for role in re.findall(r"theme\.(?:col|hx)\(\"(\w+)\"", f.read_text(encoding="utf-8")):
+            assert role in theme.THEMES["dark"], (f.name, role)
+    print("ok  Color themes: 6 dark, 6 light; words readable, cue states apart in all of them")
+
+
 def test_auto_level():
     from opencue.history import describe
     t = np.arange(10 * RATE) / RATE
