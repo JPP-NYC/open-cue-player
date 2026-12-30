@@ -1,4 +1,4 @@
-# Open Cue Player — prototype 0.18.8
+# Open Cue Player — prototype 0.18.9
 
 A simple, free cue player for theater, cabaret and schools.
 Space fires the next cue, Shift+Space fades out what's playing and fires
@@ -13,7 +13,7 @@ the Linux zip, `OpenCuePlayer-…-mac.zip` and `OpenCuePlayer-…-windows.zip`.
 Linux is the most tested; the Mac and Windows versions are new (see
 "Install" below).
 
-## Color themes
+## New in 0.18.9: color themes
 
 - **Twelve color themes** besides Dark, Booth and High contrast. Dark ones:
   Dracula, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark.
